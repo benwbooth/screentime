@@ -141,8 +141,9 @@
             version = "1.0.0";
             src = pkgs.lib.cleanSource ./.;
             inherit cargoDeps;
-            nativeBuildInputs = [ pkgs.mold pkgs.flock pkgs.rsync ];
-            buildInputs = [ pkgs.pam ];
+            # NixOS 26.11's cargo hook makes libsqlite3-sys link the system sqlite.
+            nativeBuildInputs = [ pkgs.mold pkgs.flock pkgs.rsync pkgs.pkg-config ];
+            buildInputs = [ pkgs.pam pkgs.sqlite ];
             CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS = "-C link-arg=-fuse-ld=mold";
             buildPhase = persistentCargo "screentime"
               "--profile dev --workspace --exclude screentime-web --exclude screentime-windows --exclude screentime-credprov";
