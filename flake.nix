@@ -146,7 +146,7 @@
             buildInputs = [ pkgs.pam pkgs.sqlite ];
             CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS = "-C link-arg=-fuse-ld=mold";
             buildPhase = persistentCargo "screentime"
-              "--profile dev --workspace --exclude screentime-web --exclude screentime-windows --exclude screentime-credprov";
+              "--profile dev --workspace --exclude screentime-web --exclude screentime-windows --exclude screentime-credprov --exclude screentime-parent";
             installPhase = ''
               runHook preInstall
               install -Dm755 -t $out/bin target/debug/{screentime,screentime-client,screentime-greeter,screentime-server}
