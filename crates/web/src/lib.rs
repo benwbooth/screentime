@@ -297,12 +297,20 @@ fn Login() -> impl IntoView {
     let password = RwSignal::new(String::new());
     let busy = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
+    let password_input = NodeRef::<leptos::html::Input>::new();
     let submit = move |ev: leptos::ev::SubmitEvent| {
         ev.prevent_default();
+        // Read the field itself: iOS AutoFill (KeePassium, iCloud Keychain) can set its
+        // value without an input event, so the signal may still hold an old or empty value.
+        let entered = password_input
+            .get_untracked()
+            .map(|input| input.value())
+            .unwrap_or_else(|| password.get_untracked());
+        password.set(entered.clone());
         busy.set(true);
         error.set(None);
         spawn_local(async move {
-            match api::login(&password.get_untracked()).await {
+            match api::login(&entered).await {
                 Ok(()) => {
                     password.set(String::new());
                     ctx.refresh();
@@ -321,12 +329,16 @@ fn Login() -> impl IntoView {
                 <Logo/>
                 <h1>"Screen time"</h1>
                 <p class="muted">"Sign in to manage limits and requests."</p>
+                // Not readonly: AutoFill skips readonly fields and then puts the username into
+                // the password field instead.
                 <input class="visually-hidden" type="text" id="username" name="username" autocomplete="username"
-                    value="screentime" readonly tabindex="-1" aria-hidden="true"/>
+                    value="screentime" tabindex="-1" aria-hidden="true"/>
                 <label for="password">"Password"</label>
                 <input id="password" name="password" type="password" autocomplete="current-password" required
+                    node_ref=password_input
                     prop:value=move || password.get()
-                    on:input=move |ev| password.set(event_target_value(&ev))/>
+                    on:input=move |ev| password.set(event_target_value(&ev))
+                    on:change=move |ev| password.set(event_target_value(&ev))/>
                 {move || error.get().map(|e| view! { <p class="error">{e}</p> })}
                 <button class="primary" disabled=move || busy.get()>
                     {move || if busy.get() { "Signing in…" } else { "Sign in" }}
