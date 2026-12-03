@@ -129,7 +129,7 @@ struct ApiWifi {
 /// How a kid's time reads: plenty, nearly out, or none / blocked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
-pub enum Tone {
+pub enum ScreentimeTone {
     Ok,
     Warn,
     Off,
@@ -138,7 +138,7 @@ pub enum Tone {
 /// The router side of the Wi-Fi card.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
-pub struct WifiState {
+pub struct ScreentimeWifi {
     /// Wi-Fi time switches the router (paused when false).
     pub enabled: bool,
     /// The router's password is saved on the server (set up in the web UI).
@@ -152,14 +152,14 @@ pub struct WifiState {
 /// One kid (or the built-in Wi-Fi user) today.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
-pub struct Kid {
+pub struct ScreentimeKid {
     pub username: String,
     pub name: String,
     /// For the avatar.
     pub initial: String,
     /// The headline: "45 min left", "No time left", "No daily limit".
     pub left: String,
-    pub tone: Tone,
+    pub tone: ScreentimeTone,
     /// Lines under it: what's stopping them, partial locks, time used,
     /// what the router is doing.
     pub details: Vec<String>,
@@ -171,13 +171,13 @@ pub struct Kid {
     /// Time added (positive) or taken away (negative) today.
     pub bonus_today: i64,
     /// Set for the Wi-Fi user.
-    pub wifi: Option<WifiState>,
+    pub wifi: Option<ScreentimeWifi>,
 }
 
 /// A kid asking for more time.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
-pub struct TimeRequest {
+pub struct ScreentimeRequest {
     pub id: i64,
     pub username: String,
     pub name: String,
@@ -196,21 +196,21 @@ pub struct TimeRequest {
 
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
-pub struct Overview {
+pub struct ScreentimeOverview {
     /// The server's today (YYYY-MM-DD).
     pub today: String,
-    pub requests: Vec<TimeRequest>,
+    pub requests: Vec<ScreentimeRequest>,
     /// The kids (not the Wi-Fi).
-    pub kids: Vec<Kid>,
+    pub kids: Vec<ScreentimeKid>,
     /// The Wi-Fi user, when the server has one.
-    pub wifi: Option<Kid>,
+    pub wifi: Option<ScreentimeKid>,
     /// Computers' hostnames, for per-computer locks.
     pub computers: Vec<String>,
 }
 
 /// "45 min", "1 h", "1 h 30 min" (as the web UI writes it).
 #[cfg_attr(feature = "uniffi", uniffi::export)]
-pub fn format_minutes(minutes: u32) -> String {
+pub fn screentime_minutes(minutes: u32) -> String {
     match (minutes / 60, minutes % 60) {
         (0, m) => format!("{m} min"),
         (h, 0) => format!("{h} h"),
@@ -220,19 +220,19 @@ pub fn format_minutes(minutes: u32) -> String {
 
 /// The quick amounts (15, 30, 45, 60).
 #[cfg_attr(feature = "uniffi", uniffi::export)]
-pub fn time_presets() -> Vec<u32> {
+pub fn screentime_presets() -> Vec<u32> {
     PRESETS.to_vec()
 }
 
 /// A typed custom amount, if it's one the server takes (1–1440 minutes).
 #[cfg_attr(feature = "uniffi", uniffi::export)]
-pub fn parse_custom_minutes(text: String) -> Option<u32> {
+pub fn screentime_custom_minutes(text: String) -> Option<u32> {
     text.trim().parse::<u32>().ok().filter(|m| (1..=1440).contains(m))
 }
 
 /// The server's address from whatever was typed ("" = the default one).
 #[cfg_attr(feature = "uniffi", uniffi::export)]
-pub fn normalize_server(server: String) -> String {
+pub fn screentime_server(server: String) -> String {
     let s = server.trim().trim_end_matches('/');
     if s.is_empty() {
         DEFAULT_SERVER.to_string()
@@ -260,11 +260,11 @@ fn blocked_text(decision: &Decision, today: NaiveDate) -> Option<String> {
     }
 }
 
-fn kid(u: &ApiUser, today: NaiveDate, wifi: Option<&ApiWifi>) -> Kid {
+fn kid(u: &ApiUser, today: NaiveDate, wifi: Option<&ApiWifi>) -> ScreentimeKid {
     let (left, tone) = match u.time_left {
-        Some(0) => ("No time left".to_string(), Tone::Off),
-        Some(m) => (format!("{} left", format_minutes(m)), if m <= 10 { Tone::Warn } else { Tone::Ok }),
-        None => ("No daily limit".to_string(), Tone::Ok),
+        Some(0) => ("No time left".to_string(), ScreentimeTone::Off),
+        Some(m) => (format!("{} left", screentime_minutes(m)), if m <= 10 { ScreentimeTone::Warn } else { ScreentimeTone::Ok }),
+        None => ("No daily limit".to_string(), ScreentimeTone::Ok),
     };
     let locked_all = u.locks.iter().any(|l| l == "*");
     let mut details = vec![blocked_text(&u.decision, today)];
@@ -272,9 +272,9 @@ fn kid(u: &ApiUser, today: NaiveDate, wifi: Option<&ApiWifi>) -> Kid {
         details.push(Some(format!("Locked on {}", u.locks.join(", "))));
     }
     details.push(Some(if wifi.is_some() {
-        format!("On for {} today", format_minutes(u.used_today))
+        format!("On for {} today", screentime_minutes(u.used_today))
     } else {
-        format!("Used {} today", format_minutes(u.used_today))
+        format!("Used {} today", screentime_minutes(u.used_today))
     }));
     let wifi_state = wifi.map(|w| {
         details.push(match w.router.on {
@@ -297,14 +297,14 @@ fn kid(u: &ApiUser, today: NaiveDate, wifi: Option<&ApiWifi>) -> Kid {
         } else {
             None
         });
-        WifiState {
+        ScreentimeWifi {
             enabled: w.enabled,
             password_set: w.password_set,
             error: w.router.last_error.as_ref().map(|e| format!("Router: {e}")),
             error_at: w.router.last_error_at.clone(),
         }
     });
-    Kid {
+    ScreentimeKid {
         username: u.username.clone(),
         name: if wifi.is_some() { "Wi-Fi".into() } else { u.name.clone() },
         initial: u.name.chars().next().unwrap_or('?').to_uppercase().to_string(),
@@ -319,7 +319,7 @@ fn kid(u: &ApiUser, today: NaiveDate, wifi: Option<&ApiWifi>) -> Kid {
     }
 }
 
-fn overview_from(o: ApiOverview) -> Overview {
+fn overview_from(o: ApiOverview) -> ScreentimeOverview {
     let name_of = |username: &str| {
         o.users.iter().find(|u| u.username == username).map(|u| u.name.clone()).unwrap_or_else(|| username.to_string())
     };
@@ -330,11 +330,11 @@ fn overview_from(o: ApiOverview) -> Overview {
             let name = name_of(&r.username);
             let minutes = r.requested_minutes.and_then(|m| u32::try_from(m).ok()).filter(|m| *m > 0);
             let asked = match minutes {
-                Some(m) => format!("wants {} more", format_minutes(m)),
+                Some(m) => format!("wants {} more", screentime_minutes(m)),
                 None => "wants more time".into(),
             };
             let reason = r.reason.clone().filter(|s| !s.trim().is_empty());
-            TimeRequest {
+            ScreentimeRequest {
                 id: r.id,
                 username: r.username.clone(),
                 title: format!("{name} {asked}"),
@@ -353,7 +353,7 @@ fn overview_from(o: ApiOverview) -> Overview {
         .collect();
     let kids = o.users.iter().filter(|u| !u.wifi).map(|u| kid(u, o.today, None)).collect();
     let wifi = o.users.iter().find(|u| u.wifi).zip(o.wifi.as_ref()).map(|(u, w)| kid(u, o.today, Some(w)));
-    Overview {
+    ScreentimeOverview {
         today: o.today.to_string(),
         requests,
         kids,
@@ -426,7 +426,7 @@ impl ScreentimeClient {
             .build()
             .expect("http client");
         ScreentimeClient {
-            server: normalize_server(server),
+            server: screentime_server(server),
             password: Mutex::new(password),
             token: Mutex::new(String::new()),
             signing_in: tokio::sync::Mutex::new(()),
@@ -467,7 +467,7 @@ impl ScreentimeClient {
     }
 
     /// Today: requests, each kid, the Wi-Fi, the computers.
-    pub async fn overview(&self) -> Result<Overview> {
+    pub async fn overview(&self) -> Result<ScreentimeOverview> {
         let text = self.call("GET", "/api/overview", None).await?;
         let o: ApiOverview = serde_json::from_str(&text).map_err(|e| failed(format!("Unexpected reply from the server ({e}).")))?;
         Ok(overview_from(o))
@@ -477,7 +477,7 @@ impl ScreentimeClient {
     /// Returns what was done, in words.
     pub async fn answer_request(&self, id: i64, name: String, minutes: u32) -> Result<String> {
         self.call("POST", &format!("/api/requests/{id}/resolve"), Some(serde_json::json!({ "minutes": minutes }))).await?;
-        Ok(if minutes == 0 { format!("Said no to {name}") } else { format!("Gave {name} {} more", format_minutes(minutes)) })
+        Ok(if minutes == 0 { format!("Said no to {name}") } else { format!("Gave {name} {} more", screentime_minutes(minutes)) })
     }
 
     /// Adds time for today (positive) or takes it away (negative).
@@ -487,9 +487,9 @@ impl ScreentimeClient {
         }
         self.call("POST", &format!("/api/users/{}/bonus", path_part(&username)), Some(serde_json::json!({ "minutes": minutes }))).await?;
         Ok(if minutes > 0 {
-            format!("Added {} for {name}", format_minutes(minutes as u32))
+            format!("Added {} for {name}", screentime_minutes(minutes as u32))
         } else {
-            format!("Took {} away from {name}", format_minutes(minutes.unsigned_abs().min(u32::MAX as u64) as u32))
+            format!("Took {} away from {name}", screentime_minutes(minutes.unsigned_abs().min(u32::MAX as u64) as u32))
         })
     }
 
@@ -668,7 +668,7 @@ mod tests {
         let o = overview_from(serde_json::from_str(SAMPLE).unwrap());
         assert_eq!(o.computers, ["Ryan-PC", "Chloe-PC"]);
         let ryan = &o.kids[0];
-        assert_eq!((ryan.left.as_str(), ryan.tone), ("5 min left", Tone::Warn));
+        assert_eq!((ryan.left.as_str(), ryan.tone), ("5 min left", ScreentimeTone::Warn));
         assert_eq!(ryan.details, ["Locked on Ryan-PC", "Used 25 min today"]);
         assert!(!ryan.locked_all && ryan.locked_on == ["Ryan-PC"]);
         let chloe = &o.kids[1];
@@ -686,18 +686,18 @@ mod tests {
 
     #[test]
     fn minutes_and_amounts() {
-        assert_eq!(format_minutes(45), "45 min");
-        assert_eq!(format_minutes(60), "1 h");
-        assert_eq!(format_minutes(90), "1 h 30 min");
-        assert_eq!(parse_custom_minutes(" 20 ".into()), Some(20));
-        assert_eq!(parse_custom_minutes("0".into()), None);
-        assert_eq!(parse_custom_minutes("1441".into()), None);
+        assert_eq!(screentime_minutes(45), "45 min");
+        assert_eq!(screentime_minutes(60), "1 h");
+        assert_eq!(screentime_minutes(90), "1 h 30 min");
+        assert_eq!(screentime_custom_minutes(" 20 ".into()), Some(20));
+        assert_eq!(screentime_custom_minutes("0".into()), None);
+        assert_eq!(screentime_custom_minutes("1441".into()), None);
     }
 
     #[test]
     fn servers_and_errors() {
-        assert_eq!(normalize_server("".into()), DEFAULT_SERVER);
-        assert_eq!(normalize_server("st.example.org/".into()), "https://st.example.org");
+        assert_eq!(screentime_server("".into()), DEFAULT_SERVER);
+        assert_eq!(screentime_server("st.example.org/".into()), "https://st.example.org");
         assert_eq!(plain_error(409, "already answered"), "Already answered.");
         assert_eq!(plain_error(404, ""), "Not found.");
     }
