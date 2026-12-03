@@ -30,7 +30,7 @@ pub const COOKIE: &str = "screentime_session";
 pub const PRESETS: [u32; 4] = [15, 30, 45, 60];
 
 #[derive(Debug, thiserror::Error)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Error))]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Error), uniffi(flat_error))]
 pub enum ScreentimeError {
     /// No saved password, or the server no longer takes it: sign in again.
     #[error("Sign in to Screen time.")]
@@ -160,6 +160,8 @@ pub struct ScreentimeKid {
     /// The headline: "45 min left", "No time left", "No daily limit".
     pub left: String,
     pub tone: ScreentimeTone,
+    /// Allowed on right now (not out of time, in downtime or locked).
+    pub allowed: bool,
     /// Lines under it: what's stopping them, partial locks, time used,
     /// what the router is doing.
     pub details: Vec<String>,
@@ -310,6 +312,7 @@ fn kid(u: &ApiUser, today: NaiveDate, wifi: Option<&ApiWifi>) -> ScreentimeKid {
         initial: u.name.chars().next().unwrap_or('?').to_uppercase().to_string(),
         left,
         tone,
+        allowed: matches!(u.decision, Decision::Allowed { .. }),
         details: details.into_iter().flatten().collect(),
         locked_all,
         locked_on: if locked_all { Vec::new() } else { u.locks.clone() },
@@ -675,7 +678,7 @@ mod tests {
         assert_eq!(chloe.left, "No daily limit");
         assert_eq!(chloe.details[0], "Downtime until 7:00 AM");
         let wifi = o.wifi.as_ref().unwrap();
-        assert!(wifi.locked_all && wifi.wifi.is_some());
+        assert!(wifi.locked_all && wifi.wifi.is_some() && !wifi.allowed && ryan.allowed);
         assert_eq!(wifi.left, "No time left");
         assert!(wifi.details.contains(&"Wi-Fi is off".to_string()));
         assert!(wifi.details.contains(&"On for 1 h 1 min today".to_string()));
