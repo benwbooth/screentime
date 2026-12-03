@@ -214,6 +214,24 @@ fn App() -> impl IntoView {
     });
     watch_for_idle(ctx);
 
+    // Sign-in lives at /login, everything else at /. Password managers that ignore
+    // subdomains (KeePassium treats every *.benwbooth-nixos.duckdns.org as one site and
+    // scores by path) can then tell this sign-in apart from other services' "/" pages.
+    Effect::new(move |_| {
+        let path = match ctx.auth.get() {
+            Auth::SignedOut => "/login",
+            Auth::SignedIn => "/",
+            Auth::Checking => return,
+        };
+        let Some(window) = web_sys::window() else { return };
+        if window.location().pathname().ok().as_deref() == Some(path) {
+            return;
+        }
+        if let Ok(history) = window.history() {
+            let _ = history.replace_state_with_url(&JsValue::NULL, "", Some(path));
+        }
+    });
+
     view! {
         {move || match ctx.auth.get() {
             Auth::Checking => view! { <div class="splash"><Logo/></div> }.into_any(),
