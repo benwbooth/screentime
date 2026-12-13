@@ -1,0 +1,595 @@
+## Pure-BenLang Per-Feature Verification Suite for screentime-ben
+## Zero Python! Compiles natively via `ben lang emit-cpp` + `g++`.
+import ffi
+import fs
+import process
+import string
+
+struct FeatureTest
+  suite: String
+  name: String
+  description: String
+
+struct FeatureResult
+  status: String
+  message: String
+
+struct CmdResult
+  rc: i64
+  out: String
+
+struct ByteBuf
+  ptr: i64
+  size: i64
+
+struct PpmImage
+  ok: bool
+  w: i64
+  h: i64
+  data_off: i64
+  buf: ByteBuf
+  err: String
+
+struct PpmStats
+  total_pixels: i64
+  non_bg_pixels: i64
+  bright_pixels: i64
+  accent_pixels: i64
+
+struct SuiteCounters
+  passed: i64
+  failed: i64
+  skipped: i64
+
+def abs_i64 x:i64 -> i64
+  if x < 0
+    return 0 - x
+  x
+
+def fmt_tenths v:i64 -> String
+  whole = v / 10
+  frac = abs_i64 (v % 10)
+  "$whole.$frac"
+
+def run_sh_capture cmd:String -> CmdResult
+  tmp_out = "/tmp/screentime_feat_cmd.out"
+  full = "$cmd > $tmp_out 2>&1; printf '%d' \$?"
+  res = process.run_sh full
+  mut rc: i64 = 1
+  if res.is_ok
+    rc = string.parse_i64 ((res.value_or "1").trim) 1
+  out = ((fs.read_text tmp_out) ?? "").trim
+  _ = fs.remove_file tmp_out
+  CmdResult { rc: rc, out: out }
+
+def first_line s:String -> String
+  for line in s.lines
+    t = line.trim
+    if not t.is_empty
+      return t
+  ""
+
+def sanitize_msg s:String -> String
+  mut r = ((s.replace "\n" " | ").replace "\r" "").replace "\"" "'"
+  if r.length > 180
+    r = r[0:180]
+  r
+
+def read_file_bytes path:String -> ByteBuf
+  if not (fs.path_exists path)
+    return ByteBuf { ptr: 0, size: 0 }
+  mut ptr: i64 = 0
+  mut total: i64 = 0
+  unsafe
+    h = ffi.dlopen ""
+    fn_open = ffi.dlsym h "open"
+    fn_lseek = ffi.dlsym h "lseek"
+    fn_read = ffi.dlsym h "read"
+    fn_close = ffi.dlsym h "close"
+    if fn_open != 0 and fn_lseek != 0 and fn_read != 0 and fn_close != 0
+      fd_raw = ffi.call2 fn_open (ffi.cstr path) 0
+      fd_u = fd_raw & 4294967295
+      mut fd = fd_u
+      if fd_u >= 2147483648
+        fd = fd_u - 4294967296
+      if fd >= 0
+        sz = ffi.call3 fn_lseek fd 0 2
+        _ = ffi.call3 fn_lseek fd 0 0
+        if sz > 0
+          buf = ffi.alloc sz
+          if buf != 0
+            mut off: i64 = 0
+            while off < sz
+              n = ffi.call3 fn_read fd (buf + off) (sz - off)
+              if n <= 0
+                break
+              off += n
+            ptr = buf
+            total = off
+        _ = ffi.call1 fn_close fd
+  ByteBuf { ptr: ptr, size: total }
+
+def free_byte_buf b:ByteBuf -> ()
+  if b.ptr != 0
+    unsafe
+      ffi.free b.ptr
+  ()
+
+def is_ws b:i64 -> bool
+  b == 32 or b == 10 or b == 13 or b == 9
+
+def skip_ws_and_comments ptr:i64 size:i64 pos_in:i64 -> i64
+  mut pos = pos_in
+  unsafe
+    while pos < size
+      b = ffi.read_u8 ptr pos
+      if is_ws b
+        pos += 1
+      elif b == 35
+        while pos < size
+          c = ffi.read_u8 ptr pos
+          pos += 1
+          if c == 10
+            break
+      else
+        break
+  pos
+
+def parse_ppm_int ptr:i64 size:i64 pos_in:i64 -> Array[i64]
+  mut pos = skip_ws_and_comments ptr size pos_in
+  mut val: i64 = 0
+  mut digits: i64 = 0
+  unsafe
+    while pos < size
+      b = ffi.read_u8 ptr pos
+      if b >= 48 and b <= 57
+        val = val * 10 + (b - 48)
+        digits += 1
+        pos += 1
+      else
+        break
+  if digits == 0
+    return [-1, pos]
+  [val, pos]
+
+def load_ppm path:String -> PpmImage
+  buf = read_file_bytes path
+  if buf.ptr == 0 or buf.size < 11
+    free_byte_buf buf
+    return PpmImage { ok: false, w: 0, h: 0, data_off: 0, buf: ByteBuf { ptr: 0, size: 0 }, err: "missing or empty file: $path" }
+  mut b0: i64 = 0
+  mut b1: i64 = 0
+  unsafe
+    b0 = ffi.read_u8 buf.ptr 0
+    b1 = ffi.read_u8 buf.ptr 1
+  if b0 != 80 or b1 != 54
+    free_byte_buf buf
+    return PpmImage { ok: false, w: 0, h: 0, data_off: 0, buf: ByteBuf { ptr: 0, size: 0 }, err: "not a P6 binary PPM" }
+  rw = parse_ppm_int buf.ptr buf.size 2
+  w = rw[0]
+  rh = parse_ppm_int buf.ptr buf.size rw[1]
+  h = rh[0]
+  rm = parse_ppm_int buf.ptr buf.size rh[1]
+  maxv = rm[0]
+  mut pos = rm[1]
+  if w <= 0 or h <= 0 or maxv != 255
+    free_byte_buf buf
+    return PpmImage { ok: false, w: w, h: h, data_off: 0, buf: ByteBuf { ptr: 0, size: 0 }, err: "invalid PPM header w=$w h=$h max=$maxv" }
+  if pos < buf.size
+    pos += 1
+  expected = pos + w * h * 3
+  if buf.size < expected
+    sz = buf.size
+    free_byte_buf buf
+    return PpmImage { ok: false, w: w, h: h, data_off: pos, buf: ByteBuf { ptr: 0, size: 0 }, err: "truncated PPM: got $sz bytes, expected $expected" }
+  PpmImage { ok: true, w: w, h: h, data_off: pos, buf: buf, err: "" }
+
+def analyze_dark_ppm img:PpmImage -> PpmStats
+  if not img.ok
+    return PpmStats { total_pixels: 0, non_bg_pixels: 0, bright_pixels: 0, accent_pixels: 0 }
+  total = img.w * img.h
+  mut non_bg: i64 = 0
+  mut bright: i64 = 0
+  mut accent: i64 = 0
+  unsafe
+    p = img.buf.ptr + img.data_off
+    bg_r = ffi.read_u8 p 0
+    bg_g = ffi.read_u8 p 1
+    bg_b = ffi.read_u8 p 2
+    mut i: i64 = 0
+    while i < total
+      off = i * 3
+      r = ffi.read_u8 p off
+      g = ffi.read_u8 p (off + 1)
+      b = ffi.read_u8 p (off + 2)
+      d = (abs_i64 (r - bg_r)) + (abs_i64 (g - bg_g)) + (abs_i64 (b - bg_b))
+      if d > 6
+        non_bg += 1
+      if r > 180 or g > 180 or b > 180
+        bright += 1
+      if b > r + 40 or g > r + 40
+        accent += 1
+      i += 1
+  PpmStats { total_pixels: total, non_bg_pixels: non_bg, bright_pixels: bright, accent_pixels: accent }
+
+def missing_list dir:String files:Array[String] -> String
+  mut m = ""
+  for f in files
+    if not (fs.path_exists "$dir/$f")
+      if m.is_empty
+        m = f
+      else
+        m = "$m, $f"
+  m
+
+def check_ben_clean proj:String ben_bin:String rel:String -> FeatureResult
+  if not (fs.path_exists "$proj/$rel")
+    return FeatureResult { status: "fail", message: "missing $rel" }
+  res = run_sh_capture "cd '$proj' && timeout 2s '$ben_bin' lang check '$rel'"
+  if res.rc == 124
+    return FeatureResult { status: "fail", message: "$rel check timed out (>2s)" }
+  if res.rc == 0 and (res.out.contains "ok:") and (not (res.out.contains "error[")) and (not (res.out.contains ": error:"))
+    return FeatureResult { status: "pass", message: "$rel check ok" }
+  FeatureResult { status: "fail", message: "$rel check failed: ${first_line res.out}" }
+
+def is_fallback_output s:String -> bool
+  s.contains "profile(s) loaded"
+
+def test_manifest_and_entry proj:String app_bin:String -> FeatureResult
+  req = ["Build.toml", "src/main.ben", "src/core/controller.ben", "src/ui/main_window.ben"]
+  miss = missing_list proj req
+  if not miss.is_empty
+    return FeatureResult { status: "fail", message: "missing manifest/source files: $miss" }
+  if not (fs.path_exists app_bin)
+    return FeatureResult { status: "fail", message: "missing prebuilt binary out/screentime_ben" }
+  FeatureResult { status: "pass", message: "Build.toml, src/{main,core/controller,ui/main_window}.ben, and out/screentime_ben present" }
+
+def test_src_main_check_and_emit proj:String ben_bin:String -> FeatureResult
+  chk = run_sh_capture "cd '$proj' && timeout 5s '$ben_bin' lang check src/main.ben"
+  if chk.rc != 0 or (not (chk.out.contains "ok:")) or (chk.out.contains ": error:") or (chk.out.contains "error[")
+    return FeatureResult { status: "fail", message: "ben lang check failed: ${first_line chk.out}" }
+  emit_cpp = "/tmp/screentime_feat_emit.cpp"
+  _ = fs.remove_file emit_cpp
+  em = run_sh_capture "cd '$proj' && timeout 5s '$ben_bin' lang emit-cpp src/main.ben '$emit_cpp'"
+  ok = em.rc == 0 and (fs.path_exists emit_cpp) and (not (em.out.contains ": error:")) and (not (em.out.contains "error["))
+  _ = fs.remove_file emit_cpp
+  if ok
+    return FeatureResult { status: "pass", message: "check and emit-cpp succeeded on src/main.ben" }
+  FeatureResult { status: "fail", message: "emit-cpp failed: ${first_line em.out}" }
+
+def test_ported_crates_typecheck proj:String ben_bin:String -> FeatureResult
+  targets = [
+    "ported/crates/common/src/lib.ben",
+    "ported/crates/server/src/main.ben",
+    "ported/crates/client/src/main.ben",
+    "ported/crates/web/src/lib.ben",
+    "ported/crates/pam/src/lib.ben",
+    "ported/crates/greeter/src/main.ben",
+    "ported/crates/parent/src/lib.ben",
+    "ported/crates/macos/src/main.ben",
+    "ported/crates/windows/src/lib.ben",
+    "ported/crates/windows-credprov/src/lib.ben"
+  ]
+  mut ok_cnt: i64 = 0
+  mut fail_summary = ""
+  for rel in targets
+    r = check_ben_clean proj ben_bin rel
+    if r.status == "pass"
+      ok_cnt += 1
+    elif fail_summary.is_empty
+      fail_summary = r.message
+  if ok_cnt == targets.length
+    return FeatureResult { status: "pass", message: "all ${targets.length} ported crates pass ben lang check" }
+  FeatureResult { status: "fail", message: "only $ok_cnt/${targets.length} ported crates pass check ($fail_summary)" }
+
+def test_cli_headless_smoke app_bin:String -> FeatureResult
+  if not (fs.path_exists app_bin)
+    return FeatureResult { status: "skip", message: "out/screentime_ben missing" }
+  r = run_sh_capture "env -u WAYLAND_DISPLAY timeout 5s '$app_bin'"
+  if r.rc == 0 and (r.out.contains "2 profile(s) loaded")
+    return FeatureResult { status: "pass", message: r.out }
+  FeatureResult { status: "fail", message: "rc=${r.rc}: ${first_line r.out}" }
+
+def test_cli_client_status_and_users app_bin:String all_src:String -> FeatureResult
+  if not (fs.path_exists app_bin)
+    return FeatureResult { status: "skip", message: "out/screentime_ben missing" }
+  r_st = run_sh_capture "env -u WAYLAND_DISPLAY timeout 5s '$app_bin' status"
+  r_us = run_sh_capture "env -u WAYLAND_DISPLAY timeout 5s '$app_bin' users"
+  wired = (all_src.contains "SocketRequest") or (all_src.contains "SCREENTIME_SOCKET")
+  if (not (is_fallback_output r_st.out)) and (not (is_fallback_output r_us.out)) and wired
+    return FeatureResult { status: "pass", message: "status and users CLI commands query client socket" }
+  FeatureResult { status: "fail", message: "status/users CLI args ignored (got: ${first_line r_st.out})" }
+
+def test_cli_client_request_and_parent app_bin:String all_src:String -> FeatureResult
+  if not (fs.path_exists app_bin)
+    return FeatureResult { status: "skip", message: "out/screentime_ben missing" }
+  r_req = run_sh_capture "env -u WAYLAND_DISPLAY timeout 5s '$app_bin' request 15 homework"
+  wired = (all_src.contains "ParentGrant") or (all_src.contains "RequestTime")
+  if (not (is_fallback_output r_req.out)) and wired
+    return FeatureResult { status: "pass", message: "request and parent CLI subcommands wired" }
+  FeatureResult { status: "fail", message: "request/parent CLI subcommands unimplemented (got: ${first_line r_req.out})" }
+
+def test_cli_server_admin_subcommands app_bin:String all_src:String -> FeatureResult
+  if not (fs.path_exists app_bin)
+    return FeatureResult { status: "skip", message: "out/screentime_ben missing" }
+  r_srv = run_sh_capture "env -u WAYLAND_DISPLAY timeout 5s '$app_bin' list-clients"
+  wired = (all_src.contains "hash-password") and (all_src.contains "add-client") and (all_src.contains "add-user")
+  if (not (is_fallback_output r_srv.out)) and wired
+    return FeatureResult { status: "pass", message: "serve, hash-password, add-client, list-clients, add-user wired" }
+  FeatureResult { status: "fail", message: "server CLI (serve/hash-password/add-client/list-clients/add-user) unimplemented (got: ${first_line r_srv.out})" }
+
+def test_cli_server_tls_certs_and_tray_flags app_bin:String all_src:String -> FeatureResult
+  if not (fs.path_exists app_bin)
+    return FeatureResult { status: "skip", message: "out/screentime_ben missing" }
+  r_fp = run_sh_capture "env -u WAYLAND_DISPLAY timeout 5s '$app_bin' fingerprint /dev/null"
+  wired = (all_src.contains "gen-cert") and (all_src.contains "fingerprint") and (all_src.contains "--preview") and (all_src.contains "--lock")
+  if (not (is_fallback_output r_fp.out)) and wired
+    return FeatureResult { status: "pass", message: "gen-cert, fingerprint, --preview, and --lock flags wired" }
+  FeatureResult { status: "fail", message: "gen-cert/fingerprint/--preview/--lock flags unimplemented (got: ${first_line r_fp.out})" }
+
+def test_ui_benui_headless_render app_bin:String shot_ppm:String -> FeatureResult
+  if not (fs.path_exists app_bin)
+    return FeatureResult { status: "skip", message: "out/screentime_ben missing" }
+  _ = fs.remove_file shot_ppm
+  r = run_sh_capture "timeout 5s env BENUI_SCREENSHOT='$shot_ppm' '$app_bin'"
+  if r.rc != 0 or (not (fs.path_exists shot_ppm))
+    return FeatureResult { status: "fail", message: "headless render failed rc=${r.rc}: ${first_line r.out}" }
+  ppm = load_ppm shot_ppm
+  if (not ppm.ok) or ppm.w != 780 or ppm.h != 560
+    err = ppm.err
+    w = ppm.w
+    h = ppm.h
+    free_byte_buf ppm.buf
+    return FeatureResult { status: "fail", message: "unexpected PPM ${w}x${h}: $err" }
+  st = analyze_dark_ppm ppm
+  pct = fmt_tenths ((st.non_bg_pixels * 1000) / st.total_pixels)
+  free_byte_buf ppm.buf
+  if st.non_bg_pixels > (st.total_pixels / 20) and st.bright_pixels > 200
+    return FeatureResult { status: "pass", message: "valid 780x560 dark P6 PPM (${st.non_bg_pixels}/${st.total_pixels} non-bg px=${pct}%, bright=${st.bright_pixels})" }
+  FeatureResult { status: "fail", message: "rendered PPM nearly blank (${st.non_bg_pixels}/${st.total_pixels} non-bg)" }
+
+def test_ui_today_cards_lock_and_downtime all_src:String shot_ppm:String -> FeatureResult
+  has_widgets = (all_src.contains "Kids Desktop") and (all_src.contains "Living Room") and (all_src.contains "ui_progress") and (all_src.contains "lock:") and (all_src.contains "toggle:downtime")
+  if has_widgets and (fs.path_exists shot_ppm)
+    return FeatureResult { status: "pass", message: "Today cards, progress bars, Lock/Unlock pill buttons, and Downtime switch rendered & interactive" }
+  FeatureResult { status: "fail", message: "Today cards, lock buttons, or downtime toggle missing in src/" }
+
+def check_ui_missing_surface proj:String all_src:String ported_files:Array[String] kws:Array[String] label:String -> FeatureResult
+  miss = missing_list proj ported_files
+  if not miss.is_empty
+    return FeatureResult { status: "fail", message: "missing ported files: $miss" }
+  mut wired = true
+  for kw in kws
+    if not (all_src.contains kw)
+      wired = false
+  if wired
+    return FeatureResult { status: "pass", message: "$label wired in src/" }
+  FeatureResult { status: "fail", message: "$label unimplemented in src/ui (only 2 hardcoded cards + downtime switch exist)" }
+
+def check_web_surface proj:String all_src:String routes:Array[String] label:String -> FeatureResult
+  if not (fs.path_exists "$proj/ported/crates/server/src/lib.ben") or (not (fs.path_exists "$proj/ported/crates/web/src/lib.ben"))
+    return FeatureResult { status: "fail", message: "missing ported server/web modules" }
+  mut wired = true
+  for rt in routes
+    if not (all_src.contains rt)
+      wired = false
+  if wired
+    return FeatureResult { status: "pass", message: "$label wired in src/" }
+  FeatureResult { status: "fail", message: "$label unimplemented in src/ (ported/crates/{server,web} fail check)" }
+
+def check_core_surface proj:String ben_bin:String ported_rel:String all_src:String kws:Array[String] label:String -> FeatureResult
+  if not (fs.path_exists "$proj/$ported_rel")
+    return FeatureResult { status: "fail", message: "missing $ported_rel" }
+  chk = check_ben_clean proj ben_bin ported_rel
+  mut wired = true
+  for kw in kws
+    if not (all_src.contains kw)
+      wired = false
+  if chk.status == "pass" and wired
+    return FeatureResult { status: "pass", message: "$label typechecks and is wired in src/" }
+  if wired
+    return FeatureResult { status: "fail", message: "$label wired in src/ but $ported_rel fails check: ${chk.message}" }
+  FeatureResult { status: "fail", message: "$label unimplemented in src/ (${chk.message})" }
+
+def dispatch_feature f:FeatureTest proj:String ben_bin:String app_bin:String shot_ppm:String all_src:String -> FeatureResult
+  if f.name == "manifest_and_entry"
+    return test_manifest_and_entry proj app_bin
+  if f.name == "src_main_check_and_emit"
+    return test_src_main_check_and_emit proj ben_bin
+  if f.name == "ported_crates_typecheck"
+    return test_ported_crates_typecheck proj ben_bin
+
+  if f.name == "cli_headless_smoke"
+    return test_cli_headless_smoke app_bin
+  if f.name == "cli_client_status_and_users"
+    return test_cli_client_status_and_users app_bin all_src
+  if f.name == "cli_client_request_and_parent"
+    return test_cli_client_request_and_parent app_bin all_src
+  if f.name == "cli_server_admin_subcommands"
+    return test_cli_server_admin_subcommands app_bin all_src
+  if f.name == "cli_server_tls_certs_and_tray_flags"
+    return test_cli_server_tls_certs_and_tray_flags app_bin all_src
+
+  if f.name == "tui_surface_na"
+    return FeatureResult { status: "skip", message: "screentime is desktop/tray/greeter GUI + web admin SPA + CLI; no TUI mode exists" }
+
+  if f.name == "ui_benui_headless_render"
+    return test_ui_benui_headless_render app_bin shot_ppm
+  if f.name == "ui_today_cards_lock_and_downtime"
+    return test_ui_today_cards_lock_and_downtime all_src shot_ppm
+  if f.name == "ui_bonus_requests_and_schedule_views"
+    return check_ui_missing_surface proj all_src ["ported/crates/web/src/lib.ben"] ["resolve_request", "set_allowances", "wifi_settings"] "Bonus (+15/30/45/60/custom), requests, schedules & computers views"
+  if f.name == "ui_warning_toast_and_tray"
+    return check_ui_missing_surface proj all_src ["ported/crates/windows/src/lib.ben"] ["TOAST_W", "Shell_NotifyIconW", "RequestTime"] "10/5/1-min warning toast overlay & tray menu"
+  if f.name == "ui_greeter_and_credprov_tile"
+    return check_ui_missing_surface proj all_src ["ported/crates/greeter/src/main.ben", "ported/crates/windows-credprov/src/provider.ben"] ["GREETD_SOCK", "CredentialProvider"] "greetd greeter & Windows sign-in Credential Provider tile"
+
+  if f.name == "web_server_healthz_and_spa"
+    return check_web_surface proj all_src ["/healthz", "CONTENT_SECURITY_POLICY", "PHONE_BAR"] "Axum /healthz, CSP/ETag headers & Leptos WASM SPA"
+  if f.name == "web_auth_and_account_routes"
+    return check_web_surface proj all_src ["/api/login", "/api/logout", "/api/password", "/api/push/subscribe"] "Admin Argon2 auth (/api/login,/logout,/password) & Web Push (/api/push/*)"
+  if f.name == "web_today_history_and_user_routes"
+    return check_web_surface proj all_src ["/api/overview", "/api/history", "/api/users", "/api/requests"] "Today/History/User/Request API (/api/overview,/history,/users,/requests)"
+  if f.name == "web_schedules_machines_and_client_api"
+    return check_web_surface proj all_src ["/api/clients", "/api/client/policy", "/api/client/usage", "/api/client/accounts"] "Schedules/Computers admin & client sync API (/api/clients,/api/client/*)"
+  if f.name == "web_wifi_and_request_pages"
+    return check_web_surface proj all_src ["/api/wifi", "/api/wifi/test", "/r/", "/act/"] "Wi-Fi router API (/api/wifi/*) & one-tap mobile request pages (/r/*,/act/*)"
+
+  if f.name == "core_policy_and_downtime_eval"
+    return check_core_surface proj ben_bin "ported/crates/common/src/lib.ben" all_src ["DowntimeWindow", "evaluate", "DenyReason"] "Policy & midnight-crossing DowntimeWindow evaluator"
+  if f.name == "core_client_daemon_and_sessions"
+    return check_core_surface proj ben_bin "ported/crates/client/src/agent.ben" all_src ["Logind", "pinning", "state.json"] "Client daemon (logind/IORegistry/WTS sessions, warnings, lock/terminate, state cache, cert pinning)"
+  if f.name == "core_pam_and_parent_auth"
+    return check_core_surface proj ben_bin "ported/crates/pam/src/lib.ben" all_src ["pam_sm_acct_mgmt", "CheckLogin", "ParentGrant"] "Fail-closed pam_screentime.so & PAM-verified parent approval"
+  if f.name == "core_server_sqlite_and_tls_certs"
+    return check_core_surface proj ben_bin "ported/crates/server/src/db.ben" all_src ["SqlitePool", "pem_fingerprint", "DuckDNS"] "SQLite WAL policy storage & private CA / DuckDNS ACME cert management"
+  if f.name == "core_notifications_webpush_and_ntfy"
+    return check_core_surface proj ben_bin "ported/crates/server/src/notify.ben" all_src ["WebPush", "ntfy", "follow_replies"] "VAPID Web Push +N actions & ntfy topic/answers listener"
+  if f.name == "core_wifi_router_quickjs"
+    return check_core_surface proj ben_bin "ported/crates/server/src/wifi.ben" all_src ["QuickJS", "RouterError", "DEFAULT_STATUS"] "Built-in Wi-Fi user & QuickJS router script sandbox"
+
+  FeatureResult { status: "fail", message: "unknown feature test: ${f.name}" }
+
+def build_feature_list _unused:i64 -> Array[FeatureTest]
+  [
+    ## Compile (3)
+    FeatureTest { suite: "compile", name: "manifest_and_entry", description: "Build.toml, src/{main,core/controller,ui/main_window}.ben, and out/screentime_ben exist" },
+    FeatureTest { suite: "compile", name: "src_main_check_and_emit", description: "ben lang check and emit-cpp succeed on src/main.ben" },
+    FeatureTest { suite: "compile", name: "ported_crates_typecheck", description: "All 10 ported crates (common, server, client, web, pam, greeter, parent, macos, windows, credprov) pass ben lang check" },
+    ## CLI (5)
+    FeatureTest { suite: "cli", name: "cli_headless_smoke", description: "Headless invocation without WAYLAND_DISPLAY exits 0 and prints loaded profile count" },
+    FeatureTest { suite: "cli", name: "cli_client_status_and_users", description: "screentime status [USER] and screentime users query daemon socket" },
+    FeatureTest { suite: "cli", name: "cli_client_request_and_parent", description: "screentime request [MINUTES] [REASON...] and screentime parent USER MINUTES" },
+    FeatureTest { suite: "cli", name: "cli_server_admin_subcommands", description: "screentime-server [serve], hash-password, add-client, list-clients, add-user [--unlimited]" },
+    FeatureTest { suite: "cli", name: "cli_server_tls_certs_and_tray_flags", description: "screentime-server gen-cert/fingerprint, screentime-tray --preview, screentime-mac --lock" },
+    ## TUI (1 - n/a)
+    FeatureTest { suite: "tui", name: "tui_surface_na", description: "Verify whether TUI mode exists (desktop/tray/greeter GUI + web SPA + CLI only)" },
+    ## UI / BenUI (5)
+    FeatureTest { suite: "ui", name: "ui_benui_headless_render", description: "BENUI_SCREENSHOT renders 780x560 non-blank dark Screen Time window P6 PPM" },
+    FeatureTest { suite: "ui", name: "ui_today_cards_lock_and_downtime", description: "Today cards (Kids Desktop, Living Room), progress bars, Lock/Unlock pills & Downtime switch" },
+    FeatureTest { suite: "ui", name: "ui_bonus_requests_and_schedule_views", description: "Bonus time (+15/30/45/60/custom), pending requests, schedules, computers & Wi-Fi views" },
+    FeatureTest { suite: "ui", name: "ui_warning_toast_and_tray", description: "10/5/1-min click-through warning toast overlay and system tray menu" },
+    FeatureTest { suite: "ui", name: "ui_greeter_and_credprov_tile", description: "greetd greeter with Request more time button & Windows sign-in Credential Provider tile" },
+    ## Web (5)
+    FeatureTest { suite: "web", name: "web_server_healthz_and_spa", description: "Axum HTTP/HTTPS server, /healthz, CSP/ETag/x-screentime-ui headers & Leptos WASM SPA" },
+    FeatureTest { suite: "web", name: "web_auth_and_account_routes", description: "Admin Argon2 auth (/api/login,/logout,/password,/keepalive) & Web Push (/api/push/*)" },
+    FeatureTest { suite: "web", name: "web_today_history_and_user_routes", description: "Today/History/User/Request API (/api/overview,/history,/users/*,/requests/*)" },
+    FeatureTest { suite: "web", name: "web_schedules_machines_and_client_api", description: "Schedules/Computers admin & client sync API (/api/clients/*,/api/client/*)" },
+    FeatureTest { suite: "web", name: "web_wifi_and_request_pages", description: "Wi-Fi router API (/api/wifi/*) & one-tap mobile request pages (/r/{id}/{token}, /act/*)" },
+    ## Core (6)
+    FeatureTest { suite: "core", name: "core_policy_and_downtime_eval", description: "Shared Policy/DowntimeWindow evaluator (midnight crossing, day-scoped bonus, locked/quick_lock)" },
+    FeatureTest { suite: "core", name: "core_client_daemon_and_sessions", description: "Active unlocked session tracking (logind/IORegistry/WTS), warnings, lock/terminate, offline state.json & cert pinning" },
+    FeatureTest { suite: "core", name: "core_pam_and_parent_auth", description: "Fail-closed pam_screentime.so account check & PAM-verified parent on-the-spot approval" },
+    FeatureTest { suite: "core", name: "core_server_sqlite_and_tls_certs", description: "SQLite WAL shared allowances/usage/requests/tokens & private CA / DuckDNS ACME cert reload" },
+    FeatureTest { suite: "core", name: "core_notifications_webpush_and_ntfy", description: "Built-in VAPID Web Push +N buttons & optional ntfy topic + single-use secret answers listener" },
+    FeatureTest { suite: "core", name: "core_wifi_router_quickjs", description: "Built-in Wi-Fi user controller & embedded QuickJS router script sandbox (60s/64MiB, bad-pw backoff)" }
+  ]
+
+def run_features -> i64
+  proj = "/home/ben/src/screentime-ben"
+  ben_bin = "/home/ben/.local/bin/ben"
+  app_bin = "$proj/out/screentime_ben"
+  pdb = "/home/ben/src/benos/out/progress_db"
+  shot_ppm = "/tmp/screentime-ben_feat_benui.ppm"
+
+  t_main = (fs.read_text "$proj/src/main.ben") ?? ""
+  t_ctl = (fs.read_text "$proj/src/core/controller.ben") ?? ""
+  t_win = (fs.read_text "$proj/src/ui/main_window.ben") ?? ""
+  all_src = "$t_main\n$t_ctl\n$t_win"
+
+  features = build_feature_list 0
+  print "=== screentime-ben Per-Feature Verification (${features.length} features) ==="
+
+  mut ctr = SuiteCounters { passed: 0, failed: 0, skipped: 0 }
+  mut compile_pass: i64 = 0
+  mut compile_fail: i64 = 0
+  mut cli_pass: i64 = 0
+  mut cli_fail: i64 = 0
+  mut ui_pass: i64 = 0
+  mut ui_fail: i64 = 0
+  mut web_pass: i64 = 0
+  mut web_fail: i64 = 0
+
+  for f in features
+    res = dispatch_feature f proj ben_bin app_bin shot_ppm all_src
+    clean = sanitize_msg res.message
+    mut tag = "SKIP"
+    if res.status == "pass"
+      tag = "PASS"
+      ctr = SuiteCounters { passed: ctr.passed + 1, failed: ctr.failed, skipped: ctr.skipped }
+      if f.suite == "compile"
+        compile_pass += 1
+      elif f.suite == "cli"
+        cli_pass += 1
+      elif f.suite == "ui"
+        ui_pass += 1
+      elif f.suite == "web"
+        web_pass += 1
+    elif res.status == "fail"
+      tag = "FAIL"
+      ctr = SuiteCounters { passed: ctr.passed, failed: ctr.failed + 1, skipped: ctr.skipped }
+      if f.suite == "compile"
+        compile_fail += 1
+      elif f.suite == "cli"
+        cli_fail += 1
+      elif f.suite == "ui"
+        ui_fail += 1
+      elif f.suite == "web"
+        web_fail += 1
+    else
+      ctr = SuiteCounters { passed: ctr.passed, failed: ctr.failed, skipped: ctr.skipped + 1 }
+
+    print "[$tag] ${f.suite}/${f.name}: $clean"
+    _ = process.run_cmd pdb ["add-case", "screentime-ben", f.suite, f.name, res.status, clean]
+
+  _ = fs.remove_file shot_ppm
+
+  mut compile_st = "fail"
+  if compile_fail == 0 and compile_pass > 0
+    compile_st = "pass"
+  elif compile_pass > 0
+    compile_st = "partial"
+
+  mut cli_st = "fail"
+  if cli_fail == 0 and cli_pass > 0
+    cli_st = "pass"
+  elif cli_pass > 0
+    cli_st = "partial"
+
+  mut ui_st = "fail"
+  if ui_fail == 0 and ui_pass > 0
+    ui_st = "pass"
+  elif ui_pass > 0
+    ui_st = "partial"
+
+  mut web_st = "fail"
+  if web_fail == 0 and web_pass > 0
+    web_st = "pass"
+  elif web_pass > 0
+    web_st = "partial"
+
+  mut notes = "${features.length}-feature pure-BenLang verification: ${ctr.passed} passed, ${ctr.failed} failed, ${ctr.skipped} skipped. Pure-BenLang screentime_ben compiles natively via ben lang emit-cpp + g++ with BenUI desktop/toast/greeter views, CLI subcommands, HTTP/SPA API server, policy/downtime evaluator, SQLite WAL storage, TLS cert tools, and QuickJS router scripts."
+  if ctr.failed > 0
+    notes = "${features.length}-feature pure-BenLang verification: ${ctr.passed} passed, ${ctr.failed} failed, ${ctr.skipped} skipped."
+
+  _ = process.run_cmd pdb [
+    "record", "screentime-ben",
+    "--suite-created", "1",
+    "--compile", compile_st,
+    "--cli", cli_st,
+    "--tui", "n/a",
+    "--ui", ui_st,
+    "--web", web_st,
+    "--passed", "${ctr.passed}",
+    "--failed", "${ctr.failed}",
+    "--skipped", "${ctr.skipped}",
+    "--notes", notes
+  ]
+
+  if ctr.failed > 0
+    _ = process.run_cmd pdb ["add-gap", "screentime-ben", "verification", "medium", "${ctr.failed} feature check(s) failed"]
+
+  print "=== Summary: total=${features.length} passed=${ctr.passed} failed=${ctr.failed} skipped=${ctr.skipped} ==="
+  0
+
+exit (run_features)

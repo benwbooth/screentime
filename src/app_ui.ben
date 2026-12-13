@@ -1,0 +1,729 @@
+## Pure-BenLang Declarative BenUI Desktop Interface (`src/app_ui.ben`).
+## Visual parity port of `screentime/crates/web/src/lib.rs` + `styles.css` + warning toast + greeter tile.
+import ui
+import string
+import policy
+import storage
+import daemon
+import app_controller
+
+## Palette tokens matching `crates/web/static/styles.css` (dark) & Hearth Liquid Glass
+def c_bg -> Color = ui.rgb 20 20 22
+def c_sidebar -> Color = ui.rgb 28 28 31
+def c_topbar -> Color = ui.rgb 24 24 27
+def c_surface -> Color = ui.rgb 30 30 33
+def c_surface2 -> Color = ui.rgb 42 41 44
+def c_border -> Color = ui.rgb 52 50 54
+def c_text -> Color = ui.rgb 241 239 234
+def c_muted -> Color = ui.rgb 162 159 151
+def c_accent -> Color = ui.rgb 122 162 255
+def c_accent_soft -> Color = ui.rgb 35 48 79
+def c_brand_blue -> Color = ui.rgb 43 89 195
+def c_ok -> Color = ui.rgb 111 211 160
+def c_warn -> Color = ui.rgb 242 180 92
+def c_off -> Color = ui.rgb 255 138 128
+def c_red_btn -> Color = ui.rgb 179 38 30
+
+def nav_item label:String tab_key:String active:bool badge:i64 -> El
+  mut bg = ui.rgba 0 0 0 0
+  mut fg = c_muted
+  if active
+    bg = c_accent_soft
+    fg = c_accent
+  mut row_children: Array[El] = [
+    ui.Label text=label size=13 bold=active fg=fg height=20 flex=1 action="tab:$tab_key"
+  ]
+  if badge > 0
+    row_children.push (ui.Button text="$badge" width=20 height=18 pad=2 radius=9 size=10 bold=true has_bg=true bg=c_red_btn has_fg=true fg=(ui.rgb 255 255 255) action="tab:$tab_key")
+  ui.Row spacing=6 pad=8 height=34 radius=10 has_bg=true bg=bg action="tab:$tab_key" children=row_children
+
+def build_sidebar ctl:ScreenTimeController -> El
+  pending_n = ctl.requests.length
+  mut new_accts: i64 = 0
+  for comp in ctl.computers
+    for a in comp.accounts
+      if a.is_new
+        new_accts += 1
+
+  brand_badge = ui.Card pad=4 spacing=0 width=28 height=28 radius=8 bg=c_brand_blue border=c_brand_blue children=[
+    ui.Label text="ST" size=11 bold=true align=1 fg=(ui.rgb 255 255 255) height=20
+  ]
+  brand_row = ui.Row spacing=10 pad=8 height=46 children=[
+    brand_badge,
+    ui.Label text="Screen time" size=15 bold=true fg=c_text height=22 flex=1
+  ]
+
+  mut preview_bg = c_surface2
+  if ctl.show_preview
+    preview_bg = c_accent_soft
+  mut greeter_bg = c_surface2
+  if ctl.show_greeter
+    greeter_bg = c_accent_soft
+
+  ui.Column spacing=4 pad=10 width=186 has_bg=true bg=c_sidebar children=[
+    brand_row,
+    ui.Spacer flex=0,
+    nav_item "Today" "today" (ctl.active_tab == "today") pending_n,
+    nav_item "History" "history" (ctl.active_tab == "history") 0,
+    nav_item "Schedules" "schedules" (ctl.active_tab == "schedules") 0,
+    nav_item "Computers" "computers" (ctl.active_tab == "computers") new_accts,
+    nav_item "Account" "account" (ctl.active_tab == "account") 0,
+    nav_item "Settings" "settings" (ctl.active_tab == "settings") 0,
+    ui.Spacer flex=1,
+    ui.Divider,
+    ui.Button text="Warning Toast" height=28 pad=10 radius=14 size=11 has_bg=true bg=preview_bg has_fg=true fg=c_text action="toggle:preview",
+    ui.Button text="Sign-in Tile" height=28 pad=10 radius=14 size=11 has_bg=true bg=greeter_bg has_fg=true fg=c_text action="toggle:greeter"
+  ]
+
+def chip_btn text:String action:String tone:String="normal" pad:i64=10 -> El
+  mut bg = c_surface2
+  mut fg = c_text
+  mut bd = c_surface2
+  if tone == "suggested"
+    bg = c_accent_soft
+    fg = c_accent
+    bd = c_accent
+  elif tone == "no"
+    bg = c_surface2
+    fg = c_off
+  elif tone == "minus"
+    bg = c_surface2
+    fg = c_warn
+  elif tone == "danger"
+    bg = c_red_btn
+    fg = ui.rgb 255 255 255
+    bd = c_red_btn
+  ui.Button text=text height=28 pad=pad radius=14 size=12 bold=(tone == "suggested" or tone == "danger") has_bg=true bg=bg has_fg=true fg=fg action=action
+
+def req_tone req_min:i64 cand:i64 -> String
+  if req_min == cand
+    return "suggested"
+  "normal"
+
+def request_card r:PendingRequest idx:i64 -> El
+  mut chips: Array[El] = [
+    chip_btn "No" "req_resolve:$idx:0" "no",
+    chip_btn "+15" "req_resolve:$idx:15" (req_tone r.requested_minutes 15),
+    chip_btn "+30" "req_resolve:$idx:30" (req_tone r.requested_minutes 30),
+    chip_btn "+45" "req_resolve:$idx:45" (req_tone r.requested_minutes 45),
+    chip_btn "+60" "req_resolve:$idx:60" (req_tone r.requested_minutes 60),
+    chip_btn "Custom" "popup:custom_req:$idx" "normal"
+  ]
+  quote_row = ui.Row spacing=10 pad=0 height=22 children=[
+    ui.Card pad=0 spacing=0 width=3 height=18 radius=1 bg=c_border border=c_border children=[],
+    ui.Label text=r.reason size=12 fg=c_muted height=18 flex=1
+  ]
+  ui.Card pad=14 spacing=8 radius=14 bg=c_surface border=c_border children=[
+    ui.Row spacing=6 height=20 children=[
+      ui.Label text="${r.display_name} wants ${r.requested_minutes} min more" size=14 bold=true fg=c_text height=20 flex=1,
+      ui.Label text="on ${r.host} · ${r.created_at}" size=11 fg=c_muted height=18
+    ],
+    quote_row,
+    ui.Row spacing=6 height=30 children=chips
+  ]
+
+def fact_pill text:String highlight:bool=false -> El
+  mut bg = c_surface2
+  mut fg = c_muted
+  if highlight
+    bg = c_accent_soft
+    fg = c_accent
+  ui.Row spacing=0 pad=4 height=22 radius=7 has_bg=true bg=bg children=[
+    ui.Label text=" $text " size=11 fg=fg height=14
+  ]
+
+def kid_card c:ChildLimit idx:i64 downtime_enabled:bool -> El
+  rem = app_controller.child_remaining_min c
+  eff = app_controller.child_effective_limit c
+  pct = app_controller.child_used_pct c
+
+  mut status_txt = "${policy.fmt_minutes rem} left"
+  mut status_fg = c_ok
+  if c.locked
+    status_txt = "Locked"
+    status_fg = c_off
+  elif rem == 0
+    status_txt = "Time's up for today"
+    status_fg = c_off
+  elif rem <= 10
+    status_fg = c_warn
+
+  mut ltxt = "Lock Now"
+  mut ltone = "normal"
+  if c.locked
+    ltxt = "Unlock"
+    ltone = "danger"
+
+  initial = policy.to_ascii_upper c.name[0:1]
+  avatar = ui.Card pad=0 spacing=0 width=36 height=36 radius=18 bg=c_accent_soft border=c_accent_soft children=[
+    ui.Label text=initial size=14 bold=true align=1 fg=c_accent height=36
+  ]
+
+  head_row = ui.Row spacing=10 height=40 children=[
+    avatar,
+    ui.Column spacing=2 flex=1 children=[
+      ui.Label text=c.name size=14 bold=true fg=c_text height=18,
+      ui.Label text=status_txt size=16 bold=true fg=status_fg height=22
+    ],
+    chip_btn ltxt "lock:$idx" ltone
+  ]
+
+  mut facts: Array[El] = [
+    fact_pill "Used ${c.used_min} min" false,
+    fact_pill "Limit ${eff} min" false
+  ]
+  if c.bonus_min > 0
+    facts.push (fact_pill "+${c.bonus_min}m bonus" true)
+
+  add_row = ui.Row spacing=5 height=28 children=[
+    chip_btn "+15" "bonus:$idx:15",
+    chip_btn "+30" "bonus:$idx:30",
+    chip_btn "+45" "bonus:$idx:45",
+    chip_btn "+60" "bonus:$idx:60"
+  ]
+
+  take_row = ui.Row spacing=4 height=28 children=[
+    chip_btn "Custom" "popup:custom_kid:$idx" "normal" 7,
+    chip_btn "−15" "take:$idx:15" "minus" 7,
+    chip_btn "−30" "take:$idx:30" "minus" 7,
+    ui.Spacer flex=1,
+    chip_btn "Quick lock" "quick_lock:$idx" "normal" 7
+  ]
+
+  ui.Card pad=14 spacing=8 flex=1 radius=14 bg=c_surface border=c_border children=[
+    head_row,
+    ui.Progress value=pct height=6,
+    ui.Label text="${c.used_min} min used of $eff min daily allowance" size=11 fg=c_muted height=16,
+    ui.Row spacing=6 height=24 children=facts,
+    ui.Label text="Add time" size=11 bold=true fg=c_muted height=16,
+    add_row,
+    take_row
+  ]
+
+def build_today_view ctl:ScreenTimeController -> Array[El]
+  mut items: Array[El] = []
+  if ctl.requests.length > 0
+    items.push (ui.Label text="ASKING FOR MORE TIME" size=11 bold=true fg=c_muted height=18)
+    mut ri: i64 = 0
+    while ri < ctl.requests.length
+      items.push (request_card ctl.requests[ri] ri)
+      ri += 1
+
+  items.push (ui.Label text="KIDS AND WI-FI" size=11 bold=true fg=c_muted height=18)
+  mut kid_cards: Array[El] = []
+  mut ci: i64 = 0
+  while ci < ctl.children.length
+    kid_cards.push (kid_card ctl.children[ci] ci ctl.downtime_enabled)
+    ci += 1
+  if kid_cards.length >= 2
+    items.push (ui.Row spacing=12 children=[kid_cards[0], kid_cards[1]])
+    mut extra_i: i64 = 2
+    while extra_i < kid_cards.length
+      items.push kid_cards[extra_i]
+      extra_i += 1
+  elif kid_cards.length == 1
+    items.push kid_cards[0]
+
+  mut wifi_status = "Wi-Fi is on · No daily limit"
+  mut wifi_tone = c_ok
+  if ctl.wifi_locked
+    wifi_status = "Locked off"
+    wifi_tone = c_off
+  elif not ctl.wifi_enabled
+    wifi_status = "On · Paused"
+  mut wifi_lock_lbl = "Lock Wi-Fi off"
+  mut wifi_lock_tone = "normal"
+  if ctl.wifi_locked
+    wifi_lock_lbl = "Unlock Wi-Fi"
+    wifi_lock_tone = "danger"
+  mut wifi_toggle_lbl = "Start Wi-Fi time"
+  if ctl.wifi_enabled
+    wifi_toggle_lbl = "Pause Wi-Fi time"
+
+  wifi_card = ui.Card pad=12 spacing=8 radius=14 bg=c_surface border=c_border children=[
+    ui.Row spacing=10 height=28 children=[
+      ui.Card pad=0 spacing=0 width=28 height=28 radius=14 bg=c_accent_soft border=c_accent_soft children=[
+        ui.Label text="W" size=13 bold=true align=1 fg=c_accent height=28
+      ],
+      ui.Column spacing=1 flex=1 children=[
+        ui.Label text="Wi-Fi" size=13 bold=true fg=c_text height=16,
+        ui.Label text=wifi_status size=12 bold=true fg=wifi_tone height=16
+      ],
+      chip_btn wifi_lock_lbl "wifi:lock" wifi_lock_tone,
+      chip_btn wifi_toggle_lbl "wifi:toggle"
+    ]
+  ]
+
+  dt_card = ui.Card pad=12 spacing=8 radius=14 bg=c_surface border=c_border children=[
+    ui.Row spacing=10 height=28 children=[
+      ui.Switch label="Schedule bedtime Downtime (8:00 PM – 7:00 AM)" checked=ctl.downtime_enabled action="toggle:downtime",
+      ui.Spacer flex=1,
+      chip_btn "Edit Schedules" "tab:schedules"
+    ]
+  ]
+  items.push wifi_card
+  items.push dt_card
+  items
+
+def stat_tile label:String val:String sub:String="" -> El
+  mut ch: Array[El] = [
+    ui.Label text=label size=11 fg=c_muted height=15,
+    ui.Label text=val size=15 bold=true fg=c_text height=20
+  ]
+  if not sub.is_empty
+    ch.push (ui.Label text=sub size=10 fg=c_muted height=14)
+  ui.Card pad=10 spacing=2 flex=1 radius=10 bg=c_surface2 border=c_surface2 children=ch
+
+def build_history_view ctl:ScreenTimeController -> Array[El]
+  mut kid_btns: Array[El] = []
+  mut ki: i64 = 0
+  while ki < ctl.children.length
+    mut bg = ui.rgba 0 0 0 0
+    mut fg = c_muted
+    if ctl.hist_kid_idx == ki
+      bg = c_surface
+      fg = c_text
+    kid_btns.push (ui.Button text=ctl.children[ki].name height=26 pad=10 radius=8 size=12 bold=(ctl.hist_kid_idx == ki) has_bg=true bg=bg has_fg=true fg=fg action="hist_kid:$ki")
+    ki += 1
+
+  mut span_btns: Array[El] = []
+  for sp in ["day", "week", "month", "year"]
+    mut lbl = "Day"
+    if sp == "week"
+      lbl = "Week"
+    elif sp == "month"
+      lbl = "Month"
+    elif sp == "year"
+      lbl = "Year"
+    mut bg = ui.rgba 0 0 0 0
+    mut fg = c_muted
+    if ctl.hist_span == sp
+      bg = c_surface
+      fg = c_text
+    span_btns.push (ui.Button text=lbl height=26 pad=10 radius=8 size=12 bold=(ctl.hist_span == sp) has_bg=true bg=bg has_fg=true fg=fg action="hist_span:$sp")
+
+  controls = ui.Row spacing=10 height=34 children=[
+    ui.Row spacing=2 pad=3 height=32 radius=10 has_bg=true bg=c_surface2 children=kid_btns,
+    ui.Spacer flex=1,
+    ui.Row spacing=2 pad=3 height=32 radius=10 has_bg=true bg=c_surface2 children=span_btns
+  ]
+
+  mut idx = ctl.hist_kid_idx
+  if idx < 0 or idx >= ctl.children.length
+    idx = 0
+  ch = ctl.children[idx]
+  mut total_m: i64 = 0
+  mut max_m: i64 = 1
+  mut series_strs: Array[String] = []
+  for v in ch.hist_week
+    total_m += v
+    if v > max_m
+      max_m = v
+    series_strs.push "$v"
+  avg_m = total_m / 7
+  series_spec = series_strs.join ","
+
+  mut period_title = "This week"
+  if ctl.hist_span == "day"
+    period_title = "Today"
+  elif ctl.hist_span == "month"
+    period_title = "December 2026"
+  elif ctl.hist_span == "year"
+    period_title = "2026"
+
+  period_nav = ui.Row spacing=8 height=30 children=[
+    ui.Button text="‹" width=30 height=28 radius=8 has_bg=true bg=c_surface2 has_fg=true fg=c_text action="hist_prev",
+    ui.Label text=period_title size=14 bold=true align=1 fg=c_text height=22 flex=1,
+    ui.Button text="›" width=30 height=28 radius=8 enabled=(ctl.hist_offset < 0) has_bg=true bg=c_surface2 has_fg=true fg=c_text action="hist_next"
+  ]
+
+  tiles = ui.Row spacing=8 children=[
+    stat_tile "Total" (policy.fmt_minutes total_m),
+    stat_tile "Daily average" (policy.fmt_minutes avg_m),
+    stat_tile "Busiest day" "Sat (${policy.fmt_minutes max_m})",
+    stat_tile "vs previous" "-8%" "last week"
+  ]
+
+  day_names = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+  mut bar_cols: Array[El] = []
+  mut bi: i64 = 0
+  while bi < 7 and bi < ch.hist_week.length
+    bm = ch.hist_week[bi]
+    mut bar_bg = c_accent
+    if ctl.hist_selected_bar == bi
+      bar_bg = c_ok
+    pct = (bm * 100) / max_m
+    bar_cols.push (ui.Card pad=6 spacing=4 flex=1 radius=8 bg=c_surface2 border=c_surface2 action="hist_bar:$bi" children=[
+      ui.Label text=day_names[bi] size=11 bold=(ctl.hist_selected_bar == bi) align=1 fg=c_muted height=16,
+      ui.Progress value=pct height=8,
+      ui.Label text="${bm}m" size=11 bold=true align=1 fg=bar_bg height=16
+    ])
+    bi += 1
+
+  mut sel_idx = ctl.hist_selected_bar
+  if sel_idx < 0 or sel_idx >= 7
+    sel_idx = 0
+  sel_m = ch.hist_week[sel_idx]
+
+  panel = ui.Card pad=14 spacing=10 radius=14 bg=c_surface border=c_border children=[
+    period_nav,
+    tiles,
+    ui.Sparkline series=series_spec height=54 max_val=max_m fg=c_accent,
+    ui.Row spacing=6 children=bar_cols,
+    ui.Label text="${day_names[sel_idx]} · ${policy.fmt_minutes sel_m} active screen time" size=12 fg=c_muted height=18
+  ]
+
+  sessions_card = ui.Card pad=14 spacing=8 radius=14 bg=c_surface border=c_border children=[
+    ui.Label text="Recent sessions" size=13 bold=true fg=c_text height=20,
+    ui.Row spacing=8 height=26 children=[
+      ui.Label text="10:15 AM – 11:00 AM" size=12 bold=true fg=c_text height=18 flex=1,
+      ui.Label text="kids-pc" size=12 fg=c_muted height=18,
+      ui.Label text="45 min" size=12 bold=true fg=c_accent height=18
+    ]
+  ]
+  [controls, panel, sessions_card]
+
+def build_schedules_view ctl:ScreenTimeController -> Array[El]
+  mut kid_btns: Array[El] = []
+  mut ki: i64 = 0
+  while ki < ctl.children.length
+    mut bg = c_surface2
+    mut fg = c_muted
+    if ctl.sched_kid_idx == ki
+      bg = c_accent_soft
+      fg = c_accent
+    kid_btns.push (ui.Button text=ctl.children[ki].name height=28 pad=12 radius=14 size=12 bold=(ctl.sched_kid_idx == ki) has_bg=true bg=bg has_fg=true fg=fg action="sched_kid:$ki")
+    ki += 1
+
+  mut idx = ctl.sched_kid_idx
+  if idx < 0 or idx >= ctl.children.length
+    idx = 0
+  ch = ctl.children[idx]
+
+  mut limit_rows: Array[El] = []
+  mut wd: i64 = 0
+  while wd < 7
+    lim = ch.allowances[wd]
+    on = lim >= 0
+    mut lim_txt = "No limit"
+    if on
+      lim_txt = policy.fmt_minutes lim
+    mut sw_lbl = "No limit"
+    if on
+      sw_lbl = "Limit"
+    limit_rows.push (ui.Row spacing=8 height=28 children=[
+      ui.Label text=(policy.weekday_short wd) size=12 bold=true fg=c_text width=36 height=20,
+      ui.Switch label=sw_lbl checked=on width=104 action="sched_day_toggle:$wd",
+      ui.Label text=lim_txt size=12 fg=c_muted height=20 flex=1,
+      chip_btn "−15" "sched_day_add:$wd:-15",
+      chip_btn "+15" "sched_day_add:$wd:15"
+    ])
+    wd += 1
+
+  mut day_chips: Array[El] = []
+  wd = 0
+  while wd < 7
+    dt_on = policy.has_day ch.downtime_days wd
+    mut dbg = c_surface2
+    mut dfg = c_muted
+    if dt_on
+      dbg = c_accent
+      dfg = ui.rgb 15 23 48
+    day_chips.push (ui.Button text=(policy.weekday_letter wd) width=32 height=32 pad=0 radius=16 size=12 bold=true has_bg=true bg=dbg has_fg=true fg=dfg action="sched_dt_day:$wd")
+    wd += 1
+
+  dt_box = ui.Card pad=10 spacing=8 radius=12 bg=c_bg border=c_border children=[
+    ui.Row spacing=6 height=34 children=day_chips,
+    ui.Label text="${policy.fmt_hhmm_12h ch.downtime_start} to ${policy.fmt_hhmm_12h ch.downtime_end} (runs overnight)" size=12 fg=c_text height=18
+  ]
+
+  mut save_bg = c_surface2
+  mut save_fg = c_muted
+  if ctl.sched_dirty
+    save_bg = c_accent
+    save_fg = ui.rgb 15 23 48
+
+  editor = ui.Card pad=14 spacing=8 radius=14 bg=c_surface border=c_border children=[
+    ui.Row spacing=8 children=kid_btns,
+    ui.Label text="Daily limit" size=13 bold=true fg=c_text height=20,
+    ui.Column spacing=4 children=limit_rows,
+    ui.Label text="Downtime" size=13 bold=true fg=c_text height=20,
+    dt_box,
+    ui.Row spacing=8 height=30 children=[
+      ui.Spacer flex=1,
+      ui.Button text="Save" height=28 pad=16 radius=10 size=12 bold=true enabled=ctl.sched_dirty has_bg=true bg=save_bg has_fg=true fg=save_fg action="sched_save"
+    ]
+  ]
+
+  add_kid_card = ui.Card pad=14 spacing=8 radius=14 bg=c_surface border=c_border children=[
+    ui.Label text="Add a kid by their Linux user name" size=12 bold=true fg=c_text height=18,
+    ui.Row spacing=8 height=32 children=[
+      ui.TextField text=ctl.new_kid_text placeholder="e.g. sam" focused=(ctl.focused_field == "new_kid") width=240 action="field:new_kid",
+      ui.Button text="Add" height=30 pad=16 radius=10 size=12 primary=true action="add_kid"
+    ]
+  ]
+  [editor, add_kid_card]
+
+def build_computers_view ctl:ScreenTimeController -> Array[El]
+  mut comp_rows: Array[El] = []
+  for comp in ctl.computers
+    mut acct_els: Array[El] = []
+    for a in comp.accounts
+      if a.admin
+        acct_els.push (ui.Row spacing=8 height=26 children=[
+          ui.Label text=a.name size=12 bold=true fg=c_text height=18 flex=1,
+          ui.Label text="Administrator · never limited" size=11 fg=c_muted height=18
+        ])
+      else
+        mut mapped = "Not limited"
+        if not a.kid.is_empty
+          mapped = a.kid
+        mut badge_els: Array[El] = [ui.Label text=a.name size=12 bold=true fg=c_text height=18]
+        if a.is_new
+          badge_els.push (ui.Button text="New" height=18 pad=6 radius=6 size=10 bold=true enabled=false has_bg=true bg=c_accent has_fg=true fg=(ui.rgb 15 23 48))
+        badge_els.push (ui.Spacer flex=1)
+        badge_els.push (ui.ComboBox text=mapped action="popup:map_acct:${comp.hostname}:${a.name}" width=148 height=28)
+        acct_els.push (ui.Row spacing=8 height=30 children=badge_els)
+
+    comp_rows.push (ui.Card pad=14 spacing=8 radius=14 bg=c_surface border=c_border children=[
+      ui.Row spacing=8 height=32 children=[
+        ui.Column spacing=1 flex=1 children=[
+          ui.Label text=comp.hostname size=14 bold=true fg=c_text height=18,
+          ui.Label text="Last check-in ${comp.last_seen}" size=11 fg=c_muted height=16
+        ],
+        ui.Button text="Remove" height=26 pad=10 radius=8 size=11 has_bg=true bg=c_surface2 has_fg=true fg=c_off action="rm_computer:${comp.hostname}"
+      ],
+      ui.Divider,
+      ui.Column spacing=6 children=acct_els
+    ])
+
+  add_card = ui.Card pad=14 spacing=8 radius=14 bg=c_surface border=c_border children=[
+    ui.Label text="Add a computer" size=12 bold=true fg=c_text height=18,
+    ui.Row spacing=8 height=32 children=[
+      ui.TextField text=ctl.new_host_text placeholder="Hostname, e.g. kids-pc" focused=(ctl.focused_field == "new_host") width=240 action="field:new_host",
+      ui.Button text="Add" height=30 pad=16 radius=10 size=12 primary=true action="add_computer"
+    ]
+  ]
+  comp_rows.push add_card
+
+  if not ctl.issued_token_val.is_empty
+    comp_rows.push (ui.Card pad=14 spacing=6 radius=14 bg=c_surface border=c_accent children=[
+      ui.Label text="Token for ${ctl.issued_token_host}" size=13 bold=true fg=c_text height=18,
+      ui.Label text=ctl.issued_token_val size=12 mono=true fg=c_accent height=20
+    ])
+  comp_rows
+
+def build_account_view ctl:ScreenTimeController -> Array[El]
+  mut pw_state = "Not configured (run screentime-server hash-password)"
+  if ctl.has_admin_hash
+    pw_state = "Admin password hash configured"
+  pw_card = ui.Card pad=14 spacing=8 radius=14 bg=c_surface border=c_border children=[
+    ui.Label text="Admin password" size=14 bold=true fg=c_text height=20,
+    ui.Label text=pw_state size=12 fg=c_muted height=18,
+    ui.Row spacing=8 height=32 children=[
+      ui.TextField text=ctl.pw_text placeholder="New admin password (min 7 chars)" focused=(ctl.focused_field == "pw") width=240 action="field:pw",
+      ui.Button text="Change password" height=30 pad=14 radius=10 size=12 primary=true action="pw:save"
+    ]
+  ]
+
+  mut push_btn_lbl = "Turn on notifications"
+  if ctl.push_enabled
+    push_btn_lbl = "On for this device"
+  push_card = ui.Card pad=14 spacing=8 radius=14 bg=c_surface border=c_border children=[
+    ui.Label text="Notifications on this device" size=14 bold=true fg=c_text height=20,
+    ui.WrapLabel text="Turn on built-in VAPID Web Push notifications to hear about time requests and grant +15/+30/+60 directly from your phone." size=12 fg=c_muted,
+    ui.Row spacing=8 height=30 children=[
+      ui.Button text=push_btn_lbl height=28 pad=14 radius=14 size=12 primary=(not ctl.push_enabled) has_bg=ctl.push_enabled bg=c_surface2 has_fg=true fg=c_ok action="push:toggle",
+      chip_btn "Send a test" "push:test"
+    ],
+    ui.Label text="${ctl.push_devices} device(s) signed up" size=11 fg=c_muted height=16
+  ]
+
+  alerts_card = ui.Card pad=14 spacing=8 radius=14 bg=c_surface border=c_border children=[
+    ui.Label text="Desktop alerts & sign-in screen" size=14 bold=true fg=c_text height=20,
+    ui.Row spacing=8 height=30 children=[
+      chip_btn "Preview 5-min Warning Toast" "toggle:preview",
+      chip_btn "Preview Sign-in Tile" "toggle:greeter"
+    ]
+  ]
+  [pw_card, push_card, alerts_card]
+
+def build_settings_view ctl:ScreenTimeController -> Array[El]
+  mut pw_msg = "Saved on server"
+  if not ctl.wifi_password_set
+    pw_msg = "Not set"
+  router_card = ui.Card pad=14 spacing=8 radius=14 bg=c_surface border=c_border children=[
+    ui.Label text="Wi-Fi router" size=14 bold=true fg=c_text height=20,
+    ui.WrapLabel text="Switches 2.4 GHz and 5 GHz radios when Wi-Fi is out of time, in downtime, or locked (Netgear Nighthawk RS200)." size=12 fg=c_muted,
+    ui.Row spacing=10 height=22 children=[
+      ui.Label text="Router URL:" size=12 bold=true fg=c_muted width=90 height=18,
+      ui.Label text=ctl.wifi_url size=12 mono=true fg=c_text height=18 flex=1
+    ],
+    ui.Row spacing=10 height=22 children=[
+      ui.Label text="Username:" size=12 bold=true fg=c_muted width=90 height=18,
+      ui.Label text="${ctl.wifi_user} · Password: $pw_msg" size=12 fg=c_text height=18 flex=1
+    ],
+    ui.Switch label="Switch the Wi-Fi by its schedule and time" checked=ctl.wifi_enabled action="wifi:toggle"
+  ]
+
+  mut tab_btns: Array[El] = []
+  mut ti: i64 = 0
+  for lbl in ["Check", "Turn on", "Turn off"]
+    mut bg = ui.rgba 0 0 0 0
+    mut fg = c_muted
+    if ctl.wifi_script_tab == ti
+      bg = c_surface
+      fg = c_text
+    tab_btns.push (ui.Button text=lbl height=26 pad=12 radius=8 size=12 bold=(ctl.wifi_script_tab == ti) has_bg=true bg=bg has_fg=true fg=fg action="script_tab:$ti")
+    ti += 1
+
+  mut code = storage.DEFAULT_STATUS_SCRIPT
+  if ctl.wifi_script_tab == 1
+    code = storage.DEFAULT_ON_SCRIPT
+  elif ctl.wifi_script_tab == 2
+    code = storage.DEFAULT_OFF_SCRIPT
+
+  mut test_row: Array[El] = [
+    ui.Button text="Test script" height=28 pad=14 radius=14 size=12 primary=true action="wifi:test"
+  ]
+  if not ctl.wifi_test_msg.is_empty
+    test_row.push (ui.Label text=ctl.wifi_test_msg size=11 fg=c_ok height=18 flex=1)
+
+  scripts_card = ui.Card pad=14 spacing=8 radius=14 bg=c_surface border=c_border children=[
+    ui.Label text="Router scripts (QuickJS sandbox)" size=14 bold=true fg=c_text height=20,
+    ui.Row spacing=2 pad=3 height=32 radius=10 has_bg=true bg=c_surface2 children=tab_btns,
+    ui.Card pad=10 spacing=4 radius=10 bg=c_bg border=c_border children=[
+      ui.WrapLabel text=code size=11 fg=c_muted
+    ],
+    ui.Row spacing=8 height=30 children=test_row
+  ]
+  [router_card, scripts_card]
+
+def build_popup_overlay ctl:ScreenTimeController win_w:i64 -> Array[El]
+  mut overlays: Array[El] = []
+  if ctl.popup_kind == "custom_kid" and ctl.popup_target >= 0
+    ti = ctl.popup_target
+    overlays.push (ui.Menu x=(win_w / 2 - 60) y=250 width=200 dismiss_action="menu:close" children=[
+      ui.MenuItem text="+5 minutes" action="bonus:$ti:5",
+      ui.MenuItem text="+10 minutes" action="bonus:$ti:10",
+      ui.MenuItem text="+20 minutes" action="bonus:$ti:20",
+      ui.MenuSeparator,
+      ui.MenuItem text="+90 minutes" action="bonus:$ti:90",
+      ui.MenuItem text="+120 minutes" action="bonus:$ti:120"
+    ])
+  elif ctl.popup_kind == "custom_req" and ctl.popup_target >= 0
+    ri = ctl.popup_target
+    overlays.push (ui.Menu x=(win_w / 2) y=145 width=200 dismiss_action="menu:close" children=[
+      ui.MenuItem text="Grant +5 min" action="req_resolve:$ri:5",
+      ui.MenuItem text="Grant +10 min" action="req_resolve:$ri:10",
+      ui.MenuItem text="Grant +90 min" action="req_resolve:$ri:90",
+      ui.MenuSeparator,
+      ui.MenuItem text="Decline (No)" action="req_resolve:$ri:0"
+    ])
+  elif ctl.popup_kind == "map_acct"
+    mut items: Array[El] = [
+      ui.MenuItem text="Not limited" action="map_set:"
+    ]
+    for c in ctl.children
+      items.push (ui.MenuItem text=c.name action="map_set:${c.username}")
+    overlays.push (ui.Menu x=(win_w - 230) y=180 width=200 dismiss_action="menu:close" children=items)
+  overlays
+
+def build_toast_overlay ctl:ScreenTimeController win_w:i64 win_h:i64 -> El
+  glass_bg = ui.rgba 26 28 34 248
+  glass_rim = ui.rgba 255 255 255 58
+  card = ui.Card pad=14 spacing=8 width=daemon.TOAST_W radius=14 bg=glass_bg border=glass_rim children=[
+    ui.Row spacing=8 height=22 children=[
+      ui.Button text="!" width=20 height=20 pad=0 radius=10 size=11 bold=true has_bg=true bg=c_warn has_fg=true fg=(ui.rgb 20 20 22) action="preview:dismiss",
+      ui.Label text="Screen time warning" size=13 bold=true fg=c_warn height=20 flex=1,
+      ui.Button text="@icon:window-close-symbolic|window-close" width=22 height=22 pad=4 radius=11 size=11 has_bg=true bg=c_surface2 has_fg=true fg=c_muted action="preview:dismiss"
+    ],
+    ui.Label text="${ctl.preview_minutes} minutes of screen time left" size=15 bold=true fg=c_text height=20,
+    ui.Progress value=92 height=6,
+    ui.Row spacing=6 height=28 children=[
+      ui.Button text="Request +15m" height=26 pad=10 radius=13 size=11 primary=true action="preview:req15",
+      ui.Button text="My parent is here" height=26 pad=10 radius=13 size=11 has_bg=true bg=c_surface2 has_fg=true fg=c_text action="toggle:greeter"
+    ]
+  ]
+  ui.Popup x=(win_w - daemon.TOAST_W - 18) y=(win_h - daemon.TOAST_H - 18) width=daemon.TOAST_W dismiss_action="preview:dismiss" children=[card]
+
+def build_greeter_overlay ctl:ScreenTimeController win_w:i64 -> El
+  glass_bg = ui.rgba 26 28 34 249
+  glass_rim = ui.rgba 255 255 255 58
+  mut rows: Array[El] = [
+    ui.Row spacing=8 height=24 children=[
+      ui.Label text="Screen time — Sign-in Credential Tile" size=14 bold=true fg=c_text height=22 flex=1,
+      ui.Button text="@icon:window-close-symbolic|window-close" width=22 height=22 pad=4 radius=11 size=11 has_bg=true bg=c_surface2 has_fg=true fg=c_muted action="greeter:close"
+    ]
+  ]
+  for c in ctl.children
+    rem = app_controller.child_remaining_min c
+    mut st = "${policy.fmt_minutes rem} left"
+    mut st_fg = c_ok
+    if c.locked
+      st = "Locked"
+      st_fg = c_off
+    rows.push (ui.Row spacing=8 height=24 children=[
+      ui.Label text=c.name size=12 bold=true fg=c_text height=18 flex=1,
+      ui.Label text=st size=12 bold=true fg=st_fg height=18
+    ])
+  rows.push (ui.Divider)
+  rows.push (ui.Row spacing=8 height=30 children=[
+    ui.Button text="Request more time" height=28 pad=12 radius=14 size=12 primary=true action="greeter:req15",
+    ui.Button text="My parent is here (+30m)" height=28 pad=12 radius=14 size=12 has_bg=true bg=c_surface2 has_fg=true fg=c_text action="greeter:parent_approve"
+  ])
+  card = ui.Card pad=16 spacing=10 width=380 radius=14 bg=glass_bg border=glass_rim children=rows
+  ui.Popup x=(win_w / 2 - 190) y=140 width=380 dismiss_action="greeter:close" children=[card]
+
+def render_screentime_window ctl:ScreenTimeController win_w:i64 win_h:i64 scroll_y:i64 -> UiTree
+  mut page_title = "Today"
+  mut body_items: Array[El] = []
+  if ctl.active_tab == "history"
+    page_title = "History"
+    body_items = build_history_view ctl
+  elif ctl.active_tab == "schedules"
+    page_title = "Schedules"
+    body_items = build_schedules_view ctl
+  elif ctl.active_tab == "computers"
+    page_title = "Computers"
+    body_items = build_computers_view ctl
+  elif ctl.active_tab == "account"
+    page_title = "Account"
+    body_items = build_account_view ctl
+  elif ctl.active_tab == "settings"
+    page_title = "Settings"
+    body_items = build_settings_view ctl
+  else
+    page_title = "Today"
+    body_items = build_today_view ctl
+
+  mut hdr_children: Array[El] = [
+    ui.Label text=page_title size=18 bold=true fg=c_text height=24 flex=1
+  ]
+  if not ctl.status_banner.is_empty
+    hdr_children.push (ui.Button text=ctl.status_banner height=24 pad=10 radius=12 size=11 enabled=false has_bg=true bg=c_accent_soft has_fg=true fg=c_accent)
+  hdr_children.push ui.ChromeButtons
+
+  hdr = ui.Row spacing=10 pad=12 height=46 has_bg=true bg=c_topbar children=hdr_children
+  scroll = ui.Scroll scroll_y=scroll_y pad=16 spacing=12 flex=1 children=body_items
+
+  main_pane = ui.Column spacing=0 flex=1 has_bg=true bg=c_bg children=[
+    hdr,
+    scroll
+  ]
+
+  mut root_children: Array[El] = [
+    ui.Row spacing=0 flex=1 has_bg=true bg=c_bg children=[
+      build_sidebar ctl,
+      main_pane
+    ]
+  ]
+  for ov in (build_popup_overlay ctl win_w)
+    root_children.push ov
+  if ctl.show_preview
+    root_children.push (build_toast_overlay ctl win_w win_h)
+  if ctl.show_greeter
+    root_children.push (build_greeter_overlay ctl win_w)
+
+  root = ui.Column spacing=0 has_bg=true bg=c_bg children=root_children
+  ui.build_themed root ui.hearth_dark win_w win_h

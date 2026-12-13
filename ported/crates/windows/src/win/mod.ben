@@ -1,0 +1,30 @@
+## Auto-ported from mod.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+
+## Windows platform pieces. Everything here is `unsafe` FFI kept behind small safe functions.
+# mod pipe
+# mod platform
+# use windows::core::PCWSTR
+## A NUL-terminated UTF-16 copy of `s`, for passing to Win32.
+# rs:mod.rs:9
+def wide s:String -> Array[i64]
+  s.encode_utf16.chain (once 0)
+
+# rs:mod.rs:13
+def pcwstr w:Array[i64] -> PCWSTR
+  PCWSTR w.as_ptr
+
+## A UTF-16 buffer up to its first NUL.
+# rs:mod.rs:18
+def from_wide w:Array[i64] -> String
+  mut r_end = (w.position (fn (c) = c == 0)) ?? w.length
+  String_from_utf16_lossy w[0:r_end]
+
+## Where the service keeps its configuration, state and log.
+# rs:mod.rs:24
+def DATA_DIR -> String
+  "C:\\ProgramData\\screentime"

@@ -1,0 +1,193 @@
+## Auto-ported from push.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+
+## Web Push straight from the server to the parent's browser, no extra app or service.
+## Keys are VAPID (RFC 8292); payloads are encrypted per RFC 8291 by `web-push-native`.
+# use crate::db::RequestRow
+# use anyhow::{Context,Result}
+# use base64ct::{Base64UrlUnpadded,Encoding}
+# use chrono::Utc
+# use serde::{Deserialize,Serialize}
+# use sqlx::SqlitePool
+# use web_push_native::jwt_simple::algorithms::ES256KeyPair
+# use web_push_native::{Auth,WebPushBuilder,p256::PublicKey}
+# rs:push.rs:13
+def VAPID_SETTING -> String
+  "vapid_private_key"
+## The server's VAPID key pair, created and saved on first use.
+# rs:push.rs:16
+def vapid_keypair db:SqlitePool -> Result[ES256KeyPair]
+  mut saved = await ((sqlx_query_scalar "SELECT value FROM settings WHERE key = ?").bind VAPID_SETTING).fetch_optional db?
+  _if0 = saved
+  if _if0.is_some
+    mut saved = _if0.unwrap
+    mut bytes = (Base64UrlUnpadded_decode_vec saved).map_err (fn (e) = anyhow_macro "{e}")?
+    return (ES256KeyPair_from_bytes bytes).map_err (fn (e) = anyhow_macro "{e}")
+  mut kp = ES256KeyPair_generate
+  await (((sqlx_query "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)").bind VAPID_SETTING).bind (Base64UrlUnpadded_encode_string kp.to_bytes)).execute db?
+  await Box_pin (vapid_keypair db)
+
+## The public key browsers need as `applicationServerKey`, base64url.
+# rs:push.rs:36
+def public_key db:SqlitePool -> Result[String]
+  mut kp = await vapid_keypair db?
+  mut secret = web_push_native_p256_SecretKey_from_slice kp.to_bytes?
+  Ok (Base64UrlUnpadded_encode_string (secret.public_key.to_encoded_point false))
+
+## A browser push subscription, as `PushSubscription.toJSON()` gives it.
+# rs:push.rs:45
+struct Subscription
+  endpoint: String
+  keys: SubscriptionKeys
+  label: Option[String]
+
+def Subscription_default -> Subscription
+  Subscription
+    endpoint: ""
+    label: None
+
+# rs:push.rs:53
+struct SubscriptionKeys
+  p256dh: String
+  auth: String
+
+def SubscriptionKeys_default -> SubscriptionKeys
+  SubscriptionKeys
+    p256dh: ""
+    auth: ""
+
+# rs:push.rs:58
+def subscribe db:SqlitePool sub:Subscription -> Result[i64]
+  ensure_macro (sub.endpoint.starts_with "https://") "push endpoint must be https"
+  builder_for sub.endpoint sub.keys.p256dh sub.keys.auth?
+  await ((((((sqlx_query "INSERT INTO push_subscriptions (endpoint, p256dh, auth, label, created_at) VALUES (?, ?, ?, ?, ?)\n         ON CONFLICT (endpoint) DO UPDATE SET p256dh = excluded.p256dh, auth = excluded.auth, label = excluded.label").bind sub.endpoint).bind sub.keys.p256dh).bind sub.keys.auth).bind sub.label).bind Utc_now.to_rfc3339).execute db?
+  Ok 
+
+# rs:push.rs:76
+def unsubscribe db:SqlitePool endpoint:String -> Result[i64]
+  await ((sqlx_query "DELETE FROM push_subscriptions WHERE endpoint = ?").bind endpoint).execute db?
+  Ok 
+
+# rs:push.rs:81
+def subscription_count db:SqlitePool -> Result[i64]
+  Ok (await (sqlx_query_scalar "SELECT COUNT(*) FROM push_subscriptions").fetch_one db?)
+
+# rs:push.rs:85
+def builder_for endpoint:String p256dh:String auth:String -> Result[WebPushBuilder]
+  mut key = (Base64UrlUnpadded_decode_vec p256dh).map_err (fn (e) = anyhow_macro "p256dh: {e}")?
+  mut auth = (Base64UrlUnpadded_decode_vec auth).map_err (fn (e) = anyhow_macro "auth: {e}")?
+  ensure_macro (auth.length == 16) "auth secret must be 16 bytes"
+  Ok (WebPushBuilder_new (endpoint.parse.context "endpoint"?) ((PublicKey_from_sec1_bytes key).context "p256dh"?) (Auth_clone_from_slice auth))
+
+## What the service worker turns into a notification.
+# rs:push.rs:98
+struct Payload
+  title: String
+  body: String
+  url: String
+  tag: Option[String]
+  actions: Array[PayloadAction]
+
+def Payload_default -> Payload
+  Payload
+    title: ""
+    body: ""
+    url: ""
+    tag: None
+    actions: []
+
+# rs:push.rs:111
+struct PayloadAction
+  title: String
+  url: String
+
+def PayloadAction_default -> PayloadAction
+  PayloadAction
+    title: ""
+    url: ""
+
+# rs:push.rs:116
+def request_payload row:RequestRow page_url:String quick:Array[Tuple[i64, String]] -> Payload
+  mut asked = match_expr row.requested_minutes
+  mut body = "Asking for $asked on ${row.host}."
+  _if1 = row.reason
+  if _if1.is_some
+    mut reason = _if1.unwrap
+    body += " “$reason”"
+  Payload
+    title: "${row.username} wants more screen time"
+    body: body
+    url: page_url
+    tag: (Some "request-${row.username}")
+    actions: (quick |> map (fn (m, url) = PayloadAction { title: "+$m min", url: url }))
+
+## Send `payload` to every subscribed browser, dropping subscriptions the push service says are gone.
+## Returns how many deliveries were accepted.
+# rs:push.rs:136
+def send_all db:SqlitePool http:Client contact:String payload:Payload -> Result[i64]
+  mut subs = await (sqlx_query_as "SELECT id, endpoint, p256dh, auth FROM push_subscriptions").fetch_all db?
+  if subs.is_empty
+    return Ok 0
+  mut body = serde_json_to_vec payload?
+  mut kp = await vapid_keypair db?
+  mut built = subs |> map fn (id, endpoint, p256dh, auth)
+    mut req = (builder_for endpoint p256dh auth).and_then (fn (b) = ((b.with_vapid kp contact).build body).map_err (fn (e) = anyhow_macro "{e}"))
+    [id, req]
+  mut delivered = 0
+  for _for2 in built
+    mut id = _for2[0]
+    mut request = _for2[1]
+    mut result = async
+    if true
+      _tup3 = request?.into_parts
+      mut parts = _tup3[0]
+      mut body = _tup3[1]
+      mut req = ((http.post parts.uri).body body).header "Urgency" "high"
+      for _for4 in parts.headers
+        mut name = _for4[0]
+        mut value = _for4[1]
+        req = req.header name value
+      Ok (await req.send?)
+    .
+    await
+    _m5 = result
+    match _m5
+      Ok ->
+        mut resp = _m5.unwrap
+        if resp.status.is_success
+          delivered += 1
+      Ok ->
+        mut resp = _m5.unwrap
+        if rs_compat.matches_pat resp.status.as_u16
+          info_macro id "push subscription expired, removing"
+          await ((sqlx_query "DELETE FROM push_subscriptions WHERE id = ?").bind id).execute db?
+      Ok ->
+        mut resp = _m5.unwrap
+        mut status = resp.status
+        mut body = (await resp.text).unwrap_or_default
+        warn_macro id %
+        status
+        , % body
+        ,
+        "push rejected"
+        )
+      Err ->
+        mut e = _m5.unwrap
+        warn_macro id "push failed: {e:#}"
+  Ok delivered
+
+# --- mod tests (rs:push.rs:184) ---
+# use super::*
+# rs:push.rs:188
+def vapid_key_is_created_once -> i64
+  mut dir = tempfile_tempdir.unwrap
+  mut db = (await crate_open_db ("sqlite://" + ((dir.path.join "t.db").display) + "")).unwrap
+  mut a = (await public_key db).unwrap
+  mut b = (await public_key db).unwrap
+  assert_eq_macro a b
+  assert_eq_macro (Base64UrlUnpadded_decode_vec a).unwrap.length 65
+

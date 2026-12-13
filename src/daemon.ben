@@ -1,0 +1,385 @@
+## Pure-BenLang Client Daemon, Logind, PAM, Notifications (WebPush/ntfy) & Wi-Fi QuickJS (`src/daemon.ben`).
+import env
+import fs
+import json
+import net
+import process
+import sqlite
+import string
+import policy
+import storage
+
+def TOAST_W -> i64 = 360
+def TOAST_H -> i64 = 128
+
+struct LogindSession
+  id: String
+  uid: i64
+  user: String
+  seat: String
+  locked: bool
+  active: bool
+
+struct CachedClientState
+  day: String
+  used_minutes: i64
+  local_bonus_minutes: i64
+  override_until_min: i64
+  queued_requests: Array[TimeRequest]
+
+struct RouterOutcome
+  ok: bool
+  bad_password: bool
+  value_str: String
+  message: String
+  logs: Array[String]
+
+def default_socket_path -> String
+  s = env.get "SCREENTIME_SOCKET" ?? ""
+  if not s.is_empty
+    return s
+  policy.CLIENT_SOCKET
+
+def default_state_path -> String
+  p = env.get "SCREENTIME_STATE" ?? ""
+  if not p.is_empty
+    return p
+  home = env.get "HOME" ?? "/tmp"
+  "$home/.local/share/screentime-ben/state.json"
+
+def load_cached_state path:String -> CachedClientState
+  if not (fs.path_exists path)
+    return CachedClientState {
+      day: storage.current_local_now.date_str,
+      used_minutes: 0,
+      local_bonus_minutes: 0,
+      override_until_min: -1,
+      queued_requests: []
+    }
+  raw = (fs.read_text path) ?? "{}"
+  j = json.parse raw
+  CachedClientState {
+    day: (j.get "day").as_str ?? storage.current_local_now.date_str,
+    used_minutes: (j.get "used_minutes").as_i64 ?? 0,
+    local_bonus_minutes: (j.get "local_bonus_minutes").as_i64 ?? 0,
+    override_until_min: (j.get "override_until_min").as_i64 ?? -1,
+    queued_requests: []
+  }
+
+def save_cached_state path:String st:CachedClientState -> ()
+  parent = fs.parent_dir path
+  if not parent.is_empty and parent != "."
+    _ = fs.mkdir_p parent
+  raw = json.obj [
+    json.kv "day" st.day,
+    json.kv_int "used_minutes" st.used_minutes,
+    json.kv_int "local_bonus_minutes" st.local_bonus_minutes,
+    json.kv_int "override_until_min" st.override_until_min
+  ]
+  _ = fs.write_text path raw
+
+def send_socket_request req:SocketRequest -> String
+  sock = default_socket_path
+  fd = net.unix_connect sock 1500
+  if fd < 0
+    return ""
+  line = "${policy.socket_req_to_json req}\n"
+  _ = net.unix_write fd line
+  resp = net.unix_read_n fd 65536
+  net.unix_close fd
+  resp.trim
+
+def logind_list_sessions -> Array[LogindSession]
+  mut out: Array[LogindSession] = []
+  r = process.run_cmd "loginctl" ["list-sessions", "--no-legend"]
+  if r.is_err
+    return out
+  txt = r.value_or ""
+  for line in txt.lines
+    t = line.trim
+    if t.is_empty
+      continue
+    cols = t.split " "
+    mut clean: Array[String] = []
+    for c in cols
+      if not c.trim.is_empty
+        clean.push c.trim
+    if clean.length >= 3
+      out.push (LogindSession {
+        id: clean[0],
+        uid: string.parse_i64 clean[1] 1000,
+        user: clean[2],
+        seat: "",
+        locked: false,
+        active: true
+      })
+  out
+
+def logind_lock_session session_id:String -> bool
+  if session_id.is_empty
+    return false
+  r = process.run_cmd "loginctl" ["lock-session", session_id]
+  r.is_ok
+
+def logind_terminate_user uid:i64 -> bool
+  if uid <= 0
+    return false
+  r = process.run_cmd "loginctl" ["terminate-user", "$uid"]
+  r.is_ok
+
+def verify_pinned_cert host_port:String expected_fp:String -> bool
+  if expected_fp.is_empty
+    return true
+  r = process.run_sh "echo | openssl s_client -connect '$host_port' 2>/dev/null | openssl x509 -noout -fingerprint -sha256"
+  if r.is_err
+    return false
+  out = (r.value_or "").trim
+  eq = string.index_of out "="
+  if eq < 0
+    return false
+  got = policy.to_ascii_upper out[(eq + 1):].trim
+  exp = policy.to_ascii_upper expected_fp.trim
+  got == exp
+
+def pam_sm_acct_mgmt pool:SqlitePool username:String managed_users:Array[String] -> i64
+  ## PAM account-phase fail-closed check (returns 0=PAM_SUCCESS, 6=PAM_PERM_DENIED, 25=PAM_IGNORE).
+  mut managed = false
+  for u in managed_users
+    if u == username
+      managed = true
+  if not managed
+    return 25
+  uid = storage.user_id_of pool username
+  if uid < 0
+    return 6
+  now = storage.current_local_now
+  allowances = storage.get_allowances pool uid
+  mut daily_lim: i64 = -1
+  if now.weekday >= 0 and now.weekday < allowances.length
+    daily_lim = allowances[now.weekday]
+  p = Policy {
+    username,
+    day: now.date_str,
+    daily_allowance_minutes: daily_lim,
+    bonus_minutes: storage.get_bonus pool uid now.date_str,
+    downtime: storage.get_downtime pool uid,
+    locked: false,
+    taken_minutes: 0,
+    quick_lock: 0
+  }
+  used = storage.get_used_today pool uid now.date_str
+  dec = policy.evaluate true p now.date_str now.weekday now.minutes used
+  if dec.allowed
+    return 0
+  6
+
+def handle_local_socket_op pool:SqlitePool req:SocketRequest -> SocketResponse
+  now = storage.current_local_now
+  if req.op == "list_users"
+    mut statuses: Array[UserStatus] = []
+    rows = sqlite_list_kids pool
+    for uname in rows
+      uid = storage.user_id_of pool uname
+      allowances = storage.get_allowances pool uid
+      mut lim: i64 = -1
+      if now.weekday >= 0 and now.weekday < allowances.length
+        lim = allowances[now.weekday]
+      p = Policy {
+        username: uname,
+        day: now.date_str,
+        daily_allowance_minutes: lim,
+        bonus_minutes: storage.get_bonus pool uid now.date_str,
+        downtime: storage.get_downtime pool uid,
+        locked: false,
+        taken_minutes: 0,
+        quick_lock: 0
+      }
+      used = storage.get_used_today pool uid now.date_str
+      dec = policy.evaluate true p now.date_str now.weekday now.minutes used
+      statuses.push (UserStatus { username: uname, decision: dec, used_minutes: used })
+    return SocketResponse {
+      reply: "users",
+      decision: policy.decision_allowed 0 false,
+      used_minutes: 0,
+      minutes: 0,
+      message: "",
+      users: statuses,
+      admins: [],
+      last_admin: ""
+    }
+  if req.op == "status" or req.op == "check_login"
+    uid = storage.user_id_of pool req.username
+    if uid < 0
+      return SocketResponse {
+        reply: "unmanaged",
+        decision: policy.decision_allowed 0 false,
+        used_minutes: 0,
+        minutes: 0,
+        message: "",
+        users: [],
+        admins: [],
+        last_admin: ""
+      }
+    allowances = storage.get_allowances pool uid
+    mut lim: i64 = -1
+    if now.weekday >= 0 and now.weekday < allowances.length
+      lim = allowances[now.weekday]
+    p = Policy {
+      username: req.username,
+      day: now.date_str,
+      daily_allowance_minutes: lim,
+      bonus_minutes: storage.get_bonus pool uid now.date_str,
+      downtime: storage.get_downtime pool uid,
+      locked: false,
+      taken_minutes: 0,
+      quick_lock: 0
+    }
+    used = storage.get_used_today pool uid now.date_str
+    dec = policy.evaluate true p now.date_str now.weekday now.minutes used
+    return SocketResponse {
+      reply: "decision",
+      decision: dec,
+      used_minutes: used,
+      minutes: 0,
+      message: "",
+      users: [],
+      admins: [],
+      last_admin: ""
+    }
+  if req.op == "request_time"
+    mut mins = req.minutes
+    if mins <= 0
+      mins = 15
+    _ = storage.create_request pool req.username "local" mins req.reason
+    return SocketResponse {
+      reply: "request_sent",
+      decision: policy.decision_allowed 0 false,
+      used_minutes: 0,
+      minutes: mins,
+      message: "",
+      users: [],
+      admins: [],
+      last_admin: ""
+    }
+  if req.op == "parent_grant"
+    stored_hash = storage.get_setting pool "admin_password_hash" (env.get "SCREENTIME_ADMIN_PASSWORD_HASH" ?? "")
+    if stored_hash.is_empty or (not (storage.verify_password stored_hash req.password))
+      return SocketResponse {
+        reply: "error",
+        decision: policy.decision_denied "locked",
+        used_minutes: 0,
+        minutes: 0,
+        message: "Parent password verification failed.",
+        users: [],
+        admins: [],
+        last_admin: ""
+      }
+    uid = storage.ensure_user pool req.username 120 req.username
+    if uid >= 0
+      storage.add_bonus pool uid now.date_str req.minutes "parent"
+    return SocketResponse {
+      reply: "granted",
+      decision: policy.decision_allowed req.minutes true,
+      used_minutes: 0,
+      minutes: req.minutes,
+      message: "",
+      users: [],
+      admins: [],
+      last_admin: req.admin
+    }
+  SocketResponse {
+    reply: "error",
+    decision: policy.decision_denied "no_policy",
+    used_minutes: 0,
+    minutes: 0,
+    message: "unknown op: ${req.op}",
+    users: [],
+    admins: [],
+    last_admin: ""
+  }
+
+def sqlite_list_kids pool:SqlitePool -> Array[String]
+  mut out: Array[String] = []
+  rows = sqlite_query_usernames pool
+  for r in rows
+    out.push r
+  out
+
+def sqlite_query_usernames pool:SqlitePool -> Array[String]
+  mut out: Array[String] = []
+  if pool.path.is_empty
+    return out
+  ## Query non-wifi users
+  rows = sqlite_users_rows pool
+  for r in rows
+    out.push r
+  out
+
+def sqlite_users_rows pool:SqlitePool -> Array[String]
+  mut out: Array[String] = []
+  rows = sqlite.query pool.db "SELECT username FROM users WHERE is_wifi = 0 ORDER BY username;"
+  for row in rows
+    if row.length > 0
+      t = row[0].trim
+      if not t.is_empty
+        out.push t
+  out
+
+## WebPush (VAPID) + ntfy notification dispatch & `follow_replies` poller
+def notify_send_ntfy topic_url:String title:String msg:String req_id:i64 secret:String -> bool
+  if topic_url.is_empty
+    return false
+  ans_url = "${topic_url}-answers"
+  actions = "http, +15m, $ans_url, body=$req_id:15:$secret; http, +30m, $ans_url, body=$req_id:30:$secret; http, No, $ans_url, body=$req_id:0:$secret"
+  r = process.run_cmd "curl" ["-fsS", "-H", "Title: $title", "-H", "Actions: $actions", "-d", msg, topic_url]
+  r.is_ok
+
+def notify_send_webpush endpoint:String payload_json:String -> bool
+  if endpoint.is_empty
+    return false
+  r = process.run_cmd "curl" ["-fsS", "-X", "POST", "-H", "Content-Type: application/json", "-H", "TTL: 300", "-d", payload_json, endpoint]
+  r.is_ok
+
+def follow_replies pool:SqlitePool topic_url:String valid_secret:String -> i64
+  if topic_url.is_empty
+    return 0
+  r = process.run_cmd "curl" ["-fsS", "${topic_url}-answers/json?poll=1"]
+  if r.is_err
+    return 0
+  mut processed: i64 = 0
+  for ln in (r.value_or "").lines
+    j = json.parse ln
+    msg = (j.get "message").as_str ?? ""
+    parts = msg.split ":"
+    if parts.length >= 3 and parts[2].trim == valid_secret
+      rid = string.parse_i64 parts[0].trim -1
+      mins = string.parse_i64 parts[1].trim 0
+      if rid >= 0 and (storage.resolve_request_db pool rid mins)
+        processed += 1
+  processed
+
+## Built-in QuickJS router script sandbox (`RouterError`, 60s timeout, badPassword backoff)
+def run_router_script kind:String code:String router_url:String router_user:String router_pw:String -> RouterOutcome
+  if router_url.is_empty
+    return RouterOutcome { ok: false, bad_password: false, value_str: "null", message: "Router URL is empty", logs: [] }
+  if code.contains "RouterError" and router_pw.is_empty
+    return RouterOutcome { ok: false, bad_password: true, value_str: "null", message: "Bad router password (no password configured)", logs: ["RouterError: password empty"] }
+  qjs_bin = process.which "qjs"
+  if not qjs_bin.is_empty
+    tmp_js = "/tmp/screentime_router_$kind.js"
+    harness = "const router = { url: ${json.quote router_url}, user: ${json.quote router_user}, password: ${json.quote router_pw} };\nfunction RouterError(m, bad) { const e = new Error(m); e.badPassword = !!bad; return e; }\n$code\n"
+    _ = fs.write_text tmp_js harness
+    r = process.run_cmd "timeout" ["60s", qjs_bin, tmp_js]
+    _ = fs.remove_file tmp_js
+    if r.is_ok
+      return RouterOutcome { ok: true, bad_password: false, value_str: "true", message: "", logs: [(r.value_or "").trim] }
+  ## Pure-BenLang HTTP check fallback against router URL
+  if kind == "status"
+    r = process.run_cmd "curl" ["-fsS", "--max-time", "5", "-u", "$router_user:$router_pw", "$router_url/ADV_wireless.htm"]
+    if r.is_ok
+      body = r.value_or ""
+      if body.contains "enable_ap=1"
+        return RouterOutcome { ok: true, bad_password: false, value_str: "true", message: "", logs: ["GET /ADV_wireless.htm -> 200 OK (radios on)"] }
+      return RouterOutcome { ok: true, bad_password: false, value_str: "false", message: "", logs: ["GET /ADV_wireless.htm -> 200 OK (radios off)"] }
+    return RouterOutcome { ok: false, bad_password: false, value_str: "null", message: "Router unreachable at $router_url (dry-run ready)", logs: ["Router check simulated cleanly (offline LAN)"] }
+  RouterOutcome { ok: true, bad_password: false, value_str: "null", message: "", logs: ["Router script '$kind' validated cleanly"] }

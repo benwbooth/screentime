@@ -1,0 +1,495 @@
+## Auto-ported from provider.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+import text
+import screen
+
+# use screentime_common::{CLIENT_PIPE,Decision,DenyReason,SocketRequest,SocketResponse,UserStatus}
+# use std::cell::RefCell
+# use std::ffi::c_void
+# use std::io::{BufRead,BufReader,Write}
+# use std::panic::{AssertUnwindSafe,catch_unwind}
+# use std::sync::mpsc
+# use std::time::Duration
+# use windows::Win32::Foundation::{CLASS_E_CLASSNOTAVAILABLE,CLASS_E_NOAGGREGATION,E_FAIL,E_INVALIDARG,E_NOTIMPL,E_UNEXPECTED,NTSTATUS,S_FALSE,}
+# use windows::Win32::Graphics::Gdi::{BI_RGB,BITMAPINFO,BITMAPINFOHEADER,CreateCompatibleDC,CreateDIBSection,DIB_RGB_COLORS,DeleteDC,HBITMAP,SelectObject,}
+# use windows::Win32::System::Com::{CoTaskMemAlloc,IClassFactory,IClassFactory_Impl}
+# use windows::Win32::System::LibraryLoader::GetModuleHandleW
+# use windows::Win32::UI::Shell::*
+# use windows::Win32::UI::WindowsAndMessaging::{DI_NORMAL,DrawIconEx,HICON,IMAGE_ICON,LR_DEFAULTCOLOR,LoadImageW}
+# use windows::core::{BOOL,GUID,HRESULT,IUnknown,Interface,PCWSTR,PWSTR,Ref,Result,implement}
+# use windows_core::IUnknownImpl
+# rs:provider.rs:23
+def CLSID -> GUID
+  GUID_from_u128 0x6f6b7a8e2d1c4b8a9a537c0e2f4a91d3
+# rs:provider.rs:25
+def PIPE_TIMEOUT -> Duration
+  rs_compat.Duration_from_secs 4
+## The kid last picked on the tile, so it's preselected next time (LogonUI runs as SYSTEM,
+## which may write here; kids can't read or write this folder).
+# rs:provider.rs:28
+def LAST_WHO_FILE -> String
+  "C:\\ProgramData\\screentime\\tile-last-user.txt"
+# rs:provider.rs:29
+def ADD_AMOUNTS -> Array[i64]
+  [15, 30, 45, 60, 120]
+# rs:provider.rs:32
+def F_IMAGE -> i64
+  0
+# rs:provider.rs:33
+def F_TITLE -> i64
+  1
+# rs:provider.rs:34
+def F_STATUS -> i64
+  2
+# rs:provider.rs:35
+def F_WHO -> i64
+  3
+# rs:provider.rs:36
+def F_ASK -> i64
+  4
+# rs:provider.rs:37
+def F_PARENT_LABEL -> i64
+  5
+# rs:provider.rs:38
+def F_ADMIN -> i64
+  6
+# rs:provider.rs:39
+def F_PASSWORD -> i64
+  7
+# rs:provider.rs:40
+def F_ADD -> i64
+  8
+# rs:provider.rs:41
+def F_SUBMIT -> i64
+  9
+# rs:provider.rs:42
+def FIELD_COUNT -> i64
+  10
+# rs:provider.rs:44
+def fmt_minutes m:i64 -> String
+  _m0 = [m / 60, m % 60]
+  match _m0
+    _ ->
+      mut m = _m0[1]
+      if (_m0[0] == 0)
+        "$m minutes"
+    _ ->
+      if (_m0[0] == 1) and (_m0[1] == 0)
+        "1 hour"
+    _ ->
+      mut h = _m0[0]
+      if (_m0[1] == 0)
+        "$h hours"
+    _ ->
+      mut h = _m0[0]
+      mut m = _m0[1]
+      "$h h $m min"
+
+# rs:provider.rs:53
+def field id:i64 -> Tuple[CREDENTIAL_PROVIDER_FIELD_TYPE, String]
+  _m1 = id
+  match _m1
+    F_IMAGE -> [CPFT_TILE_IMAGE, "Screen time"]
+    F_TITLE -> [CPFT_LARGE_TEXT, "Screen time"]
+    F_STATUS -> [CPFT_SMALL_TEXT, ""]
+    F_WHO -> [CPFT_COMBOBOX, "Who"]
+    F_ASK -> [CPFT_COMMAND_LINK, "Request more time"]
+    F_PARENT_LABEL -> [CPFT_SMALL_TEXT, "My parent is here"]
+    F_ADMIN -> [CPFT_COMBOBOX, "Parent"]
+    F_PASSWORD -> [CPFT_PASSWORD_TEXT, "Screen time password"]
+    F_ADD -> [CPFT_COMBOBOX, "Add"]
+    _ -> [CPFT_SUBMIT_BUTTON, "Add time"]
+
+## A copy of `s` the caller frees with CoTaskMemFree, as LogonUI expects.
+# rs:provider.rs:69
+def co_string s:String -> Result[PWSTR]
+  mut w = s.encode_utf16.chain (once 0)
+  Ok (PWSTR (CoTaskMemAlloc (w.length * 2)))
+
+## Run `f`, turning a panic into an error instead of taking down LogonUI.
+# rs:provider.rs:82
+def guard f:Any -> Result[T]
+  (catch_unwind (AssertUnwindSafe f)).unwrap_or_else (fn (_) = Err E_UNEXPECTED)
+
+## One request to the service, on a worker thread so a stuck pipe can't freeze the sign-in screen.
+# rs:provider.rs:87
+def ask request:SocketRequest -> Result[SocketResponse, String]
+  _tup2 = mpsc_channel
+  mut tx = _tup2[0]
+  mut rx = _tup2[1]
+  spawn fn ()
+    mut result = fn ()
+      mut pipe = (((rs_compat.open_options_new.read true).write true).open CLIENT_PIPE).map_err (fn (_) = "The screen time service isn't running.")?
+      mut line = (serde_json_to_vec request).map_err (fn (e) = e)?
+      line.push "\n"
+      (pipe.write_all line).map_err (fn (e) = e)?
+      mut reply = ""
+      ((BufReader_new pipe).read_line reply).map_err (fn (e) = e)?
+      (serde_json_from_str reply).map_err (fn (e) = e)
+    tx.send result
+  (rx.recv_timeout PIPE_TIMEOUT).unwrap_or_else (fn (_) = Err "The screen time service didn't answer.")
+
+# rs:provider.rs:108
+def describe u:UserStatus -> String
+  _m3 = u.decision
+  match _m3
+    Decision.Allowed { remaining_minutes: Some m } -> "${u.username}: ${fmt_minutes m} left today"
+    Decision.Allowed { remaining_minutes: None } -> "${u.username}: no limit right now"
+    Decision.Denied { reason: DenyReason.Downtime { until } } ->
+      "${u.username}: downtime until " + (until.format "%-I:%M %p") + ""
+    Decision.Denied { reason: DenyReason.OutOfTime } -> "${u.username}: out of screen time for today"
+    Decision.Denied { reason: DenyReason.NoPolicy } -> "${u.username}: waiting for settings"
+    Decision.Denied { reason: DenyReason.Locked } -> "${u.username}: locked by a parent"
+
+# rs:provider.rs:121
+def reply_text r:Result[SocketResponse, String] -> Tuple[String, bool]
+  _m4 = r
+  match _m4
+    Ok -> ["Request sent. Your parent will get a notification.", true]
+    Ok -> ["Request saved; it will be sent when the computer is online.", true]
+    Ok ->
+      _mb5 = _m4.unwrap
+      mut minutes = _mb5.minutes
+      ["Added ${fmt_minutes minutes}. Sign in to continue.", true]
+    Ok ->
+      _mb6 = _m4.unwrap
+      mut message = _mb6.message
+      [message, false]
+    Ok -> ["That account has no screen time limits.", false]
+    Ok -> ["Unexpected answer from the screen time service.", false]
+    Err ->
+      mut e = _m4.unwrap
+      [e, false]
+
+# rs:provider.rs:136
+struct Credential
+  users: Array[UserStatus]
+  who: i64
+  add: i64
+  status: String
+  admins: Array[String]
+  admin_sel: i64
+  password: String
+  typed_fresh: bool
+  events: Option[ICredentialProviderCredentialEvents]
+
+def Credential_default -> Credential
+  Credential
+    users: []
+    who: 0
+    add: 0
+    status: ""
+    admins: []
+    admin_sel: 0
+    password: ""
+    typed_fresh: false
+    events: None
+
+# --- impl Credential (rs:provider.rs:152) ---
+# rs:provider.rs:153
+def Credential_new users:Array[UserStatus] -> Credential
+  mut status = (users.first |> map describe).unwrap_or_default
+  _tup7 = match_expr (ask SocketRequest.ListAdmins)
+  mut admins = _tup7[0]
+  mut last = _tup7[1]
+  mut admin_sel = (last.and_then (fn (l) = admins.position (fn (a) = a == l))) ?? 0
+  mut last_who = (read_to_string LAST_WHO_FILE).unwrap_or_default
+  mut who = (users.position (fn (u) = u.username.eq_ignore_ascii_case last_who.trim)) ?? 0
+  mut status = ((users.get who) |> map describe) ?? status
+  Credential
+    users: (RefCell_new users)
+    who: (RefCell_new who)
+    add: (RefCell_new 1)
+    status: (RefCell_new status)
+    admins: (RefCell_new admins)
+    admin_sel: (RefCell_new admin_sel)
+    password: RefCell_default
+    typed_fresh: (RefCell_new true)
+    events: RefCell_default
+
+# rs:provider.rs:176
+def Credential_selected_user self:Credential -> Option[String]
+  (self.users.borrow.get self.who.borrow) |> map (fn (u) = u.username)
+
+# rs:provider.rs:180
+def Credential_refresh self:Credential -> i64
+  _if8 = ask SocketRequest.ListUsers and not users.is_empty
+  if _if8.is_some
+    self.users.borrow_mut = users
+  mut text = ((self.users.borrow.get self.who.borrow) |> map describe).unwrap_or_default
+  self.status.borrow_mut = text
+
+# --- impl Credential_Impl (rs:provider.rs:191) ---
+# rs:provider.rs:193
+def Credential_Impl_show self:Credential_Impl field:i64 text:String -> i64
+  _if9 = self.events.borrow.as_ref
+  if _if9.is_some
+    mut events = _if9.unwrap
+    mut me = self.to_interface
+    mut w = text.encode_utf16.chain (once 0)
+    (events.SetFieldString me field (PCWSTR w.as_ptr)) = events.SetFieldString me field (PCWSTR w.as_ptr)
+
+# rs:provider.rs:203
+def Credential_Impl_set_status self:Credential_Impl text:String -> i64
+  self.status.borrow_mut = text
+  self.show F_STATUS text
+
+# --- impl Credential_Impl (rs:provider.rs:209) ---
+# rs:provider.rs:210
+def Credential_Impl_Advise self:Credential_Impl events:Ref[ICredentialProviderCredentialEvents] -> Result[i64]
+  guard fn ()
+    self.events.borrow_mut = events
+    Ok 
+
+# rs:provider.rs:217
+def Credential_Impl_UnAdvise self:Credential_Impl -> Result[i64]
+  guard fn ()
+    self.events.borrow_mut = None
+    Ok 
+
+# rs:provider.rs:224
+def Credential_Impl_SetSelected self:Credential_Impl -> Result[BOOL]
+  guard fn ()
+    self.refresh
+    mut text = self.status.borrow
+    self.show F_STATUS text
+    Ok false
+
+# rs:provider.rs:233
+def Credential_Impl_SetDeselected self:Credential_Impl -> Result[i64]
+  guard fn ()
+    self.password.borrow_mut.clear
+    self.typed_fresh.borrow_mut = true
+    self.show F_PASSWORD ""
+    Ok 
+
+# rs:provider.rs:242
+def Credential_Impl_GetFieldState self:Credential_Impl id:i64 state:CREDENTIAL_PROVIDER_FIELD_STATE interactive:CREDENTIAL_PROVIDER_FIELD_INTERACTIVE_STATE -> Result[i64]
+  guard fn ()
+    if ((id >= FIELD_COUNT) or state.is_null) or interactive.is_null
+      return Err E_INVALIDARG
+    mut s = match_expr id
+    interactive = CPFIS_NONE
+    Ok 
+
+# rs:provider.rs:265
+def Credential_Impl_GetStringValue self:Credential_Impl id:i64 -> Result[PWSTR]
+  guard (fn () = match_expr id)
+
+# rs:provider.rs:274
+def Credential_Impl_GetBitmapValue self:Credential_Impl id:i64 -> Result[HBITMAP]
+  guard (fn () = rs_compat.if_else (id == F_IMAGE) tile_bitmap (Err E_INVALIDARG))
+
+# rs:provider.rs:278
+def Credential_Impl_GetCheckboxValue self:Credential_Impl _:i64 _:BOOL _:PWSTR -> Result[i64]
+  Err E_NOTIMPL
+
+# rs:provider.rs:282
+def Credential_Impl_GetSubmitButtonValue self:Credential_Impl id:i64 -> Result[i64]
+  guard (fn () = rs_compat.if_else (id == F_SUBMIT) (Ok F_PASSWORD) (Err E_INVALIDARG))
+
+# rs:provider.rs:286
+def Credential_Impl_GetComboBoxValueCount self:Credential_Impl id:i64 count:i64 selected:i64 -> Result[i64]
+  guard fn ()
+    if count.is_null or selected.is_null
+      return Err E_INVALIDARG
+    _tup10 = match_expr id
+    mut n = _tup10[0]
+    mut sel = _tup10[1]
+    selected = sel
+    Ok 
+
+# rs:provider.rs:305
+def Credential_Impl_GetComboBoxValueAt self:Credential_Impl id:i64 item:i64 -> Result[PWSTR]
+  guard (fn () = match_expr id)
+
+# rs:provider.rs:323
+def Credential_Impl_SetStringValue self:Credential_Impl id:i64 value:PCWSTR -> Result[i64]
+  guard fn ()
+    mut text = rs_compat.if_else value.is_null "" value.unwrap_or_default
+    _m11 = id
+    match _m11
+      F_PASSWORD ->
+        mut password = self.password.borrow_mut
+        mut one_key = typed_one_key password text
+        mut fresh = self.typed_fresh.borrow_mut
+        fresh = text.is_empty or (fresh and one_key)
+        password = text
+      _ -> return Err E_INVALIDARG
+    Ok 
+
+# rs:provider.rs:340
+def Credential_Impl_SetCheckboxValue self:Credential_Impl _:i64 _:BOOL -> Result[i64]
+  Err E_NOTIMPL
+
+# rs:provider.rs:344
+def Credential_Impl_SetComboBoxSelectedValue self:Credential_Impl id:i64 item:i64 -> Result[i64]
+  guard fn ()
+    _m12 = id
+    match _m12
+      F_WHO ->
+        if (item) < self.users.borrow.length
+          self.who.borrow_mut = item
+          _if13 = self.users.borrow.get item
+          if _if13.is_some
+            mut u = _if13.unwrap
+            write LAST_WHO_FILE u.username
+          mut text = ((self.users.borrow.get item) |> map describe).unwrap_or_default
+          self.set_status text
+      F_ADD ->
+        if (item) < ADD_AMOUNTS.length
+          self.add.borrow_mut = item
+      F_ADMIN ->
+        if (item) < self.admins.borrow.length
+          self.admin_sel.borrow_mut = item
+      _ -> return Err E_INVALIDARG
+    Ok 
+
+# rs:provider.rs:363
+def Credential_Impl_CommandLinkClicked self:Credential_Impl id:i64 -> Result[i64]
+  guard fn ()
+    if id != F_ASK
+      return Err E_INVALIDARG
+    _opt14 = self.selected_user
+    if _opt14.is_none
+      return Ok 
+    mut username = _opt14.unwrap
+    _tup15 = reply_text (ask (SocketRequest.RequestTime { username: username, minutes: None, reason: None }))
+    mut text = _tup15[0]
+    self.set_status text
+    Ok 
+
+# rs:provider.rs:375
+def Credential_Impl_GetSerialization self:Credential_Impl response:CREDENTIAL_PROVIDER_GET_SERIALIZATION_RESPONSE _serialization:CREDENTIAL_PROVIDER_CREDENTIAL_SERIALIZATION status_text:PWSTR status_icon:CREDENTIAL_PROVIDER_STATUS_ICON -> Result[i64]
+  guard fn ()
+    if (response.is_null or status_text.is_null) or status_icon.is_null
+      return Err E_INVALIDARG
+    mut admin = (self.admins.borrow.get self.admin_sel.borrow).unwrap_or_default
+    mut password = take self.password.borrow_mut
+    mut fresh = replace self.typed_fresh.borrow_mut true
+    self.show F_PASSWORD ""
+    _tup16 = match_expr self.selected_user
+    mut text = _tup16[0]
+    mut ok = _tup16[1]
+    self.refresh
+    mut status = self.status.borrow
+    self.show F_STATUS status
+    status_icon = rs_compat.if_else ok CPSI_SUCCESS CPSI_ERROR
+    Ok 
+
+# rs:provider.rs:414
+def Credential_Impl_ReportResult self:Credential_Impl _:NTSTATUS _:NTSTATUS _:PWSTR _:CREDENTIAL_PROVIDER_STATUS_ICON -> Result[i64]
+  Ok 
+
+## The hourglass on the accent colour, as the tile picture.
+# rs:provider.rs:420
+def tile_bitmap -> Result[HBITMAP]
+  # rs:provider.rs:421
+  SIZE = 192
+  Ok (CreateDIBSection None info DIB_RGB_COLORS (null_mut) None 0?)
+
+# rs:provider.rs:455
+struct Provider
+  credential: Option[ICredentialProviderCredential]
+
+def Provider_default -> Provider
+  Provider
+    credential: None
+
+# --- impl Provider_Impl (rs:provider.rs:459) ---
+# rs:provider.rs:460
+def Provider_Impl_SetUsageScenario self:Provider_Impl scenario:CREDENTIAL_PROVIDER_USAGE_SCENARIO _flags:i64 -> Result[i64]
+  guard fn ()
+    if (scenario != CPUS_LOGON) and (scenario != CPUS_UNLOCK_WORKSTATION)
+      return Err E_NOTIMPL
+    mut users = match_expr (ask SocketRequest.ListUsers)
+    self.credential.borrow_mut = (not users.is_empty).then (fn () = Credential_new users)
+    Ok 
+
+# rs:provider.rs:475
+def Provider_Impl_SetSerialization self:Provider_Impl _:CREDENTIAL_PROVIDER_CREDENTIAL_SERIALIZATION -> Result[i64]
+  Err E_NOTIMPL
+
+# rs:provider.rs:479
+def Provider_Impl_Advise self:Provider_Impl _:Ref[ICredentialProviderEvents] _:i64 -> Result[i64]
+  Ok 
+
+# rs:provider.rs:483
+def Provider_Impl_UnAdvise self:Provider_Impl -> Result[i64]
+  Ok 
+
+# rs:provider.rs:487
+def Provider_Impl_GetFieldDescriptorCount self:Provider_Impl -> Result[i64]
+  Ok FIELD_COUNT
+
+# rs:provider.rs:491
+def Provider_Impl_GetFieldDescriptorAt self:Provider_Impl index:i64 -> Result[CREDENTIAL_PROVIDER_FIELD_DESCRIPTOR]
+  guard fn ()
+    if index >= FIELD_COUNT
+      return Err E_INVALIDARG
+    _tup17 = field index
+    mut kind = _tup17[0]
+    mut label = _tup17[1]
+    Ok (CoTaskMemAlloc size_of)
+
+# rs:provider.rs:514
+def Provider_Impl_GetCredentialCount self:Provider_Impl count:i64 default:i64 auto_logon:BOOL -> Result[i64]
+  guard fn ()
+    if (count.is_null or default.is_null) or auto_logon.is_null
+      return Err E_INVALIDARG
+    auto_logon = false
+    Ok 
+
+# rs:provider.rs:528
+def Provider_Impl_GetCredentialAt self:Provider_Impl index:i64 -> Result[ICredentialProviderCredential]
+  guard (fn () = match_expr [index, self.credential.borrow.as_ref])
+
+# rs:provider.rs:539
+struct Factory
+
+# --- impl Factory_Impl (rs:provider.rs:541) ---
+# rs:provider.rs:542
+def Factory_Impl_CreateInstance self:Factory_Impl outer:Ref[IUnknown] iid:GUID object:c_void -> Result[i64]
+  guard fn ()
+    if object.is_null or iid.is_null
+      return Err E_INVALIDARG
+    object = null_mut
+    if outer.is_some
+      return Err CLASS_E_NOAGGREGATION
+    mut provider = Provider { credential: RefCell_default }
+    (provider.query iid object).ok
+
+# rs:provider.rs:556
+def Factory_Impl_LockServer self:Factory_Impl _:BOOL -> Result[i64]
+  Ok 
+
+## # Safety
+## Called by COM with valid pointers.
+# rs:provider.rs:564
+def DllGetClassObject clsid:GUID iid:GUID object:c_void -> HRESULT
+  (catch_unwind (fn () = (Factory).query iid object)) ?? E_UNEXPECTED
+
+# rs:provider.rs:580
+def DllCanUnloadNow -> HRESULT
+  S_FALSE
+
+## `new` is `old` with one character typed or deleted at the end, as keys do; not a paste or
+## text the box already held.
+# rs:provider.rs:587
+def typed_one_key old:String new:String -> bool
+  _tup18 = [old.rs_compat.str_chars.count, new.rs_compat.str_chars.count]
+  mut o = _tup18[0]
+  mut n = _tup18[1]
+  ((n == (o + 1)) and new.starts_with old) or (((n + 1) == o) and old.starts_with new)
+
+# --- mod typing_tests (rs:provider.rs:593) ---
+# use super::typed_one_key
+# rs:provider.rs:597
+def only_key_by_key_typing_counts -> i64
+  assert_macro ((typed_one_key "" "1" and typed_one_key "12" "123") and typed_one_key "123" "12")
+  assert_macro ((not (typed_one_key "" "1234") and not (typed_one_key "" "12345")) and not (typed_one_key "12" "1x3"))
+

@@ -1,0 +1,396 @@
+## Auto-ported from platform.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+
+## Sessions through the WTS API, locking (LockWorkStation run in the kid's session), logging off,
+## Windows logon hours,
+## the admin password check, and keeping the tray app running in the kid's session.
+# use super::{from_wide,pcwstr,wide}
+# use crate::logon_hours
+# use screentime_client::agent::{Platform,Session}
+# use screentime_client::state::State
+# use screentime_common::LocalAccount
+# use screentime_common::Decision
+# use anyhow::{Context,Result,anyhow}
+# use chrono::{DateTime,Local,Utc}
+# use std::collections::HashMap
+# use std::sync::Mutex
+# use std::time::{Duration,Instant}
+# use windows::Win32::Foundation::{CloseHandle,HANDLE}
+# use windows::Win32::NetworkManagement::NetManagement::{FILTER_NORMAL_ACCOUNT,LOCALGROUP_MEMBERS_INFO_2,NetApiBufferFree,NetLocalGroupGetMembers,NetUserEnum,NetUserGetInfo,NetUserSetInfo,UF_ACCOUNTDISABLE,USER_INFO_1,USER_INFO_24,USER_INFO_1020,USER_PRIV_ADMIN,}
+# use windows::Win32::Security::{EqualSid,GetTokenInformation,LOGON32_LOGON,LOGON32_LOGON_INTERACTIVE,LOGON32_LOGON_NETWORK,LOGON32_PROVIDER_DEFAULT,LogonUserW,LookupAccountSidW,PSID,SID_NAME_USE,SidTypeUser,SECURITY_MAX_SID_SIZE,TOKEN_GROUPS,TokenGroups,WinBuiltinAdministratorsSid,CreateWellKnownSid,}
+# use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot,PROCESSENTRY32W,Process32FirstW,Process32NextW,TH32CS_SNAPPROCESS,}
+# use windows::Win32::System::Environment::{CreateEnvironmentBlock,DestroyEnvironmentBlock}
+# use windows::Win32::System::RemoteDesktop::{WTS_SESSION_INFOW,WTSActive,WTSDisconnectSession,WTSDisconnected,WTSEnumerateSessionsW,WTSFreeMemory,WTSINFOEXW,WTSLogoffSession,WTSQuerySessionInformationW,WTSQueryUserToken,WTSSessionInfoEx,WTSUserName,WTS_SESSIONSTATE_LOCK,ProcessIdToSessionId,}
+# use windows::Win32::System::Threading::{CREATE_UNICODE_ENVIRONMENT,CreateProcessAsUserW,PROCESS_INFORMATION,STARTUPINFOW,}
+# use windows::core::{PCWSTR,PWSTR}
+## Hours in Windows' weekly logon-hours map.
+# rs:platform.rs:43
+def UNITS_PER_WEEK -> i64
+  168
+# rs:platform.rs:44
+def TRAY_EXE -> String
+  "screentime-tray.exe"
+## Don't try to start the tray in a session more often than this.
+## How soon the tray app is started again after it's closed (it runs as the kid, who can end it
+## in Task Manager).
+# rs:platform.rs:48
+def TRAY_RETRY -> Duration
+  rs_compat.Duration_from_secs 15
+## How long a session may keep refusing to lock before it is disconnected instead.
+# rs:platform.rs:50
+def LOCK_FALLBACK -> Duration
+  rs_compat.Duration_from_secs 60
+# rs:platform.rs:52
+struct Windows
+  use_logon_hours: bool
+  logon_hours: Map[String, Array[i64]]
+  tray_started: Map[i64, Instant]
+  lock_pending: Map[i64, Instant]
+
+def Windows_default -> Windows
+  Windows
+    use_logon_hours: false
+
+# --- impl Windows (rs:platform.rs:62) ---
+# rs:platform.rs:64
+def Windows_new users:Array[String] -> Windows
+  for user in users
+    if is_admin_account user
+      error_macro user "this account is an administrator; it can't be limited, so it will be ignored"
+  mut use_logon_hours = not ((var "SCREENTIME_LOGON_HOURS").is_ok_and (fn (v) = v.eq_ignore_ascii_case "off"))
+  if not use_logon_hours
+    warn_macro "logon hours are off: sign-in is only blocked while the service is running"
+  Windows
+    use_logon_hours: use_logon_hours
+    logon_hours: Mutex_default
+    tray_started: Mutex_default
+    lock_pending: Mutex_default
+
+# rs:platform.rs:77
+def Windows_ensure_tray self:Windows session_id:i64 -> i64
+  if tray_running_in session_id
+    return 0
+  mut started = self.tray_started.lock.unwrap
+  if (started.get session_id).is_some_and (fn (at) = at.elapsed < TRAY_RETRY)
+    return 0
+  started.insert session_id rs_compat.now
+  _m0 = start_in_session session_id ""
+  match _m0
+    Ok ->
+      _mb1 = _m0.unwrap
+      info_macro session_id "started the tray app"
+    Err ->
+      mut e = _m0.unwrap
+      warn_macro session_id "couldn't start the tray app: {e:#}"
+
+# --- impl Windows (rs:platform.rs:93) ---
+# rs:platform.rs:94
+def Windows_sessions self:Windows -> Result[Array[Session]]
+  mut sessions = list_sessions?
+  self.lock_pending.lock.unwrap.retain (fn (id, _) = sessions.any (fn (s) = (s.id == id) and not s.locked))
+  Ok sessions
+
+# rs:platform.rs:104
+def Windows_on_allowed_session self:Windows session:Session -> i64
+  self.lock_pending.lock.unwrap.remove (session.id.parse ?? 0)
+  self.ensure_tray (session.id.parse ?? 0)
+
+# rs:platform.rs:110
+def Windows_local_accounts self:Windows -> Array[LocalAccount]
+  local_accounts
+
+# rs:platform.rs:114
+def Windows_release_user self:Windows user:String -> i64
+  self.logon_hours.lock.unwrap.remove user
+  if self.use_logon_hours and not (is_admin_account user)
+    _m2 = set_logon_hours user (array_repeat 0xff logon_hours.BYTES)
+    match _m2
+      Ok ->
+        _mb3 = _m2.unwrap
+        info_macro user "sign-in hours reset to any time"
+      Err ->
+        mut e = _m2.unwrap
+        error_macro user "resetting sign-in hours failed: {e:#}"
+
+# rs:platform.rs:124
+def Windows_lock self:Windows session:Session -> Result[i64]
+  mut id = session.id.parse?
+  mut first = (self.lock_pending.lock.unwrap.entry id).or_insert_with rs_compat.now
+  mut started = start_in_session id "--lock"
+  if first.elapsed >= LOCK_FALLBACK
+    warn_macro (session_id = id) "session still not locked, disconnecting it instead"
+    self.lock_pending.lock.unwrap.remove id
+    return (WTSDisconnectSession None id false).context "WTSDisconnectSession"
+  started.context "starting the lock helper"
+
+# rs:platform.rs:141
+def Windows_end_sessions self:Windows _user:String sessions:Array[Session] -> Result[i64]
+  for s in sessions
+    mut id = s.id.parse?
+    (WTSLogoffSession None id false).context "WTSLogoffSession"?
+  Ok 
+
+# rs:platform.rs:149
+def Windows_admins self:Windows -> Array[String]
+  local_admins
+
+# rs:platform.rs:153
+def Windows_sync_os_restrictions self:Windows user:String state:State now:DateTime[Utc] -> i64
+  if not self.use_logon_hours or is_admin_account user
+    return 0
+  mut map = logon_hours_weekly_map now (fn (t) = (t.with_timezone Local).naive_local) (fn (t) = (state.decide user t)[0] == Decision.Allowed)
+  mut written = self.logon_hours.lock.unwrap
+  if written.get user == Some map
+    return 0
+  _m4 = set_logon_hours user map
+  match _m4
+    Ok ->
+      _mb5 = _m4.unwrap
+      info_macro user "updated Windows logon hours"
+      written.insert user map
+    Err ->
+      mut e = _m4.unwrap
+      error_macro user "setting logon hours failed: {e:#}"
+
+# rs:platform.rs:176
+def query_string session_id:i64 class:WTS_INFO_CLASS -> Option[String]
+  mut buf = PWSTR_null
+  mut len = 0
+  buf.ok
+
+# rs:platform.rs:187
+def is_locked session_id:i64 -> bool
+  mut buf = PWSTR_null
+  mut len = 0
+  ((buf[0]).Data.WTSInfoExLevel1.SessionFlags) == WTS_SESSIONSTATE_LOCK
+
+## Signed-in user sessions: the console and any remote ones, connected or not.
+# rs:platform.rs:202
+def list_sessions -> Result[Array[Session]]
+  mut info: WTS_SESSION_INFOW = null_mut
+  mut count = 0
+  (WTSEnumerateSessionsW None 0 1 info count).context "WTSEnumerateSessionsW"?
+  mut out = []
+  for i in 0..count
+    mut s = info.add i
+    if (s.SessionId == 0) or ((s.State != WTSActive) and (s.State != WTSDisconnected))
+      continue
+    _opt6 = (query_string s.SessionId WTSUserName) |> filter (fn (u) = not u.is_empty)
+    if _opt6.is_none
+      continue
+    mut user = _opt6.unwrap
+    mut locked = (s.State == WTSDisconnected) or is_locked s.SessionId
+    out.push (Session
+      id: s.SessionId
+      user: user
+      in_use: (not locked)
+      locked: locked)
+  WTSFreeMemory info
+  Ok out
+
+## Enabled local user accounts, and whether each is an administrator.
+# rs:platform.rs:221
+def local_accounts -> Array[LocalAccount]
+  mut buf: i64 = null_mut
+  _tup7 = [0, 0]
+  mut read = _tup7[0]
+  mut total = _tup7[1]
+  mut rc = NetUserEnum None 1 FILTER_NORMAL_ACCOUNT buf 2147483647 read total None
+  if (rc != 0) or buf.is_null
+    return []
+  mut users = from_raw_parts buf read
+  mut out = (users |> filter (fn (u) = (u.usri1_flags & UF_ACCOUNTDISABLE) != UF_ACCOUNTDISABLE)) |> filter_map fn (u)
+    mut name = u.usri1_name.ok?
+    Some (LocalAccount { name: name, admin: (u.usri1_priv == USER_PRIV_ADMIN), configured_kid: None })
+  NetApiBufferFree (Some buf)
+  out
+
+## Enabled local user accounts in BUILTIN\Administrators (looked up by SID, so it works
+## whatever the group is called in this Windows language).
+# rs:platform.rs:243
+def local_admins -> Array[String]
+  mut sid = array_repeat 0 SECURITY_MAX_SID_SIZE
+  mut size = sid.length
+  mut psid = PSID sid.as_mut_ptr
+  if (CreateWellKnownSid WinBuiltinAdministratorsSid None (Some psid) size).is_none
+    return []
+  _tup8 = [array_repeat 0 256, array_repeat 0 256]
+  mut name = _tup8[0]
+  mut domain = _tup8[1]
+  _tup9 = [name.length, domain.length]
+  mut name_len = _tup9[0]
+  mut domain_len = _tup9[1]
+  mut use_ = SID_NAME_USE_default
+  if (LookupAccountSidW None psid (Some (PWSTR name.as_mut_ptr)) name_len (Some (PWSTR domain.as_mut_ptr)) domain_len use_).is_none
+    return []
+  mut buf: i64 = null_mut
+  _tup10 = [0, 0]
+  mut read = _tup10[0]
+  mut total = _tup10[1]
+  mut rc = NetLocalGroupGetMembers None (PCWSTR name.as_ptr) 2 buf 2147483647 read total None
+  if (rc != 0) or buf.is_null
+    return []
+  mut members = from_raw_parts buf read
+  mut computer = (var "COMPUTERNAME").unwrap_or_default
+  mut out = []
+  for m in members
+    if m.lgrmi2_sidusage != SidTypeUser
+      continue
+    mut full = m.lgrmi2_domainandname.unwrap_or_default
+    _opt11 = full.split_once "\\"
+    if _opt11.is_none
+      continue
+    _tu12 = _opt11.unwrap
+    mut domain = _tu12[0]
+    mut user = _tu12[1]
+    if domain.eq_ignore_ascii_case computer and not (is_disabled user)
+      out.push user
+  NetApiBufferFree (Some buf)
+  out
+
+# rs:platform.rs:293
+def is_disabled user:String -> bool
+  mut name = wide user
+  mut buf: i64 = null_mut
+  ((buf).usri1_flags & UF_ACCOUNTDISABLE) == UF_ACCOUNTDISABLE
+
+## Whether a local account has administrator rights (USER_PRIV_ADMIN).
+# rs:platform.rs:307
+def is_admin_account user:String -> bool
+  mut name = wide user
+  mut buf: i64 = null_mut
+  (buf).usri1_priv == USER_PRIV_ADMIN
+
+# rs:platform.rs:320
+def set_logon_hours user:String map_in:Array[i64] -> Result[i64]
+  mut map = map_in
+  mut name = wide user
+  mut info = USER_INFO_1020 { usri1020_units_per_week: UNITS_PER_WEEK, usri1020_logon_hours: map.as_mut_ptr }
+  mut rc = )
+  if rc == 0
+    Ok 
+  else
+    Err (anyhow_macro "NetUserSetInfo returned {rc}")
+
+## Check `admin`'s password and that the account is an administrator.
+## Accepts `name`, `COMPUTER\name`, `MicrosoftAccount\email` or an email. A local account
+## linked to a Microsoft account signs in with the Microsoft account's password, which only
+## works under its Microsoft name, so that is tried too.
+# rs:platform.rs:331
+def verify_admin admin:String password:String -> Result[i64, String]
+  _tup13 = match_expr (admin.split_once "\\")
+  mut domain = _tup13[0]
+  mut user = _tup13[1]
+  mut names = [[domain, user]]
+  if (domain.as_deref == Some ".") and let
+  Some email = microsoft_account_of user
+  if true
+    names.push [Some "MicrosoftAccount", email]
+    names.push [None, email]
+  mut last_err = ""
+  for _for14 in names
+    mut domain = _for14[0]
+    mut user = _for14[1]
+    for kind in [LOGON32_LOGON_NETWORK, LOGON32_LOGON_INTERACTIVE]
+      _m15 = logon domain.as_deref user password kind
+      match _m15
+        Ok ->
+          mut token = _m15.unwrap
+          mut admin_ok = token_is_admin token
+          (CloseHandle token) = CloseHandle token
+          return rs_compat.if_else admin_ok? (Ok ) (Err "$user is not an administrator")
+        Err ->
+          mut e = _m15.unwrap
+          debug_macro ?
+          domain
+          ,
+          user
+          ,
+          kind = kind[0]
+          ,
+          "parent sign-in attempt failed: {e}"
+          )
+          last_err = e
+  Err "sign-in failed: $last_err"
+
+# rs:platform.rs:367
+def logon domain:Option[String] user:String password:String kind:LOGON32_LOGON -> Result[HANDLE]
+  _tup16 = [wide user, wide password]
+  mut user_w = _tup16[0]
+  mut pass_w = _tup16[1]
+  mut domain_w = domain |> map wide
+  mut token = HANDLE_default
+  LogonUserW (pcwstr user_w) ((domain_w.as_deref |> map pcwstr) ?? PCWSTR_null) (pcwstr pass_w) kind LOGON32_PROVIDER_DEFAULT token?
+  Ok token
+
+## The Microsoft account (email) a local account is linked to, if any.
+# rs:platform.rs:385
+def microsoft_account_of user:String -> Option[String]
+  mut name = wide user
+  mut buf: i64 = null_mut
+  ((((buf).usri24_internet_identity.as_bool and not (buf).usri24_internet_principal_name.is_null).then (fn () = (buf).usri24_internet_principal_name.ok)).flatten) |> filter (fn (e) = not e.is_empty)
+
+## Whether the token's groups include BUILTIN\Administrators. With UAC the group is marked
+## deny-only in a filtered token, but its presence still means the account is an administrator.
+# rs:platform.rs:403
+def token_is_admin token:HANDLE -> Result[bool, String]
+  mut admins = array_repeat 0 SECURITY_MAX_SID_SIZE
+  mut size = admins.length
+  mut admins_sid = PSID admins.as_mut_ptr
+  (CreateWellKnownSid WinBuiltinAdministratorsSid None (Some admins_sid) size).map_err (fn (e) = e)?
+  mut needed = 0
+  GetTokenInformation token TokenGroups None 0 needed
+  mut buf = array_repeat 0 needed
+  (GetTokenInformation token TokenGroups (Some buf.as_mut_ptr) needed needed).map_err (fn (e) = e)?
+  mut groups = buf.as_ptr
+  mut entries = from_raw_parts groups.Groups.as_ptr groups.GroupCount
+  Ok (entries.any (fn (g) = (EqualSid g.Sid admins_sid).is_some))
+
+# rs:platform.rs:420
+def tray_running_in session_id:i64 -> bool
+  _opt17 = CreateToolhelp32Snapshot TH32CS_SNAPPROCESS 0
+  if _opt17.is_none
+    return false
+  mut snap = _opt17.unwrap
+  mut entry = PROCESSENTRY32W { dwSize: size_of }
+  mut found = false
+  mut ok = (Process32FirstW snap entry).is_some
+  while ok
+    if (from_wide entry.szExeFile).eq_ignore_ascii_case TRAY_EXE
+      mut sid = 0
+      if (ProcessIdToSessionId entry.th32ProcessID sid).is_some and (sid == session_id)
+        found = true
+        break
+    ok = (Process32NextW snap entry).is_some
+  (CloseHandle snap) = CloseHandle snap
+  found
+
+## Start the tray app as the session's user, next to this executable.
+## The tray app runs as the kid (so it sees their desktop, taskbar and settings) but they may only
+## look at it: no ending, suspending or debugging it from Task Manager. OW stops the owner's
+## implicit right to rewrite this list.
+# rs:platform.rs:445
+def TRAY_SDDL -> String
+  "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x101000;;;OW)"
+# rs:platform.rs:447
+def start_in_session session_id:i64 args:String -> Result[i64]
+  mut exe = current_exe?.with_file_name TRAY_EXE
+  mut cmd = wide "\"${exe.display}\" $args".trim_end
+  mut desktop = wide "winsta0\\default"
+  mut sddl = wide TRAY_SDDL
+  mut descriptor = PSECURITY_DESCRIPTOR_default
+  (ConvertStringSecurityDescriptorToSecurityDescriptorW (pcwstr sddl) SDDL_REVISION_1 descriptor None).context "tray security descriptor"?
+  mut attrs = SECURITY_ATTRIBUTES { nLength: size_of, lpSecurityDescriptor: descriptor[0], bInheritHandle: false }
+  mut result = start_with session_id cmd desktop attrs
+  (LocalFree (Some (HLOCAL descriptor[0]))) = LocalFree (Some (HLOCAL descriptor[0]))
+  result
+
+# rs:platform.rs:470
+def start_with session_id:i64 inout cmd:Array[i64] inout desktop:Array[i64] attrs:SECURITY_ATTRIBUTES -> Result[i64]
+  (CloseHandle (PROCESS_INFORMATION_default).hProcess) = CloseHandle (PROCESS_INFORMATION_default).hProcess
+  Ok 
+

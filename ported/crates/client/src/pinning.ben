@@ -1,0 +1,71 @@
+## Auto-ported from pinning.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+
+## Trusting the server by its certificate's SHA-256 fingerprint, so a self-signed certificate
+## works without installing any CA.
+# use rustls::DigitallySignedStruct
+# use rustls::client::danger::{HandshakeSignatureValid,ServerCertVerified,ServerCertVerifier}
+# use rustls::crypto::{CryptoProvider,verify_tls12_signature,verify_tls13_signature}
+# use rustls::pki_types::{CertificateDer,ServerName,UnixTime}
+# use sha2::{Digest,Sha256}
+# use std::sync::Arc
+## Normalize a fingerprint as printed by `openssl x509 -fingerprint -sha256` or as plain hex.
+# rs:pinning.rs:12
+def parse_fingerprint s:String -> Option[Array[i64]]
+  mut value = (s.rsplit_once "=").map_or s (fn (_, v) = v)
+  mut hex = value.rs_compat.str_chars |> filter (fn (c) = (c != ":") and not c.is_whitespace)
+  (hex_decode hex).ok?.try_into.ok
+
+# rs:pinning.rs:18
+def fingerprint cert:Array[i64] -> Array[i64]
+  Sha256_digest cert
+
+# rs:pinning.rs:23
+struct PinnedVerifier
+  pin: Array[i64]
+  provider: CryptoProvider
+
+def PinnedVerifier_default -> PinnedVerifier
+  PinnedVerifier
+    pin: []
+
+# --- impl PinnedVerifier (rs:pinning.rs:28) ---
+# rs:pinning.rs:29
+def PinnedVerifier_verify_server_cert self:PinnedVerifier end_entity:CertificateDer _intermediates:Array[CertificateDer] _server_name:ServerName _ocsp:Array[i64] _now:UnixTime -> Result[ServerCertVerified, Error]
+  if fingerprint end_entity == self.pin
+    Ok ServerCertVerified_assertion
+  else
+    Err (rustls_Error_General "server certificate fingerprint ${hex_encode (fingerprint end_entity)} doesn't match the pinned one")
+
+# rs:pinning.rs:48
+def PinnedVerifier_verify_tls12_signature self:PinnedVerifier message:Array[i64] cert:CertificateDer dss:DigitallySignedStruct -> Result[HandshakeSignatureValid, Error]
+  verify_tls12_signature message cert dss self.provider.signature_verification_algorithms
+
+# rs:pinning.rs:57
+def PinnedVerifier_verify_tls13_signature self:PinnedVerifier message:Array[i64] cert:CertificateDer dss:DigitallySignedStruct -> Result[HandshakeSignatureValid, Error]
+  verify_tls13_signature message cert dss self.provider.signature_verification_algorithms
+
+# rs:pinning.rs:66
+def PinnedVerifier_supported_verify_schemes self:PinnedVerifier -> Array[SignatureScheme]
+  self.provider.signature_verification_algorithms.supported_schemes
+
+## A TLS client config that accepts only the certificate with this fingerprint.
+# rs:pinning.rs:72
+def pinned_config pin:Array[i64] -> ClientConfig
+  mut provider = Arc_new rustls_crypto_ring_default_provider
+  (((rustls_ClientConfig_builder_with_provider provider).with_safe_default_protocol_versions.expect "default protocol versions").dangerous.with_custom_certificate_verifier (Arc_new (PinnedVerifier { pin: pin, provider: provider }))).with_no_client_auth
+
+# --- mod tests (rs:pinning.rs:83) ---
+# use super::*
+# rs:pinning.rs:87
+def parses_openssl_and_plain_fingerprints -> i64
+  mut plain = "ab".rs_compat.str_repeat 32
+  mut openssl = "sha256 Fingerprint=" + ((array_repeat "AB" 32).join ":") + ""
+  assert_eq_macro (parse_fingerprint plain) (Some (array_repeat 0xab 32))
+  assert_eq_macro (parse_fingerprint openssl) (Some (array_repeat 0xab 32))
+  assert_eq_macro (parse_fingerprint "abcd") None
+

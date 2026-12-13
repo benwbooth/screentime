@@ -1,0 +1,78 @@
+## Auto-ported from screentime.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+
+## Command-line front end to the client daemon, for terminals and SSH.
+# use screentime_common::{CLIENT_SOCKET,Decision,SocketRequest,SocketResponse}
+# use anyhow::{Context,Result,bail}
+# use std::io::{BufRead,BufReader,Write}
+# rs:screentime.rs:7
+def USAGE -> String
+  "usage:\n  screentime status [USER]\n  screentime users                           every limited account on this computer\n  screentime request [MINUTES] [REASON...]   ask a parent for more time\n  screentime parent USER MINUTES             my parent is here: approve time with an admin password"
+# rs:screentime.rs:14
+def connect path:String -> Result[UnixStream]
+  connect path
+
+## On Windows the service listens on a named pipe, which opens like a file.
+# rs:screentime.rs:20
+def connect path:String -> Result[File]
+  ((rs_compat.open_options_new.read true).write true).open path
+
+# rs:screentime.rs:24
+def send request:SocketRequest -> Result[SocketResponse]
+  mut default = rs_compat.if_else (cfg_macro windows) screentime_common.CLIENT_PIPE CLIENT_SOCKET
+  mut socket = (var "SCREENTIME_SOCKET").unwrap_or_else (fn (_) = default)
+  mut stream = (connect socket).with_context (fn () = "connecting to $socket")?
+  mut line = serde_json_to_vec request?
+  line.push "\n"
+  stream.write_all line?
+  mut reply = ""
+  (BufReader_new stream).read_line reply?
+  Ok (serde_json_from_str reply?)
+
+# rs:screentime.rs:36
+def current_user -> Result[String]
+  (var (rs_compat.if_else (cfg_macro windows) "USERNAME" "USER")).context "can't tell who is signed in"
+
+# rs:screentime.rs:40
+def prompt label:String -> Result[String]
+  print "$label"
+  stdout.flush?
+  mut s = ""
+  stdin.read_line s?
+  Ok s.trim
+
+# rs:screentime.rs:48
+def report response:SocketResponse -> Result[i64]
+  _m0 = response
+  match _m0
+    SocketResponse.Decision { decision, used_minutes } ->
+      _m1 = decision
+      match _m1
+        Decision.Allowed { remaining_minutes: Some m } -> print "$m minutes left"
+        Decision.Allowed { remaining_minutes: None } -> print "No limit right now"
+        Decision.Denied { reason } -> print "$reason"
+      print "$used_minutes minutes used today"
+    SocketResponse.Unmanaged -> print "That account has no screen time limits."
+    SocketResponse.RequestSent -> print "Request sent."
+    SocketResponse.RequestQueued -> print "Request saved; it will be sent when the server is reachable."
+    SocketResponse.Granted { minutes } -> print "Added $minutes minutes."
+    SocketResponse.Warning { remaining_minutes } -> print "$remaining_minutes minutes left"
+    SocketResponse.Users { users } ->
+      for u in users
+        print "${u.username}: ${u.used_minutes} minutes used, ${u.decision}"
+    SocketResponse.Admins { admins, last } ->
+      for a in admins
+        print ("$a" + (rs_compat.if_else (last.as_deref == Some a) " (last used)" "") + "")
+    SocketResponse.Error { message } -> bail_macro "{message}"
+  Ok 
+
+# rs:screentime.rs:78
+def main -> Result[i64]
+  mut args = args.skip 1
+  mut request = match_expr (args |> map String_as_str).as_slice
+  report (send request?)
+

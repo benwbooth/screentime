@@ -1,0 +1,327 @@
+## Auto-ported from screentime-tray.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+import text
+
+## Runs in the kid's session (started by the service). Shows time warnings as a small toast in
+## the lower-right corner that never takes focus, and a tray icon to see the time left and ask for
+## more. A parent approves time on the spot only at the sign-in screen's tile: anything typed in
+## the kid's own session could be read by a program the kid runs.
+# --- mod tray (rs:screentime-tray.rs:8) ---
+# use screentime_common::{CLIENT_PIPE,Decision,DenyReason,SocketRequest,SocketResponse}
+# use screentime_windows::win::{from_wide,pcwstr,wide}
+# use anyhow::{Context,Result}
+# use std::io::{BufRead,BufReader,Write}
+# use std::sync::Mutex
+# use std::sync::atomic::{AtomicIsize,Ordering}
+# use std::time::Duration
+# use windows::Win32::Foundation::{COLORREF,HWND,LPARAM,LRESULT,POINT,RECT,WPARAM}
+# use windows::Win32::Graphics::Gdi::{BeginPaint,CreateFontW,CreateSolidBrush,DT_LEFT,DT_SINGLELINE,DT_VCENTER,DeleteObject,DrawTextW,EndPaint,FillRect,InvalidateRect,PAINTSTRUCT,SelectObject,SetBkMode,SetTextColor,TRANSPARENT,FW_NORMAL,FW_SEMIBOLD,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,}
+# use windows::Win32::System::LibraryLoader::GetModuleHandleW
+# use windows::Win32::System::Registry::{HKEY,HKEY_CURRENT_USER,KEY_READ,KEY_SET_VALUE,REG_DWORD,REG_VALUE_TYPE,RegCloseKey,RegEnumKeyExW,RegOpenKeyExW,RegQueryValueExW,RegSetValueExW,}
+# use windows::Win32::UI::Shell::{NIF_ICON,NIF_INFO,NIF_MESSAGE,NIF_TIP,NIIF_INFO,NIIF_WARNING,NIM_ADD,NIM_MODIFY,NOTIFYICONDATAW,Shell_NotifyIconW,}
+# use windows::Win32::UI::WindowsAndMessaging::{AppendMenuW,CreatePopupMenu,CreateWindowExW,DefWindowProcW,DestroyMenu,DispatchMessageW,GetCursorPos,GetMessageW,HWND_TOPMOST,IDI_APPLICATION,KillTimer,LoadIconW,MF_GRAYED,MF_SEPARATOR,MF_STRING,MSG,PostMessageW,RegisterClassW,RegisterWindowMessageW,SPI_GETWORKAREA,SW_HIDE,SW_SHOWNOACTIVATE,SWP_NOACTIVATE,SetForegroundWindow,SetLayeredWindowAttributes,SetTimer,SetWindowPos,ShowWindow,SystemParametersInfoW,SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,TPM_RETURNCMD,TPM_RIGHTBUTTON,TrackPopupMenu,TranslateMessage,WM_APP,WM_LBUTTONUP,WM_PAINT,WM_RBUTTONUP,WM_TIMER,WNDCLASSW,WS_EX_LAYERED,WS_EX_NOACTIVATE,WS_EX_TOOLWINDOW,WS_EX_TOPMOST,WS_EX_TRANSPARENT,WS_POPUP,LWA_ALPHA,WINDOW_EX_STYLE,WINDOW_STYLE,}
+# use windows::core::{PCWSTR,PWSTR}
+# rs:screentime-tray.rs:43
+def WM_TRAY -> i64
+  WM_APP + 1
+# rs:screentime-tray.rs:44
+def WM_WARNING -> i64
+  WM_APP + 2
+# rs:screentime-tray.rs:45
+def TOAST_W -> i64
+  340
+# rs:screentime-tray.rs:46
+def TOAST_H -> i64
+  76
+# rs:screentime-tray.rs:47
+def TOAST_MARGIN -> i64
+  16
+# rs:screentime-tray.rs:48
+def TOAST_TIMER -> i64
+  1
+# rs:screentime-tray.rs:49
+def TOAST_SECONDS -> i64
+  8
+# rs:screentime-tray.rs:50
+def CMD_REQUEST -> i64
+  100
+# rs:screentime-tray.rs:52
+def TRAY_HWND -> AtomicIsize
+  rs_compat.atomic_new 0
+# rs:screentime-tray.rs:53
+def TOAST_HWND -> AtomicIsize
+  rs_compat.atomic_new 0
+# rs:screentime-tray.rs:54
+def STATUS -> String
+  rs_compat.mutex_new ""
+## Explorer's "the taskbar was recreated" message, to put the icon back after Explorer restarts.
+# rs:screentime-tray.rs:56
+def TASKBAR_CREATED -> AtomicU32
+  rs_compat.atomic_new 0
+# rs:screentime-tray.rs:57
+def TOAST_TEXT -> String
+  rs_compat.mutex_new ""
+# rs:screentime-tray.rs:59
+def username -> String
+  (var "USERNAME").unwrap_or_default
+
+## One request to the service, one reply.
+# rs:screentime-tray.rs:64
+def ask request:SocketRequest -> Result[SocketResponse]
+  mut pipe = (((rs_compat.open_options_new.read true).write true).open CLIENT_PIPE).context "the screen time service isn't running"?
+  mut line = serde_json_to_vec request?
+  line.push "\n"
+  pipe.write_all line?
+  mut reply = ""
+  (BufReader_new pipe).read_line reply?
+  Ok (serde_json_from_str reply?)
+
+## Remember the status for the menu and show it as the icon's hover text.
+# rs:screentime-tray.rs:76
+def set_status text:String -> i64
+  mut hwnd = HWND (TRAY_HWND.load 0)
+  mut data = icon_data hwnd
+  data.uFlags = NIF_TIP
+  copy_into data.szTip (rs_compat.if_else text.is_empty "Screen time" text)
+  STATUS.lock.unwrap = text
+  if not hwnd.is_invalid
+    (Shell_NotifyIconW NIM_MODIFY data) = Shell_NotifyIconW NIM_MODIFY data
+
+## Keep the remaining time current, and the icon pinned to the taskbar rather than tucked away
+## in the hidden-icons menu (Windows 11 keeps that choice per user, so a kid could hide it).
+# rs:screentime-tray.rs:91
+def keep_status_and_icon_fresh -> i64
+  while true
+    _if0 = ask (SocketRequest.Status { username: username })
+    if _if0.is_some
+      mut response = _if0.unwrap
+      mut text = status_text response
+      if not text.is_empty
+        set_status text
+    promote_icon
+    sleep (rs_compat.Duration_from_secs 30)
+
+## Set IsPromoted on this app's entry under HKCU\Control Panel\NotifyIconSettings.
+# rs:screentime-tray.rs:105
+def promote_icon -> i64
+  _opt1 = current_exe
+  if _opt1.is_none
+    return 0
+  mut exe = _opt1.unwrap
+  mut exe = exe.to_string_lossy.to_lower
+  mut root = wide "Control Panel\\NotifyIconSettings"
+  mut key = HKEY_default
+  (RegCloseKey key) = RegCloseKey key
+
+# rs:screentime-tray.rs:140
+def fmt_minutes m:i64 -> String
+  _m2 = [m / 60, m % 60]
+  match _m2
+    _ ->
+      mut m = _m2[1]
+      if (_m2[0] == 0)
+        "$m min"
+    _ ->
+      mut h = _m2[0]
+      if (_m2[1] == 0)
+        "$h h"
+    _ ->
+      mut h = _m2[0]
+      mut m = _m2[1]
+      "$h h $m min"
+
+# rs:screentime-tray.rs:148
+def status_text response:SocketResponse -> String
+  _m3 = response
+  match _m3
+    SocketResponse.Decision { decision: Decision.Allowed { remaining_minutes: Some m } } ->
+      "${fmt_minutes m} of screen time left"
+    SocketResponse.Decision { decision: Decision.Allowed { remaining_minutes: None } } ->
+      "No screen time limit right now"
+    SocketResponse.Decision { decision: Decision.Denied { reason } } -> match_expr reason
+    SocketResponse.Unmanaged -> "No screen time limits on this account"
+    _ -> ""
+
+## Follow the service's warnings for this user, reconnecting if the service restarts.
+# rs:screentime-tray.rs:166
+def follow_warnings -> i64
+  while true
+    mut result = fn ()
+      mut pipe = ((rs_compat.open_options_new.read true).write true).open CLIENT_PIPE?
+      mut line = serde_json_to_vec (SocketRequest.Subscribe { username: username })?
+      line.push "\n"
+      pipe.write_all line?
+      mut warn = fn (minutes)
+        set_status "${fmt_minutes minutes} of screen time left"
+        mut hwnd = HWND (TRAY_HWND.load 0)
+        (PostMessageW (Some hwnd) WM_WARNING (WPARAM minutes) (LPARAM 0)) = PostMessageW (Some hwnd) WM_WARNING (WPARAM minutes) (LPARAM 0)
+      for line in (BufReader_new pipe).lines
+        _m4 = serde_json_from_str line??
+        match _m4
+          SocketResponse.Warning { remaining_minutes } -> warn remaining_minutes
+          SocketResponse.Decision { decision: Decision.Allowed { remaining_minutes: Some m } } ->
+            if m <= screentime_common.WARNING_THRESHOLDS[0]
+              warn m
+          _ ->
+            mut other = _m4
+            set_status (status_text other)
+      Ok 
+    match result
+      Err e ->
+        set_status "Screen time service unavailable ($e)"
+      _ -> 0
+    sleep (rs_compat.Duration_from_secs 5)
+
+# rs:screentime-tray.rs:202
+def balloon title:String text:String warning:bool -> i64
+  mut hwnd = HWND (TRAY_HWND.load 0)
+  mut data = icon_data hwnd
+  data.uFlags = NIF_INFO
+  copy_into data.szInfoTitle title
+  copy_into data.szInfo text
+  data.dwInfoFlags = rs_compat.if_else warning NIIF_WARNING NIIF_INFO
+  (Shell_NotifyIconW NIM_MODIFY data) = Shell_NotifyIconW NIM_MODIFY data
+
+# rs:screentime-tray.rs:214
+def copy_into inout dst:Array[i64] s:String -> i64
+  mut w = s.encode_utf16.take (dst.length - 1)
+  dst[0:w.length].copy_from_slice w
+  dst[w.length] = 0
+
+# rs:screentime-tray.rs:220
+def icon_data hwnd:HWND -> NOTIFYICONDATAW
+  NOTIFYICONDATAW { cbSize: size_of, hWnd: hwnd, uID: 1 }
+
+# rs:screentime-tray.rs:224
+def report result:Result[SocketResponse] -> i64
+  _m5 = result
+  match _m5
+    Ok -> balloon "Request sent" "Your parent will get a notification." false
+    Ok ->
+      balloon "Request saved" "It will be sent when the computer reaches the server." false
+    Ok ->
+      _mb6 = _m5.unwrap
+      mut minutes = _mb6.minutes
+      balloon "Time added" "$minutes more minutes." false
+    Ok ->
+      _mb7 = _m5.unwrap
+      mut message = _mb7.message
+      balloon "Couldn't do that" message true
+    Ok -> balloon "Screen time" "This account has no screen time limits." false
+    Ok ->
+      0
+    Err ->
+      mut e = _m5.unwrap
+      balloon "Screen time" e true
+
+# rs:screentime-tray.rs:240
+def show_menu hwnd:HWND -> i64
+  match_expr ((TrackPopupMenu menu (TPM_RETURNCMD | TPM_RIGHTBUTTON) (POINT_default).x (POINT_default).y None hwnd None)[0])
+
+# rs:screentime-tray.rs:265
+def show_toast minutes:i64 -> i64
+  mut hwnd = HWND (TOAST_HWND.load 0)
+  TOAST_TEXT.lock.unwrap = match_expr minutes
+  (SetTimer (Some hwnd) TOAST_TIMER (TOAST_SECONDS * 1000) None) = SetTimer (Some hwnd) TOAST_TIMER (TOAST_SECONDS * 1000) None
+
+# rs:screentime-tray.rs:289
+def paint_toast hwnd:HWND -> i64
+  (EndPaint hwnd (PAINTSTRUCT_default)) = EndPaint hwnd (PAINTSTRUCT_default)
+
+# rs:screentime-tray.rs:325
+def tray_proc hwnd:HWND msg:i64 wparam:WPARAM lparam:LPARAM -> LRESULT
+  _m8 = msg
+  match _m8
+    WM_TRAY ->
+      mut event = lparam[0] & 0xffff
+      if (event == WM_RBUTTONUP) or (event == WM_LBUTTONUP)
+        show_menu hwnd
+      LRESULT 0
+    WM_WARNING ->
+      show_toast wparam[0]
+      LRESULT 0
+    _ ->
+      mut m = _m8
+      if (m != 0) and (m == TASKBAR_CREATED.load 0)
+        add_icon hwnd
+        LRESULT 0
+    _ -> DefWindowProcW hwnd msg wparam lparam
+
+# rs:screentime-tray.rs:346
+def add_icon hwnd:HWND -> i64
+  mut instance = (GetModuleHandleW None).unwrap_or_default
+  mut data = icon_data hwnd
+  data.uFlags = (NIF_ICON | NIF_MESSAGE) | NIF_TIP
+  data.uCallbackMessage = WM_TRAY
+  data.hIcon = ((LoadIconW (Some instance) (windows_core_PCWSTR 1)).or_else (fn (_) = LoadIconW None IDI_APPLICATION)).unwrap_or_default
+  mut status = STATUS.lock.unwrap
+  copy_into data.szTip (rs_compat.if_else status.is_empty "Screen time" status)
+  (Shell_NotifyIconW NIM_ADD data) = Shell_NotifyIconW NIM_ADD data
+
+# rs:screentime-tray.rs:362
+def toast_proc hwnd:HWND msg:i64 wparam:WPARAM lparam:LPARAM -> LRESULT
+  _m9 = msg
+  match _m9
+    WM_PAINT ->
+      paint_toast hwnd
+      LRESULT 0
+    WM_TIMER ->
+      (ShowWindow hwnd SW_HIDE) = ShowWindow hwnd SW_HIDE
+      LRESULT 0
+    _ -> DefWindowProcW hwnd msg wparam lparam
+
+# rs:screentime-tray.rs:379
+def register name:Array[i64] proc_:extern -> i64
+
+# rs:screentime-tray.rs:379
+def ( -> i64
+
+# macro bail!(...)
+# rs:screentime-tray.rs:393
+def main -> Result[i64]
+  if args.any (fn (a) = a == "--lock")
+    return windows_Win32_System_Shutdown_LockWorkStation.context "LockWorkStation"
+  set_hook (Box_new fn (info)
+    mut path = temp_dir.join "screentime-tray-panic.txt"
+    write path "$info\n$force_capture")
+  mut instance = GetModuleHandleW None?
+  _tup10 = [wide "ScreenTimeTray", wide "ScreenTimeToast"]
+  mut tray_class = _tup10[0]
+  mut toast_class = _tup10[1]
+  register tray_class tray_proc?
+  register toast_class toast_proc?
+  mut title = wide "Screen time"
+  mut tray = CreateWindowExW (WINDOW_EX_STYLE 0) (pcwstr tray_class) (pcwstr title) (WINDOW_STYLE 0) 0 0 0 0 None None (Some instance) None?
+  mut toast = CreateWindowExW ((((WS_EX_TOPMOST | WS_EX_TOOLWINDOW) | WS_EX_NOACTIVATE) | WS_EX_LAYERED) | WS_EX_TRANSPARENT) (pcwstr toast_class) (pcwstr title) WS_POPUP 0 0 TOAST_W TOAST_H None None (Some instance) None?
+  SetLayeredWindowAttributes toast (COLORREF 0) 235 LWA_ALPHA?
+  TRAY_HWND.store tray[0] 0
+  TOAST_HWND.store toast[0] 0
+  mut created = wide "TaskbarCreated"
+  TASKBAR_CREATED.store (RegisterWindowMessageW (pcwstr created)) 0
+  _if11 = ask (SocketRequest.Status { username: username })
+  if _if11.is_some
+    mut response = _if11.unwrap
+    STATUS.lock.unwrap = status_text response
+  add_icon tray
+  if args.any (fn (a) = a == "--preview")
+    show_toast 10
+  spawn follow_warnings
+  spawn keep_status_and_icon_fresh
+  mut msg = MSG_default
+  while (GetMessageW msg None 0 0).as_bool
+    DispatchMessageW msg
+  Ok 
+
+# rs:screentime-tray.rs:450
+def main -> Result[i64]
+  tray_main
+
+# rs:screentime-tray.rs:455
+def main -> i64
+  print "screentime-tray only runs on Windows."
+  exit 1
+

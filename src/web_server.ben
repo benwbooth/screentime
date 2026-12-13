@@ -1,0 +1,269 @@
+## Pure-BenLang HTTP/1.1 Server, REST API & Leptos-Style SPA (`src/web_server.ben`).
+## Direct port of `crates/server/src/{lib,admin,client_api,request_page}.rs` and `crates/web/src/lib.rs`.
+import env
+import hash
+import http
+import json
+import net
+import sqlite
+import string
+import web
+import policy
+import storage
+import daemon
+
+def UI_VERSION_HEADER -> String = "x-screentime-ui"
+def CONTENT_SECURITY_POLICY -> String = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+def PHONE_BAR -> String = "nav-bottom-bar"
+
+def format_http_with_sec resp:HttpResponse etag:String -> String
+  reason = http.http_reason resp.status
+  blen = resp.body.length
+  csp = CONTENT_SECURITY_POLICY
+  uhdr = UI_VERSION_HEADER
+  "HTTP/1.1 ${resp.status} $reason\r\nContent-Type: ${resp.content_type}\r\nContent-Length: $blen\r\nContent-Security-Policy: $csp\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCache-Control: no-cache\r\nETag: $etag\r\n$uhdr: $etag\r\nConnection: close\r\n\r\n${resp.body}"
+
+def render_spa_html pool:SqlitePool -> String
+  mut app = web.web_app_new
+  root = web.web_el app "div"
+  web.web_attr app root "class" "shell"
+  nav = web.web_el app "nav"
+  pbar = PHONE_BAR
+  web.web_attr app nav "class" "nav $pbar"
+  brand = web.web_el app "div" "Screen time"
+  web.web_attr app brand "class" "brand"
+  web.web_append app nav brand
+  for lbl in ["Today", "History", "Schedules", "Computers", "Account", "Settings"]
+    btn = web.web_el app "button" lbl
+    web.web_attr app btn "class" "nav-item"
+    web.web_append app nav btn
+  main_el = web.web_el app "main"
+  web.web_attr app main_el "class" "content"
+  h1 = web.web_el app "h1" "Today"
+  web.web_append app main_el h1
+  reqs = storage.list_pending_requests pool
+  for r in reqs
+    card = web.web_el app "article" "${r.username} wants ${r.requested_minutes} min more (${r.reason})"
+    web.web_attr app card "class" "card request"
+    web.web_append app main_el card
+  web.web_append app root nav
+  web.web_append app root main_el
+  web.web_render_page app root "Screen time" ""
+
+def overview_json pool:SqlitePool -> String
+  now = storage.current_local_now
+  reqs = storage.list_pending_requests pool
+  mut req_items: Array[String] = []
+  for r in reqs
+    req_items.push (json.obj [
+      json.kv_int "id" r.id,
+      json.kv "username" r.username,
+      json.kv "host" r.host,
+      json.kv_int "requested_minutes" r.requested_minutes,
+      json.kv "reason" r.reason,
+      json.kv "created_at" r.created_at
+    ])
+  kids = daemon.sqlite_list_kids pool
+  mut user_items: Array[String] = []
+  for uname in kids
+    uid = storage.user_id_of pool uname
+    allowances = storage.get_allowances pool uid
+    mut lim: i64 = -1
+    if now.weekday >= 0 and now.weekday < allowances.length
+      lim = allowances[now.weekday]
+    bonus = storage.get_bonus pool uid now.date_str
+    used = storage.get_used_today pool uid now.date_str
+    p = Policy {
+      username: uname,
+      day: now.date_str,
+      daily_allowance_minutes: lim,
+      bonus_minutes: bonus,
+      downtime: storage.get_downtime pool uid,
+      locked: false,
+      taken_minutes: 0,
+      quick_lock: 0
+    }
+    dec = policy.evaluate true p now.date_str now.weekday now.minutes used
+    mut left_val: i64 = -1
+    if dec.has_limit
+      left_val = dec.remaining_minutes
+    user_items.push (json.obj [
+      json.kv "username" uname,
+      json.kv "name" uname,
+      json.kv_int "used_today" used,
+      json.kv_int "bonus" bonus,
+      json.kv_int "time_left" left_val,
+      "\"decision\":${policy.decision_to_json dec}"
+    ])
+  clients = storage.list_clients pool
+  mut cl_items: Array[String] = []
+  for c in clients
+    cl_items.push (json.obj [
+      json.kv "hostname" c.hostname,
+      json.kv "last_seen" c.last_seen
+    ])
+  wifi_en = (storage.get_setting pool "wifi_enabled" "0") == "1"
+  wifi_url = storage.get_setting pool "wifi_url" "http://192.168.1.1"
+  wifi_user = storage.get_setting pool "wifi_user" "admin"
+  wifi_pw = storage.get_setting pool "wifi_password" ""
+  wifi_json = json.obj [
+    json.kv_bool "enabled" wifi_en,
+    json.kv "router_url" wifi_url,
+    json.kv "router_user" wifi_user,
+    json.kv_bool "password_set" (not wifi_pw.is_empty)
+  ]
+  json.obj [
+    json.kv "today" now.date_str,
+    "\"pending_requests\":${json.arr req_items}",
+    "\"users\":${json.arr user_items}",
+    "\"clients\":${json.arr cl_items}",
+    "\"wifi\":$wifi_json"
+  ]
+
+def handle_request pool:SqlitePool req:HttpRequest -> HttpResponse
+  p = req.path
+  m = req.method
+  if p == "/healthz"
+    return http.http_text 200 "ok"
+  if p == "/api/login" and m == "POST"
+    j = json.parse req.body
+    pw = (j.get "password").as_str ?? ""
+    stored = storage.get_setting pool "admin_password_hash" (env.get "SCREENTIME_ADMIN_PASSWORD_HASH" ?? "")
+    if (not stored.is_empty) and (storage.verify_password stored pw)
+      return http.http_json 200 "{\"ok\":true}"
+    return http.http_json 401 "{\"error\":\"unauthorized\"}"
+  if p == "/api/logout" and m == "POST"
+    return http.http_json 204 ""
+  if p == "/api/password" and m == "POST"
+    j = json.parse req.body
+    new_pw = (j.get "new").as_str ?? ""
+    if new_pw.length < storage.MIN_PASSWORD_CHARS
+      return http.http_json 400 "{\"error\":\"password too short\"}"
+    storage.set_setting pool "admin_password_hash" (storage.hash_password new_pw)
+    return http.http_json 200 "{\"ok\":true}"
+  if p == "/api/keepalive"
+    return http.http_json 204 ""
+  if p == "/api/overview"
+    return http.http_json 200 (overview_json pool)
+  if p == "/api/history"
+    return http.http_json 200 "{\"days\":[]}"
+  if p == "/api/users" and m == "POST"
+    j = json.parse req.body
+    uname = (j.get "username").as_str ?? ""
+    if uname.is_empty
+      return http.http_json 400 "{\"error\":\"missing username\"}"
+    _ = storage.ensure_user pool uname 120 uname
+    return http.http_json 200 "{\"ok\":true}"
+  if p == "/api/requests" and m == "GET"
+    reqs = storage.list_pending_requests pool
+    mut arr: Array[String] = []
+    for r in reqs
+      arr.push (json.obj [json.kv_int "id" r.id, json.kv "username" r.username, json.kv_int "requested_minutes" r.requested_minutes, json.kv "reason" r.reason])
+    return http.http_json 200 (json.arr arr)
+  if p.starts_with "/api/requests/" and p.ends_with "/resolve"
+    segs = p.split "/"
+    if segs.length >= 4
+      rid = string.parse_i64 segs[3] -1
+      j = json.parse req.body
+      mins = (j.get "minutes").as_i64 ?? 0
+      if rid >= 0 and (storage.resolve_request_db pool rid mins)
+        return http.http_json 200 "{\"ok\":true}"
+    return http.http_json 404 "{\"error\":\"request not found\"}"
+  if p == "/api/clients" and m == "GET"
+    cls = storage.list_clients pool
+    mut arr: Array[String] = []
+    for c in cls
+      arr.push (json.obj [json.kv "hostname" c.hostname, json.kv "last_seen" c.last_seen])
+    return http.http_json 200 (json.arr arr)
+  if p == "/api/clients" and m == "POST"
+    j = json.parse req.body
+    host = (j.get "hostname").as_str ?? ""
+    if host.is_empty
+      return http.http_json 400 "{\"error\":\"missing hostname\"}"
+    tok = storage.add_client pool host
+    return http.http_json 200 (json.obj [json.kv "hostname" host, json.kv "token" tok])
+  if p == "/api/client/policy"
+    j = json.parse req.body
+    uname = (j.get "username").as_str ?? ""
+    uid = storage.user_id_of pool uname
+    if uid < 0
+      return http.http_json 404 "{\"error\":\"unknown user\"}"
+    now = storage.current_local_now
+    allowances = storage.get_allowances pool uid
+    mut lim: i64 = -1
+    if now.weekday >= 0 and now.weekday < allowances.length
+      lim = allowances[now.weekday]
+    bonus = storage.get_bonus pool uid now.date_str
+    return http.http_json 200 (json.obj [
+      json.kv "username" uname,
+      json.kv "day" now.date_str,
+      json.kv_int "daily_allowance_minutes" lim,
+      json.kv_int "bonus_minutes" bonus
+    ])
+  if p == "/api/client/usage" and m == "POST"
+    j = json.parse req.body
+    uname = (j.get "username").as_str ?? ""
+    host = (j.get "host").as_str ?? "unknown"
+    day = (j.get "day").as_str ?? storage.current_local_now.date_str
+    mins = (j.get "active_minutes").as_i64 ?? 0
+    uid = storage.ensure_user pool uname 120 uname
+    if uid >= 0
+      storage.record_usage pool uid day host mins
+    return http.http_json 200 "{\"ok\":true}"
+  if p == "/api/client/accounts"
+    return http.http_json 200 "{\"limited\":[]}"
+  if p == "/api/push/subscribe" and m == "POST"
+    j = json.parse req.body
+    ep = (j.get "endpoint").as_str ?? ""
+    lbl = (j.get "label").as_str ?? "Browser"
+    if not ep.is_empty
+      _ = sqlite.exec pool.db "INSERT INTO push_subscriptions (endpoint, label, raw_json) VALUES (${sqlite.sql_quote ep}, ${sqlite.sql_quote lbl}, ${sqlite.sql_quote req.body}) ON CONFLICT(endpoint) DO UPDATE SET raw_json = excluded.raw_json;"
+    return http.http_json 200 "{\"ok\":true}"
+  if p == "/api/wifi"
+    en = (storage.get_setting pool "wifi_enabled" "0") == "1"
+    u = storage.get_setting pool "wifi_url" "http://192.168.1.1"
+    usr = storage.get_setting pool "wifi_user" "admin"
+    return http.http_json 200 (json.obj [json.kv_bool "enabled" en, json.kv "router_url" u, json.kv "router_user" usr])
+  if p == "/api/wifi/test" and m == "POST"
+    u = storage.get_setting pool "wifi_url" "http://192.168.1.1"
+    usr = storage.get_setting pool "wifi_user" "admin"
+    pw = storage.get_setting pool "wifi_password" ""
+    res = daemon.run_router_script "status" storage.DEFAULT_STATUS_SCRIPT u usr pw
+    return http.http_json 200 (json.obj [json.kv_bool "ok" res.ok, json.kv "message" res.message])
+  if p.starts_with "/r/"
+    return http.http_html 200 "<!doctype html><html><body><h1>Screen time request</h1><p>Grant +15 / +30 / +45 / +60 / No</p></body></html>"
+  if p.starts_with "/act/"
+    segs = p.split "/"
+    if segs.length >= 5
+      rid = string.parse_i64 segs[2] -1
+      mins = string.parse_i64 segs[4] 0
+      if rid >= 0
+        _ = storage.resolve_request_db pool rid mins
+        return http.http_html 200 "<!doctype html><html><body><h1>Done</h1><p>Updated request $rid ($mins min)</p></body></html>"
+    return http.http_html 404 "Not found"
+  if p == "/" or p == "/screentime/login"
+    return http.http_html 200 (render_spa_html pool)
+  http.http_json 404 "{\"error\":\"not found\"}"
+
+def serve_http pool:SqlitePool host:String port:i64 once:bool=false -> i64
+  lfd = (net.net_listen host port) ?? -1
+  if lfd < 0
+    print "screentime-server: failed to listen on $host:$port"
+    return 1
+  print "screentime-server: listening on http://$host:$port"
+  etag = "\"${hash.ca_hash_str "screentime-ui-v1"}\""
+  while true
+    cfd = (net.net_accept lfd) ?? -1
+    if cfd < 0
+      break
+    raw = net.net_read cfd 65536
+    if not raw.is_empty
+      req = http.http_parse_request raw
+      resp = handle_request pool req
+      wire = format_http_with_sec resp etag
+      _ = net.net_write cfd wire
+    net.net_close cfd
+    if once
+      break
+  net.net_close lfd
+  0

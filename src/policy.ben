@@ -1,0 +1,363 @@
+## Pure-BenLang ScreenTime Policy Evaluator & Shared Protocol (`src/policy.ben`).
+## Direct port of `crates/common/src/lib.rs`.
+import json
+import string
+
+def CLIENT_SOCKET -> String = "/run/screentime/client.sock"
+def CLIENT_PIPE -> String = "\\\\.\\pipe\\screentime"
+def WARNING_THRESHOLDS -> Array[i64] = [10, 5, 1]
+
+def to_ascii_upper s:String -> String
+  mut out = ""
+  n = s.length
+  mut i: i64 = 0
+  while i < n
+    b = str_byte_at s i
+    if b >= 97 and b <= 122
+      out += str_from_byte (b - 32)
+    else
+      out += str_from_byte b
+    i += 1
+  out
+
+## Minutes-of-day helper (`HH:MM` -> 0..1439).
+def parse_hhmm s:String -> i64
+  parts = s.split ":"
+  if parts.length < 2
+    return -1
+  h = string.parse_i64 (parts[0].trim) -1
+  m = string.parse_i64 (parts[1].trim) -1
+  if h < 0 or h > 23 or m < 0 or m > 59
+    return -1
+  h * 60 + m
+
+def fmt_hhmm mins:i64 -> String
+  mut m = mins
+  if m < 0
+    m = 0
+  m = m % 1440
+  h = m / 60
+  mm = m % 60
+  mut hs = "$h"
+  if h < 10
+    hs = "0$h"
+  mut ms = "$mm"
+  if mm < 10
+    ms = "0$mm"
+  "$hs:$ms"
+
+def fmt_hhmm_12h mins:i64 -> String
+  m = ((mins % 1440) + 1440) % 1440
+  h24 = m / 60
+  mm = m % 60
+  mut ampm = "AM"
+  mut h12 = h24
+  if h24 >= 12
+    ampm = "PM"
+  if h24 == 0
+    h12 = 12
+  elif h24 > 12
+    h12 = h24 - 12
+  mut ms = "$mm"
+  if mm < 10
+    ms = "0$mm"
+  "$h12:$ms $ampm"
+
+def fmt_minutes m:i64 -> String
+  if m <= 0
+    return "0 min"
+  h = m / 60
+  rem = m % 60
+  if h == 0
+    return "$rem min"
+  if rem == 0
+    return "$h h"
+  "$h h $rem min"
+
+## Weekday helper: 0=Mon, 1=Tue, 2=Wed, 3=Thu, 4=Fri, 5=Sat, 6=Sun.
+def weekday_short d:i64 -> String
+  if d == 0
+    return "Mon"
+  if d == 1
+    return "Tue"
+  if d == 2
+    return "Wed"
+  if d == 3
+    return "Thu"
+  if d == 4
+    return "Fri"
+  if d == 5
+    return "Sat"
+  "Sun"
+
+def weekday_letter d:i64 -> String
+  if d == 0
+    return "M"
+  if d == 1
+    return "T"
+  if d == 2
+    return "W"
+  if d == 3
+    return "T"
+  if d == 4
+    return "F"
+  if d == 5
+    return "S"
+  "S"
+
+def has_day mask:i64 weekday:i64 -> bool
+  (mask & (1 << weekday)) != 0
+
+struct DowntimeWindow
+  days_mask: i64
+  start_min: i64
+  end_min: i64
+
+def downtime_crosses_midnight w:DowntimeWindow -> bool
+  w.end_min <= w.start_min
+
+## Returns minutes-until-end from midnight of `today_weekday` if active at `now_min`, or -1.
+def downtime_active_until_min w:DowntimeWindow today_wd:i64 now_min:i64 -> i64
+  if (has_day w.days_mask today_wd) and now_min >= w.start_min
+    if downtime_crosses_midnight w
+      return 1440 + w.end_min
+    if now_min < w.end_min
+      return w.end_min
+    return -1
+  yesterday_wd = (today_wd + 6) % 7
+  if (downtime_crosses_midnight w) and (has_day w.days_mask yesterday_wd) and now_min < w.end_min
+    return w.end_min
+  return -1
+
+## Returns minutes until the next start of this window after `now_min`, or -1.
+def downtime_next_start_delta w:DowntimeWindow today_wd:i64 now_min:i64 -> i64
+  mut d: i64 = 0
+  while d <= 7
+    wd = (today_wd + d) % 7
+    if has_day w.days_mask wd
+      start_rel = d * 1440 + w.start_min
+      if start_rel > now_min
+        return start_rel - now_min
+    d += 1
+  return -1
+
+struct Policy
+  username: String
+  day: String
+  daily_allowance_minutes: i64
+  bonus_minutes: i64
+  downtime: Array[DowntimeWindow]
+  locked: bool
+  taken_minutes: i64
+  quick_lock: i64
+
+struct DenyReason
+  kind: String
+  until_str: String
+
+def deny_reason_text r:DenyReason -> String
+  if r.kind == "downtime"
+    return "Downtime until ${r.until_str}."
+  if r.kind == "out_of_time"
+    return "Screen time is used up for today."
+  if r.kind == "no_policy"
+    return "Screen time settings have not been received yet."
+  if r.kind == "locked"
+    return "A parent has locked this computer for now."
+  "Access denied."
+
+struct Decision
+  allowed: bool
+  has_limit: bool
+  remaining_minutes: i64
+  reason: DenyReason
+
+def decision_allowed rem:i64 has_limit:bool -> Decision
+  Decision {
+    allowed: true,
+    has_limit,
+    remaining_minutes: rem,
+    reason: DenyReason { kind: "", until_str: "" }
+  }
+
+def decision_denied kind:String until_str:String="" -> Decision
+  Decision {
+    allowed: false,
+    has_limit: true,
+    remaining_minutes: 0,
+    reason: DenyReason { kind, until_str }
+  }
+
+def evaluate has_policy:bool p:Policy today_str:String today_wd:i64 now_min:i64 used_minutes:i64 -> Decision
+  if not has_policy
+    return decision_denied "no_policy"
+  if p.locked
+    return decision_denied "locked"
+
+  mut max_until: i64 = -1
+  for w in p.downtime
+    u = downtime_active_until_min w today_wd now_min
+    if u > max_until
+      max_until = u
+  if max_until >= 0
+    mut until_lbl = fmt_hhmm_12h max_until
+    if max_until >= 1440
+      next_wd = (today_wd + 1) % 7
+      until_lbl = "${weekday_short next_wd} ${fmt_hhmm_12h (max_until - 1440)}"
+    return decision_denied "downtime" until_lbl
+
+  mut bonus: i64 = 0
+  if p.day == today_str
+    bonus = p.bonus_minutes
+
+  mut has_allowance = false
+  mut by_allowance: i64 = 0
+  if p.daily_allowance_minutes >= 0
+    has_allowance = true
+    mut eff = p.daily_allowance_minutes + bonus - used_minutes
+    if eff < 0
+      eff = 0
+    by_allowance = eff
+    if by_allowance == 0
+      return decision_denied "out_of_time"
+
+  mut has_next_dt = false
+  mut by_downtime: i64 = 0
+  for w in p.downtime
+    dt_rem = downtime_next_start_delta w today_wd now_min
+    if dt_rem >= 0
+      if (not has_next_dt) or dt_rem < by_downtime
+        has_next_dt = true
+        by_downtime = dt_rem
+
+  if has_allowance and has_next_dt
+    mut m = by_allowance
+    if by_downtime < m
+      m = by_downtime
+    return decision_allowed m true
+  if has_allowance
+    return decision_allowed by_allowance true
+  if has_next_dt
+    return decision_allowed by_downtime true
+  decision_allowed 0 false
+
+def apply_override dec:Decision override_remaining_min:i64 -> Decision
+  if override_remaining_min <= 0
+    return dec
+  if (not dec.allowed) and dec.reason.kind == "locked"
+    return dec
+  if (not dec.allowed) and (dec.reason.kind == "downtime" or dec.reason.kind == "no_policy")
+    mut m = override_remaining_min
+    if m < 1
+      m = 1
+    return decision_allowed m true
+  dec
+
+struct TimeRequest
+  username: String
+  host: String
+  requested_minutes: i64
+  reason: String
+
+struct LocalAccount
+  name: String
+  admin: bool
+  configured_kid: String
+
+struct AccountMapping
+  account: String
+  kid: String
+
+struct UsageReport
+  username: String
+  host: String
+  day: String
+  active_minutes: i64
+  local_bonus_minutes: i64
+
+struct UserStatus
+  username: String
+  decision: Decision
+  used_minutes: i64
+
+struct SocketRequest
+  op: String
+  username: String
+  minutes: i64
+  reason: String
+  admin: String
+  password: String
+
+struct SocketResponse
+  reply: String
+  decision: Decision
+  used_minutes: i64
+  minutes: i64
+  message: String
+  users: Array[UserStatus]
+  admins: Array[String]
+  last_admin: String
+
+def socket_req_to_json r:SocketRequest -> String
+  mut fields: Array[String] = [json.kv "op" r.op]
+  if not r.username.is_empty
+    fields.push (json.kv "username" r.username)
+  if r.minutes > 0
+    fields.push (json.kv_int "minutes" r.minutes)
+  if not r.reason.is_empty
+    fields.push (json.kv "reason" r.reason)
+  if not r.admin.is_empty
+    fields.push (json.kv "admin" r.admin)
+  if not r.password.is_empty
+    fields.push (json.kv "password" r.password)
+  json.obj fields
+
+def socket_req_from_json raw:String -> SocketRequest
+  j = json.parse raw
+  SocketRequest {
+    op: (j.get "op").as_str ?? "",
+    username: (j.get "username").as_str ?? "",
+    minutes: (j.get "minutes").as_i64 ?? 0,
+    reason: (j.get "reason").as_str ?? "",
+    admin: (j.get "admin").as_str ?? "",
+    password: (j.get "password").as_str ?? ""
+  }
+
+def decision_to_json d:Decision -> String
+  if d.allowed
+    if d.has_limit
+      return json.obj [json.kv "decision" "allowed", json.kv_int "remaining_minutes" d.remaining_minutes]
+    return json.obj [json.kv "decision" "allowed"]
+  mut rfields = [json.kv "kind" d.reason.kind]
+  if not d.reason.until_str.is_empty
+    rfields.push (json.kv "until" d.reason.until_str)
+  json.obj [json.kv "decision" "denied", "\"reason\":${json.obj rfields}"]
+
+def socket_resp_to_json r:SocketResponse -> String
+  mut fields: Array[String] = [json.kv "reply" r.reply]
+  if r.reply == "decision"
+    fields.push "\"decision\":${decision_to_json r.decision}"
+    fields.push (json.kv_int "used_minutes" r.used_minutes)
+  elif r.reply == "warning"
+    fields.push (json.kv_int "remaining_minutes" r.minutes)
+  elif r.reply == "granted"
+    fields.push (json.kv_int "minutes" r.minutes)
+  elif r.reply == "error"
+    fields.push (json.kv "message" r.message)
+  elif r.reply == "users"
+    mut uarr: Array[String] = []
+    for u in r.users
+      uarr.push (json.obj [
+        json.kv "username" u.username,
+        "\"decision\":${decision_to_json u.decision}",
+        json.kv_int "used_minutes" u.used_minutes
+      ])
+    fields.push "\"users\":${json.arr uarr}"
+  elif r.reply == "admins"
+    mut aarr: Array[String] = []
+    for a in r.admins
+      aarr.push (json.quote a)
+    fields.push "\"admins\":${json.arr aarr}"
+    if not r.last_admin.is_empty
+      fields.push (json.kv "last" r.last_admin)
+  json.obj fields

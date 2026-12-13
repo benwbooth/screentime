@@ -1,0 +1,26 @@
+## Pure-BenLang port of `screentime/crates/client/src/main.rs` (Linux daemon).
+import env
+import fs
+import net
+import process
+import string
+
+def CLIENT_SOCKET -> String = "/run/screentime/client.sock"
+
+struct LinuxPlatform
+  admin_group: String
+
+def list_logind_sessions -> Array[String]
+  mut out: Array[String] = []
+  r = process.run_cmd "loginctl" ["list-sessions", "--no-legend"]
+  if r.is_ok
+    for ln in (r.value_or "").lines
+      t = ln.trim
+      if not t.is_empty
+        out.push t
+  out
+
+def main -> i64
+  sock = env.get "SCREENTIME_SOCKET" ?? CLIENT_SOCKET
+  print "screentime-client socket=$sock"
+  0

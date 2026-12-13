@@ -1,0 +1,83 @@
+## Auto-ported from logind.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+
+## The parts of systemd-logind's D-Bus API the daemon needs.
+# use anyhow::Result
+# use zbus::proxy::CacheProperties
+# use zbus::{Connection,proxy,zvariant::OwnedObjectPath}
+# trait Manager (rs:logind.rs:12)
+# trait Session (rs:logind.rs:19)
+# rs:logind.rs:31
+struct SessionInfo
+  id: String
+  uid: i64
+  user: String
+  active: bool
+  remote: bool
+  locked: bool
+  class: String
+
+def SessionInfo_default -> SessionInfo
+  SessionInfo
+    id: ""
+    uid: 0
+    user: ""
+    active: false
+    remote: false
+    locked: false
+    class: ""
+
+# --- impl SessionInfo (rs:logind.rs:41) ---
+# rs:logind.rs:43
+def SessionInfo_counts_as_use self:SessionInfo -> bool
+  ((self.class == "user") and not self.locked) and (self.active or self.remote)
+
+# rs:logind.rs:48
+struct Logind
+  conn: Connection
+
+# --- impl Logind (rs:logind.rs:52) ---
+# rs:logind.rs:53
+def Logind_connect -> Result[Logind]
+  Ok (Logind { conn: (await Connection_system?) })
+
+# rs:logind.rs:57
+def Logind_manager self:Logind -> Result[ManagerProxy]
+  await ManagerProxy_new self.conn
+
+# rs:logind.rs:61
+def Logind_sessions self:Logind -> Result[Array[SessionInfo]]
+  mut out = []
+  for _for0 in await (await self.manager?).list_sessions?
+    mut id = _for0[0]
+    mut uid = _for0[1]
+    mut user = _for0[2]
+    mut _seat = _for0[3]
+    mut path = _for0[4]
+    mut s = await (((SessionProxy_builder self.conn).path path?).cache_properties CacheProperties.No).build?
+    _opt1 = await s.class
+    if _opt1.is_none
+      continue
+    mut class = _opt1.unwrap
+    out.push (SessionInfo
+      id: id
+      uid: uid
+      user: user
+      active: ((await s.active) ?? false)
+      remote: ((await s.remote) ?? false)
+      locked: ((await s.locked_hint) ?? false)
+      class: class)
+  Ok out
+
+# rs:logind.rs:84
+def Logind_lock_session self:Logind id:String -> Result[i64]
+  Ok (await (await self.manager?).lock_session id?)
+
+# rs:logind.rs:88
+def Logind_terminate_user self:Logind uid:i64 -> Result[i64]
+  Ok (await (await self.manager?).terminate_user uid?)
+

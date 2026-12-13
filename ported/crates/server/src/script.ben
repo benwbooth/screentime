@@ -1,0 +1,340 @@
+## Auto-ported from script.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+import mod
+import ex
+
+## Router scripts: small JavaScript programs, edited in the web UI, that turn the Wi-Fi on or
+## off or report whether it's on. They run in an embedded QuickJS with no file system or
+## network access beyond an `http()` helper, a time limit and a memory limit.
+## 
+## What a script sees:
+## - `router.url`, `router.user`, `router.password`: the router settings (the password comes
+## from the server's database at run time and never appears in the script text);
+## - `await http({method, url, headers, form, body, timeout})` → `{status, headers, body}`.
+## A `url` starting with `/` is relative to `router.url`. Cookies persist for the whole run
+## and a browser User-Agent is sent unless the script sets its own. `form` is an object of
+## fields, sent URL-encoded in the order given. `timeout` is in seconds (default 10).
+## Header names in the reply are lower case.
+## - `btoa()`, `atob()`, `await sleep(ms)`, `console.log()` (to the server log and the Test
+## output), and `RouterError(message, badPassword)`.
+## 
+## The script body runs inside an async function, so it can use `await` and `return`. Throwing
+## fails the run, and the error's message is shown on the Wi-Fi card. Throw
+## `new RouterError(msg, true)` when the router refused the password, so the server waits
+## longer before trying again (routers lock the admin out after repeated tries).
+# use serde::{Deserialize,Serialize}
+# use std::cell::RefCell
+# use std::collections::BTreeMap
+# use std::rc::Rc
+# use std::time::{Duration,Instant}
+## Longest a script may run.
+# rs:script.rs:28
+def TIME_LIMIT -> Duration
+  rs_compat.Duration_from_secs 60
+# rs:script.rs:29
+def MEMORY_LIMIT -> i64
+  64 << 20
+# rs:script.rs:30
+def MAX_SCRIPT_BYTES -> i64
+  64 * 1024
+# rs:script.rs:31
+def USER_AGENT -> String
+  "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36"
+# rs:script.rs:34
+def DEFAULT_ON -> String
+  include_str_macro "router_scripts/on.js"
+# rs:script.rs:35
+def DEFAULT_OFF -> String
+  include_str_macro "router_scripts/off.js"
+# rs:script.rs:36
+def DEFAULT_STATUS -> String
+  include_str_macro "router_scripts/status.js"
+# rs:script.rs:39
+struct RouterConfig
+  url: String
+  user: String
+  password: String
+
+def RouterConfig_default -> RouterConfig
+  RouterConfig
+    url: ""
+    user: ""
+    password: ""
+
+# rs:script.rs:46
+struct Outcome
+  ok: bool
+  value: Value
+  message: Option[String]
+  bad_password: bool
+  logs: Array[String]
+
+def Outcome_default -> Outcome
+  Outcome
+    ok: false
+    message: None
+    bad_password: false
+    logs: []
+
+# --- impl Outcome (rs:script.rs:58) ---
+# rs:script.rs:59
+def Outcome_failed message:String logs:Array[String] -> Outcome
+  Outcome { ok: false, message: (Some message), logs: logs }
+
+## Run a script on its own thread (the HTTP helper blocks) and wait for it.
+# rs:script.rs:65
+def run code:String router:RouterConfig -> Outcome
+  _tup0 = tokio_sync_oneshot_channel
+  mut tx = _tup0[0]
+  mut rx = _tup0[1]
+  mut spawned = (rs_compat.default_new.name "router-script").spawn (fn () = tx.send (run_blocking code router TIME_LIMIT))
+  match spawned
+    Err e ->
+      return mod.Outcome.failed "couldn't start the script: $e" []
+    _ -> 0
+  (await rx).unwrap_or_else (fn (_) = mod.Outcome.failed "the script crashed" [])
+
+# rs:script.rs:76
+def PRELUDE -> String
+  "\nglobalThis.router = Object.freeze(JSON.parse(__config));\ndelete globalThis.__config;\nglobalThis.http = async (req) => {\n  req = Object.assign({}, req);\n  if (req.form && !Array.isArray(req.form)) {\n    req.form = Object.entries(req.form).map(([k, v]) => [k, v == null ? \"\" : String(v)]);\n  }\n  return JSON.parse(__http(JSON.stringify(req)));\n};\nglobalThis.sleep = async (ms) => __sleep(Number(ms) || 0);\nglobalThis.btoa = (s) => __btoa(String(s));\nglobalThis.atob = (s) => __atob(String(s));\nconst __show = (x) => typeof x === \"string\" ? x : (x instanceof Error ? String(x) : JSON.stringify(x));\nglobalThis.console = { log: (...a) => __log(a.map(__show).join(\" \")) };\nconsole.info = console.warn = console.error = console.debug = console.log;\nglobalThis.RouterError = class RouterError extends Error {\n  constructor(message, badPassword) { super(message); this.name = \"RouterError\"; this.badPassword = !!badPassword; }\n};\n"
+# rs:script.rs:98
+struct HttpRequest
+  method: Option[String]
+  url: String
+  headers: Map[String, String]
+  form: Option[Array[Array[String]]]
+  body: Option[String]
+  timeout: Option[f64]
+
+def HttpRequest_default -> HttpRequest
+  HttpRequest
+    method: None
+    url: ""
+    form: None
+    body: None
+    timeout: None
+
+# rs:script.rs:110
+struct HttpResponse
+  status: i64
+  headers: Map[String, String]
+  body: String
+
+def HttpResponse_default -> HttpResponse
+  HttpResponse
+    status: 0
+    body: ""
+
+# rs:script.rs:116
+def http client:Client base:String deadline:Instant req:String -> Result[String, String]
+  mut req = (serde_json_from_str req).map_err (fn (e) = "http(): $e")?
+  mut url = rs_compat.if_else (req.url.starts_with "/") ("" + (base.trim_end_matches "/") + "${req.url}") req.url
+  if not (url.starts_with "http://" or url.starts_with "https://")
+    return Err "http(): not an http(s) URL: $url"
+  mut method = (reqwest_Method_from_bytes (req.method.as_deref ?? "GET").to_upper).map_err (fn (_) = "http(): bad method")?
+  mut left = deadline.saturating_duration_since rs_compat.now
+  mut timeout = (Duration_from_secs_f64 ((req.timeout ?? 10.0).rs_compat.clamp_i64 0.1 60.0)).rs_compat.min_i64 left
+  if timeout.is_zero
+    return Err "the script ran out of time"
+  mut builder = (client.request method url).timeout timeout
+  for _for1 in req.headers
+    mut k = _for1[0]
+    mut v = _for1[1]
+    builder = builder.header k v
+  _if2 = req.form
+  if _if2.is_some
+    mut form = _if2.unwrap
+    builder = builder.form form
+  else
+    _if3 = req.body
+    if _if3.is_some
+      mut body = _if3.unwrap
+      builder = builder.body body
+  mut resp = builder.send.map_err fn (e)
+    if e.is_timeout
+      return "$url didn't answer in time"
+    mut cause = "error sending request"
+    mut source = source e
+    while true
+      _wl4 = source
+      if _wl4.is_none
+        break
+      mut s = _wl4.unwrap
+      cause = s
+      source = s.source
+    "couldn't reach $url ($cause)"?
+  mut status = resp.status.as_u16
+  mut headers: Map[String, String] = Dict {}
+  for _for5 in resp.headers
+    mut k = _for5[0]
+    mut v = _for5[1]
+    mut v = (String_from_utf8_lossy v).into_owned
+    ((headers.entry k).and_modify fn (old)
+      old += rs_compat.if_else (k == reqwest_header_SET_COOKIE) "\n" ", "
+      old += v).or_insert v
+  mut body = resp.text.map_err (fn (e) = "reading $url: $e")?
+  (serde_json_to_string (HttpResponse { status: status, headers: headers, body: body })).map_err (fn (e) = e)
+
+# rs:script.rs:167
+def latin1_to_base64 s:String -> Result[String, String]
+  mut bytes = s.rs_compat.str_chars |> map (fn (c) = (u8_try_from c).ok)
+  Ok (Base64_encode_string (bytes.ok_or "btoa(): characters outside Latin-1"?))
+
+# rs:script.rs:173
+def base64_to_latin1 s:String -> Result[String, String]
+  mut cleaned = s.rs_compat.str_chars |> filter (fn (c) = not c.is_ascii_whitespace)
+  mut bytes = (Base64_decode_vec cleaned).map_err (fn (_) = "atob(): not base64")?
+  Ok (bytes |> map char_from)
+
+# rs:script.rs:180
+def run_blocking code:String router:RouterConfig limit:Duration -> Outcome
+  mut logs = Rc_new (RefCell_new [])
+  mut deadline = rs_compat.now + limit
+  mut fail = fn (m, logs) = mod.Outcome.failed m logs.borrow
+  mut client = match_expr ((reqwest_blocking_Client_builder.cookie_store true).user_agent USER_AGENT).build
+  _opt6 = [Runtime_new, router.url]
+  if (_opt6[0].is_none)
+    return fail "couldn't start JavaScript" logs
+  mut rt = _opt6[0].unwrap
+  mut base = _opt6[1]
+  rt.set_memory_limit MEMORY_LIMIT
+  rt.set_max_stack_size (1 << 20)
+  rt.set_interrupt_handler (Some (Box_new (fn () = rs_compat.now > deadline)))
+  _opt7 = Context_full rt
+  if _opt7.is_none
+    return fail "couldn't start JavaScript" logs
+  mut context = _opt7.unwrap
+  mut config = (serde_json_to_string router).unwrap_or_default
+  mut wrapped = "(async () => {\n$code\n})().then(\\n           v => JSON.stringify({ ok: true, value: v === undefined ? null : v }),\\n           e => JSON.stringify({ ok: false, message: String((e && e.message) || e), badPassword: !!(e && e.badPassword) }))"
+  mut result = context.with fn (ctx)
+    mut error = fn (ctx, e)
+      match e
+        rquickjs.Error.Exception ->
+          mut v = ctx.catch
+          _if8 = v.as_exception
+          if _if8.is_some
+            mut ex = _if8.unwrap
+            mut msg = ex.message.unwrap_or_default
+            return rs_compat.if_else (rs_compat.now > deadline) "the script ran out of time" msg
+          return "$v"
+        _ -> 0
+      e
+    mut setup = fn ()
+      mut g = ctx.globals
+      g.set "__config" config?
+      _tup9 = [client, base]
+      mut client = _tup9[0]
+      mut base = _tup9[1]
+      g.set "__http" (Function_new ctx (fn (ctx, req) = (http client base deadline req).map_err (fn (m) = Exception_throw_message ctx m))?)?
+      g.set "__sleep" (Function_new ctx fn (ms)
+        mut want = rs_compat.Duration_from_millis (ms.rs_compat.clamp_i64 0.0 60000.0)
+        sleep (want.rs_compat.min_i64 (deadline.saturating_duration_since rs_compat.now))?)?
+      mut log_sink = logs
+      g.set "__log" (Function_new ctx fn (line)
+        info_macro target
+        :
+        "router_script"
+        ,
+        "{line}"
+        )
+        mut l = log_sink.borrow_mut
+        if l.length < 200
+          l.push (line.rs_compat.str_chars.take 2000)?)?
+      g.set "__btoa" (Function_new ctx (fn (ctx, s) = (latin1_to_base64 s).map_err (fn (m) = Exception_throw_message ctx m))?)?
+      g.set "__atob" (Function_new ctx (fn (ctx, s) = (base64_to_latin1 s).map_err (fn (m) = Exception_throw_message ctx m))?)?
+      ctx.eval PRELUDE?
+      Ok 
+    setup.map_err (fn (e) = error ctx e)?
+    mut promise = (ctx.eval wrapped.to_vec).map_err (fn (e) = error ctx e)?
+    promise.finish.map_err (fn (e) = match_expr e)
+  mut logs_now = logs.borrow
+  _m10 = result
+  match _m10
+    Err ->
+      mut message = _m10.unwrap
+      mod.Outcome.failed message logs_now
+    Ok ->
+      mut json = _m10.unwrap
+      struct
+      (Reply { ok: bool, #: # })[serde default]
+      value
+      :
+      serde_json.Value
+      ,
+      message
+      :
+      (Option < String) > ,
+      bad_password
+      :
+      bool
+      ,
+    _ ->
+      mut match = _m10
+      serde_json_from_str json
+     ->
+      Ok r
+      if r.ok
+      =>
+      Outcome { ok: true, value: r.value, logs: logs_now }
+      ,
+      Ok r
+      =>
+      if true
+        mut message = rs_compat.if_else (rs_compat.now > deadline) "the script ran out of time" (r.message.unwrap_or_else (fn () = "the script failed"))
+        Outcome
+          ok: false
+          message: (Some message)
+          bad_password: r.bad_password
+          logs: logs_now
+      Err e
+      =>
+      mod.Outcome.failed "unexpected script result: $e" logs_now
+      ,
+
+# --- mod tests (rs:script.rs:300) ---
+# use super::*
+# rs:script.rs:303
+def cfg -> RouterConfig
+  RouterConfig { url: "http://127.0.0.1:9", user: "admin", password: "pw" }
+
+# rs:script.rs:308
+def returns_values_and_logs -> i64
+  mut o = run_blocking "console.log('hi', 1, {a: 2}); return router.user === 'admin' && btoa('pw') === 'cHc=';" cfg TIME_LIMIT
+  assert_macro o.ok "{o:?}"
+  assert_eq_macro o.value (json_macro true)
+  assert_eq_macro o.logs ["hi 1 {\"a\":2}"]
+  assert_eq_macro (run_blocking "return atob(btoa('a\u{e9}'))" cfg TIME_LIMIT).value "a\u{e9}"
+  assert_eq_macro (run_blocking "await sleep(1); return null" cfg TIME_LIMIT).value serde_json_Value_Null
+
+# rs:script.rs:318
+def errors_come_back_as_messages -> i64
+  mut o = run_blocking "throw new Error('nope')" cfg TIME_LIMIT
+  assert_eq_macro [o.ok, o.message.as_deref, o.bad_password] [false, Some "nope", false]
+  mut o = run_blocking "throw new RouterError('refused', true)" cfg TIME_LIMIT
+  assert_eq_macro [o.ok, o.message.as_deref, o.bad_password] [false, Some "refused", true]
+  mut o = run_blocking "this is not javascript" cfg TIME_LIMIT
+  assert_macro (not o.ok and o.message.is_some) "{o:?}"
+  mut o = run_blocking "await http({url: '/x', timeout: 2})" cfg TIME_LIMIT
+  assert_macro (o.message.unwrap.contains "couldn't reach http://127.0.0.1:9/x")
+  mut o = run_blocking "await http({url: 'file:///etc/passwd'})" cfg TIME_LIMIT
+  assert_macro (o.message.unwrap.contains "not an http(s) URL")
+
+# rs:script.rs:332
+def runaway_scripts_are_stopped -> i64
+  mut started = rs_compat.now
+  mut o = run_blocking "while (true) {}" cfg (rs_compat.Duration_from_millis 300)
+  assert_eq_macro o.message.as_deref (Some "the script ran out of time")
+  assert_macro (started.elapsed < rs_compat.Duration_from_secs 5)
+  mut o = run_blocking "let a = []; while (true) a.push('x'.repeat(1000000));" cfg TIME_LIMIT
+  assert_macro (not o.ok)
+
+# rs:script.rs:342
+def default_scripts_compile -> i64
+  for code in [DEFAULT_ON, DEFAULT_OFF, DEFAULT_STATUS]
+    mut o = run_blocking code cfg TIME_LIMIT
+    assert_macro ((o.message.as_deref ?? "").contains "couldn't reach") "{o:?}"
+

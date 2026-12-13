@@ -1,0 +1,120 @@
+## Auto-ported from lib.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+
+## screentime server: stores screen time settings in SQLite, serves the client daemons
+## and the admin web UI, and sends phone notifications for time requests.
+# mod admin
+# mod auth
+# mod certs
+# mod client_api
+# mod config
+# mod db
+# mod error
+# mod notify
+# mod push
+# mod request_page
+# mod script
+# mod wifi
+# use axum::Router
+# use axum::http::{HeaderValue,header}
+# use config::Config
+# use notify::Notifier
+# use sqlx::SqlitePool
+# use std::sync::Arc
+# use std::time::Instant
+# use tokio::sync::Mutex
+# rs:lib.rs:27
+struct AppState
+  db: SqlitePool
+  config: Config
+  notifier: Notifier
+  login_failures: Array[Instant]
+  wifi: Wifi
+
+def AppState_default -> AppState
+  AppState
+    login_failures: []
+
+# --- impl AppState (rs:lib.rs:36) ---
+# rs:lib.rs:37
+def AppState_new db:SqlitePool config:Config -> AppState
+  mut notifier = Notifier_new config
+  AppState
+    db: db
+    config: (Arc_new config)
+    notifier: (Arc_new notifier)
+    login_failures: (Arc_new (rs_compat.mutex_new []))
+    wifi: (Arc_new wifi_Wifi_default)
+
+## Response header carrying the web UI's version (its ETag).
+# rs:lib.rs:50
+def UI_VERSION_HEADER -> String
+  "x-screentime-ui"
+# rs:lib.rs:52
+def CSP -> String
+  "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; \\n    img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+# rs:lib.rs:54
+def router state:AppState -> Router
+  mut web_dir = state.config.web_dir
+  mut app = Router_new.route "/healthz" (axum_routing_get (fn () = async))
+  if true
+    "ok"
+  )
+  ).merge client_api_routes.merge admin_routes.merge request_page_routes.with_state state
+  mut ui_version = None
+  _m0 = web_dir
+  match _m0
+    Some ->
+      mut dir = _m0.unwrap
+      mut index = tower_http_services_ServeFile_new (dir.join "index.html")
+      mut etag = web_etag dir
+      ui_version = Some etag
+      mut files = (tower_http_services_ServeDir_new dir).fallback index
+      app = app.fallback_service ((tower_ServiceBuilder_new.layer (axum_middleware_from_fn (fn (req, next) = revalidate etag req next))).service files)
+    None -> warn_macro "no web UI found; set SCREENTIME_WEB_DIR to serve it"
+  mut header = fn (name, value) = SetResponseHeaderLayer_if_not_present name (HeaderValue_from_static value)
+  _if1 = ui_version
+  if _if1.is_some
+    mut v = _if1.unwrap
+    app = app.layer (SetResponseHeaderLayer_overriding (HeaderName_from_static UI_VERSION_HEADER) v)
+  ((((app.layer (header header.CONTENT_SECURITY_POLICY CSP)).layer (header header.X_CONTENT_TYPE_OPTIONS "nosniff")).layer (header header.REFERRER_POLICY "no-referrer")).layer (header header.CACHE_CONTROL "no-cache")).layer tower_http_compression_CompressionLayer_new
+
+## One tag for the whole web UI, from its files' contents. Files in the nix store all date from
+## 1970, so revalidating by date would keep a phone on an old copy of the app forever.
+# rs:lib.rs:98
+def web_etag dir:Path -> HeaderValue
+  mut paths: Array[_] = (read_dir dir).flatten.flatten |> map (fn (e) = e.path)
+  paths.sort
+  mut hash = Sha256_new
+  for path in paths
+    hash.update path.file_name.unwrap_or_default.as_encoded_bytes
+    hash.update (read path).unwrap_or_default
+  (HeaderValue_from_str "\"${(hex_encode hash.finalize)[0:16]}\"").expect "hex is a valid header"
+
+# rs:lib.rs:110
+def revalidate etag:HeaderValue req_in:Request next:Next -> Response
+  mut req = req_in
+  if req.headers.get header.IF_NONE_MATCH == Some etag
+    return [axum_http_StatusCode_NOT_MODIFIED, [[header.ETAG, etag]]].into_response
+  req.headers_mut.remove header.IF_MODIFIED_SINCE
+  mut res = await next.run req
+  res.headers_mut.remove header.LAST_MODIFIED
+  if res.status.is_success
+    res.headers_mut.insert header.ETAG etag
+  res
+
+## Open (creating if needed) the database and bring its schema up to date.
+# rs:lib.rs:125
+def open_db url:String -> Result[SqlitePool]
+  mut options = (((((SqliteConnectOptions_from_str url?).create_if_missing true).foreign_keys true).journal_mode SqliteJournalMode.Wal).synchronous sqlx_sqlite_SqliteSynchronous_Normal).busy_timeout (from_secs 30)
+  mut pool = await (SqlitePoolOptions_new.after_release fn (conn, _)
+    Box_pin async
+    Ok true
+    )).connect_with options?
+  await migrate_macro.run pool?
+  Ok pool
+

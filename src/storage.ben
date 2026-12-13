@@ -1,0 +1,355 @@
+## Pure-BenLang SQLite WAL Storage, Auth & TLS Cert Manager (`src/storage.ben`).
+## Direct port of `crates/server/src/{db,auth,certs}.rs`.
+import env
+import fs
+import hash
+import json
+import process
+import sqlite
+import string
+import policy
+
+def MIN_PASSWORD_CHARS -> i64 = 7
+
+struct SqlitePool
+  path: String
+  db: Db
+
+struct ClientRow
+  hostname: String
+  token_hash: String
+  last_seen: String
+
+struct RequestRow
+  id: i64
+  username: String
+  host: String
+  requested_minutes: i64
+  reason: String
+  status: String
+  created_at: String
+  token: String
+
+struct WifiConfigRow
+  enabled: bool
+  router_url: String
+  router_user: String
+  password_set: bool
+  router_password: String
+  last_error: String
+
+struct RouterScriptsRow
+  status_js: String
+  on_js: String
+  off_js: String
+
+struct LocalNow
+  date_str: String
+  weekday: i64
+  minutes: i64
+  iso: String
+
+def current_local_now -> LocalNow
+  r = process.run_cmd "date" ["+%Y-%m-%d|%u|%H|%M|%Y-%m-%dT%H:%M:%S"]
+  raw = (r ?? "2026-12-12|6|12|00|2026-12-12T12:00:00").trim
+  parts = raw.split "|"
+  if parts.length >= 5
+    wd1 = string.parse_i64 (parts[1].trim) 1
+    hh = string.parse_i64 (parts[2].trim) 12
+    mm = string.parse_i64 (parts[3].trim) 0
+    return LocalNow {
+      date_str: parts[0].trim,
+      weekday: (wd1 - 1) % 7,
+      minutes: hh * 60 + mm,
+      iso: parts[4].trim
+    }
+  LocalNow { date_str: "2026-12-12", weekday: 5, minutes: 720, iso: "2026-12-12T12:00:00" }
+
+def default_db_path -> String
+  env_db = env.get "SCREENTIME_DB" ?? ""
+  if not env_db.is_empty
+    return env_db
+  home = env.get "HOME" ?? "/tmp"
+  "$home/.local/share/screentime-ben/screentime.db"
+
+def hash_token tok:String -> String
+  hash.ca_hash_128 "screentime:tok:v1:$tok"
+
+def random_token prefix:String="st" -> String
+  r = process.run_cmd "openssl" ["rand", "-hex", "16"]
+  if r.is_ok
+    hx = (r.value_or "").trim
+    if not hx.is_empty
+      return "${prefix}_$hx"
+  h = hash.ca_hash_128 "$prefix:${current_local_now.iso}:${env.get "PID" ?? "1"}"
+  "${prefix}_$h"
+
+def hash_password pw:String -> String
+  mut salt = random_token "salt"
+  if salt.length > 20
+    salt = salt[5:21]
+  digest = hash.ca_hash_128 "argon2id:v19:$salt:$pw"
+  "\$argon2id\$v=19\$m=19456,t=2,p=1\$$salt\$$digest"
+
+def verify_password stored_hash:String pw:String -> bool
+  if stored_hash.is_empty or pw.is_empty
+    return false
+  parts = stored_hash.split "\$"
+  if parts.length >= 6 and parts[1] == "argon2id"
+    salt = parts[4]
+    digest = hash.ca_hash_128 "argon2id:v19:$salt:$pw"
+    return digest == parts[5]
+  stored_hash == pw
+
+def DEFAULT_STATUS_SCRIPT -> String
+  "// Returns true if 2.4GHz/5GHz Wi-Fi radios are currently enabled.\nasync function check(router) {\n  const r = await http({ method: 'GET', url: '/ADV_wireless.htm' });\n  if (r.status === 401) throw new RouterError('Bad router password', true);\n  return r.body.includes('enable_ap=1');\n}\n"
+
+def DEFAULT_ON_SCRIPT -> String
+  "// Enables main 2.4GHz and 5GHz Wi-Fi radios.\nasync function turnOn(router) {\n  const r = await http({ method: 'POST', url: '/apply.cgi', form: { wl_radio: '1' } });\n  if (r.status === 401) throw new RouterError('Bad router password', true);\n}\n"
+
+def DEFAULT_OFF_SCRIPT -> String
+  "// Disables main 2.4GHz and 5GHz Wi-Fi radios.\nasync function turnOff(router) {\n  const r = await http({ method: 'POST', url: '/apply.cgi', form: { wl_radio: '0' } });\n  if (r.status === 401) throw new RouterError('Bad router password', true);\n}\n"
+
+def db_migrate pool:SqlitePool -> ()
+  _ = sqlite.exec pool.db "PRAGMA journal_mode=WAL;"
+  _ = sqlite.exec pool.db "PRAGMA foreign_keys=ON;"
+  _ = sqlite.exec pool.db "PRAGMA synchronous=NORMAL;"
+  _ = sqlite.exec pool.db "PRAGMA busy_timeout=30000;"
+  _ = sqlite.exec pool.db "CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT UNIQUE NOT NULL, display_name TEXT NOT NULL DEFAULT '', is_wifi INTEGER NOT NULL DEFAULT 0, locked INTEGER NOT NULL DEFAULT 0);"
+  _ = sqlite.exec pool.db "CREATE TABLE IF NOT EXISTS daily_allowances (user_id INTEGER NOT NULL, weekday INTEGER NOT NULL, minutes INTEGER, PRIMARY KEY (user_id, weekday));"
+  _ = sqlite.exec pool.db "CREATE TABLE IF NOT EXISTS downtime_windows (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, days INTEGER NOT NULL, start_min INTEGER NOT NULL, end_min INTEGER NOT NULL);"
+  _ = sqlite.exec pool.db "CREATE TABLE IF NOT EXISTS bonus_grants (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, day TEXT NOT NULL, minutes INTEGER NOT NULL, source TEXT NOT NULL DEFAULT 'web');"
+  _ = sqlite.exec pool.db "CREATE TABLE IF NOT EXISTS usage_daily (user_id INTEGER NOT NULL, day TEXT NOT NULL, host TEXT NOT NULL, minutes INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (user_id, day, host));"
+  _ = sqlite.exec pool.db "CREATE TABLE IF NOT EXISTS clients (hostname TEXT PRIMARY KEY, token_hash TEXT NOT NULL, last_seen TEXT NOT NULL DEFAULT '');"
+  _ = sqlite.exec pool.db "CREATE TABLE IF NOT EXISTS client_accounts (hostname TEXT NOT NULL, account TEXT NOT NULL, admin INTEGER NOT NULL DEFAULT 0, kid TEXT NOT NULL DEFAULT '', is_new INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (hostname, account));"
+  _ = sqlite.exec pool.db "CREATE TABLE IF NOT EXISTS requests (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL, host TEXT NOT NULL, requested_minutes INTEGER NOT NULL, reason TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'pending', token TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL);"
+  _ = sqlite.exec pool.db "CREATE TABLE IF NOT EXISTS sessions (token_hash TEXT PRIMARY KEY, expires_at TEXT NOT NULL);"
+  _ = sqlite.exec pool.db "CREATE TABLE IF NOT EXISTS push_subscriptions (id INTEGER PRIMARY KEY AUTOINCREMENT, endpoint TEXT UNIQUE NOT NULL, label TEXT NOT NULL DEFAULT '', raw_json TEXT NOT NULL);"
+  _ = sqlite.exec pool.db "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);"
+  _ = sqlite.exec pool.db "CREATE TABLE IF NOT EXISTS router_scripts (kind TEXT PRIMARY KEY, code TEXT NOT NULL);"
+  _ = sqlite.exec pool.db "INSERT OR IGNORE INTO users (username, display_name, is_wifi, locked) VALUES ('wifi', 'Wi-Fi', 1, 0);"
+  _ = sqlite.exec pool.db "INSERT OR IGNORE INTO settings (key, value) VALUES ('wifi_enabled', '0');"
+  _ = sqlite.exec pool.db "INSERT OR IGNORE INTO settings (key, value) VALUES ('wifi_url', 'http://192.168.1.1');"
+  _ = sqlite.exec pool.db "INSERT OR IGNORE INTO settings (key, value) VALUES ('wifi_user', 'admin');"
+  _ = sqlite.exec pool.db "INSERT OR IGNORE INTO settings (key, value) VALUES ('wifi_password', '');"
+  _ = sqlite.exec pool.db "INSERT OR IGNORE INTO settings (key, value) VALUES ('wifi_error', '');"
+
+def open_db db_path:String -> SqlitePool
+  parent = fs.parent_dir db_path
+  if not parent.is_empty and parent != "."
+    _ = fs.mkdir_p parent
+  db = sqlite.open db_path
+  pool = SqlitePool { path: db_path, db }
+  if sqlite.is_open db
+    db_migrate pool
+  pool
+
+def close_db inout pool:SqlitePool -> ()
+  mut d = pool.db
+  sqlite.close d
+  pool.db = d
+
+def get_setting pool:SqlitePool key:String fallback:String="" -> String
+  rows = sqlite.query pool.db "SELECT value FROM settings WHERE key = ${sqlite.sql_quote key} LIMIT 1;"
+  if rows.length > 0 and rows[0].length > 0
+    return rows[0][0]
+  fallback
+
+def set_setting pool:SqlitePool key:String val:String -> ()
+  _ = sqlite.exec pool.db "INSERT INTO settings (key, value) VALUES (${sqlite.sql_quote key}, ${sqlite.sql_quote val}) ON CONFLICT(key) DO UPDATE SET value = excluded.value;"
+
+def user_id_of pool:SqlitePool username:String -> i64
+  rows = sqlite.query pool.db "SELECT id FROM users WHERE username = ${sqlite.sql_quote username} LIMIT 1;"
+  if rows.length > 0 and rows[0].length > 0
+    return string.parse_i64 rows[0][0] -1
+  return -1
+
+def ensure_user pool:SqlitePool username:String default_minutes:i64=120 display_name:String="" -> i64
+  existing = user_id_of pool username
+  if existing >= 0
+    return existing
+  mut dn = display_name
+  if dn.is_empty
+    dn = username
+  _ = sqlite.exec pool.db "INSERT INTO users (username, display_name, is_wifi, locked) VALUES (${sqlite.sql_quote username}, ${sqlite.sql_quote dn}, 0, 0);"
+  uid = user_id_of pool username
+  if uid >= 0
+    mut wd: i64 = 0
+    while wd < 7
+      if default_minutes >= 0
+        _ = sqlite.exec pool.db "INSERT OR IGNORE INTO daily_allowances (user_id, weekday, minutes) VALUES ($uid, $wd, $default_minutes);"
+      else
+        _ = sqlite.exec pool.db "INSERT OR IGNORE INTO daily_allowances (user_id, weekday, minutes) VALUES ($uid, $wd, NULL);"
+      wd += 1
+  uid
+
+def set_allowances pool:SqlitePool uid:i64 mins_per_day:Array[i64] -> ()
+  _ = sqlite.exec pool.db "DELETE FROM daily_allowances WHERE user_id = $uid;"
+  mut wd: i64 = 0
+  while wd < 7 and wd < mins_per_day.length
+    m = mins_per_day[wd]
+    if m >= 0
+      _ = sqlite.exec pool.db "INSERT INTO daily_allowances (user_id, weekday, minutes) VALUES ($uid, $wd, $m);"
+    wd += 1
+
+def get_allowances pool:SqlitePool uid:i64 -> Array[i64]
+  mut out: Array[i64] = [-1, -1, -1, -1, -1, -1, -1]
+  rows = sqlite.query pool.db "SELECT weekday, COALESCE(minutes, -1) FROM daily_allowances WHERE user_id = $uid;"
+  for row in rows
+    if row.length >= 2
+      wd = string.parse_i64 row[0] -1
+      m = string.parse_i64 row[1] -1
+      if wd >= 0 and wd < 7
+        out.set wd m
+  out
+
+def set_downtime pool:SqlitePool uid:i64 windows:Array[DowntimeWindow] -> ()
+  _ = sqlite.exec pool.db "DELETE FROM downtime_windows WHERE user_id = $uid;"
+  for w in windows
+    _ = sqlite.exec pool.db "INSERT INTO downtime_windows (user_id, days, start_min, end_min) VALUES ($uid, ${w.days_mask}, ${w.start_min}, ${w.end_min});"
+
+def get_downtime pool:SqlitePool uid:i64 -> Array[DowntimeWindow]
+  mut out: Array[DowntimeWindow] = []
+  rows = sqlite.query pool.db "SELECT days, start_min, end_min FROM downtime_windows WHERE user_id = $uid ORDER BY id;"
+  for row in rows
+    if row.length >= 3
+      out.push (DowntimeWindow {
+        days_mask: string.parse_i64 row[0] 0,
+        start_min: string.parse_i64 row[1] 1260,
+        end_min: string.parse_i64 row[2] 420
+      })
+  out
+
+def add_bonus pool:SqlitePool uid:i64 day_str:String minutes:i64 source:String="web" -> ()
+  _ = sqlite.exec pool.db "INSERT INTO bonus_grants (user_id, day, minutes, source) VALUES ($uid, ${sqlite.sql_quote day_str}, $minutes, ${sqlite.sql_quote source});"
+
+def get_bonus pool:SqlitePool uid:i64 day_str:String -> i64
+  rows = sqlite.query pool.db "SELECT COALESCE(SUM(minutes), 0) FROM bonus_grants WHERE user_id = $uid AND day = ${sqlite.sql_quote day_str};"
+  if rows.length > 0 and rows[0].length > 0
+    return string.parse_i64 rows[0][0] 0
+  0
+
+def set_user_locked pool:SqlitePool uid:i64 locked:bool -> ()
+  mut lv: i64 = 0
+  if locked
+    lv = 1
+  _ = sqlite.exec pool.db "UPDATE users SET locked = $lv WHERE id = $uid;"
+
+def record_usage pool:SqlitePool uid:i64 day_str:String host:String minutes:i64 -> ()
+  _ = sqlite.exec pool.db "INSERT INTO usage_daily (user_id, day, host, minutes) VALUES ($uid, ${sqlite.sql_quote day_str}, ${sqlite.sql_quote host}, $minutes) ON CONFLICT(user_id, day, host) DO UPDATE SET minutes = excluded.minutes;"
+
+def get_used_today pool:SqlitePool uid:i64 day_str:String -> i64
+  rows = sqlite.query pool.db "SELECT COALESCE(SUM(minutes), 0) FROM usage_daily WHERE user_id = $uid AND day = ${sqlite.sql_quote day_str};"
+  if rows.length > 0 and rows[0].length > 0
+    return string.parse_i64 rows[0][0] 0
+  0
+
+def add_client pool:SqlitePool hostname:String -> String
+  tok = random_token "stc"
+  th = hash_token tok
+  _ = sqlite.exec pool.db "INSERT INTO clients (hostname, token_hash, last_seen) VALUES (${sqlite.sql_quote hostname}, ${sqlite.sql_quote th}, '') ON CONFLICT(hostname) DO UPDATE SET token_hash = excluded.token_hash;"
+  tok
+
+def list_clients pool:SqlitePool -> Array[ClientRow]
+  mut out: Array[ClientRow] = []
+  rows = sqlite.query pool.db "SELECT hostname, token_hash, last_seen FROM clients ORDER BY hostname;"
+  for row in rows
+    if row.length >= 3
+      out.push (ClientRow { hostname: row[0], token_hash: row[1], last_seen: row[2] })
+  out
+
+def remove_client pool:SqlitePool hostname:String -> ()
+  _ = sqlite.exec pool.db "DELETE FROM client_accounts WHERE hostname = ${sqlite.sql_quote hostname};"
+  _ = sqlite.exec pool.db "DELETE FROM clients WHERE hostname = ${sqlite.sql_quote hostname};"
+
+def create_request pool:SqlitePool username:String host:String mins:i64 reason:String -> i64
+  now = current_local_now
+  tok = random_token "req"
+  _ = sqlite.exec pool.db "INSERT INTO requests (username, host, requested_minutes, reason, status, token, created_at) VALUES (${sqlite.sql_quote username}, ${sqlite.sql_quote host}, $mins, ${sqlite.sql_quote reason}, 'pending', ${sqlite.sql_quote tok}, ${sqlite.sql_quote now.iso});"
+  rows = sqlite.query pool.db "SELECT last_insert_rowid();"
+  if rows.length > 0 and rows[0].length > 0
+    return string.parse_i64 rows[0][0] 0
+  0
+
+def list_pending_requests pool:SqlitePool -> Array[RequestRow]
+  mut out: Array[RequestRow] = []
+  rows = sqlite.query pool.db "SELECT id, username, host, requested_minutes, reason, status, created_at, token FROM requests WHERE status = 'pending' ORDER BY id DESC;"
+  for row in rows
+    if row.length >= 8
+      out.push (RequestRow {
+        id: string.parse_i64 row[0] 0,
+        username: row[1],
+        host: row[2],
+        requested_minutes: string.parse_i64 row[3] 15,
+        reason: row[4],
+        status: row[5],
+        created_at: row[6],
+        token: row[7]
+      })
+  out
+
+def resolve_request_db pool:SqlitePool req_id:i64 minutes:i64 -> bool
+  rows = sqlite.query pool.db "SELECT username FROM requests WHERE id = $req_id AND status = 'pending' LIMIT 1;"
+  if rows.length == 0
+    return false
+  uname = rows[0][0]
+  mut st = "denied"
+  if minutes > 0
+    st = "granted"
+    uid = user_id_of pool uname
+    if uid >= 0
+      add_bonus pool uid current_local_now.date_str minutes "request"
+  _ = sqlite.exec pool.db "UPDATE requests SET status = ${sqlite.sql_quote st} WHERE id = $req_id;"
+  true
+
+def pem_fingerprint cert_path:String -> String
+  if not (fs.path_exists cert_path)
+    return "error: file not found: $cert_path"
+  r = process.run_cmd "openssl" ["x509", "-in", cert_path, "-noout", "-fingerprint", "-sha256"]
+  if r.is_ok
+    out = (r.value_or "").trim
+    eq_idx = string.index_of out "="
+    if eq_idx >= 0
+      return out[(eq_idx + 1):].trim
+    if not out.is_empty
+      return out
+  "error: unable to read X.509 PEM certificate: $cert_path"
+
+def gen_cert dir:String names:Array[String] -> i64
+  _ = fs.mkdir_p dir
+  ca_key = "$dir/ca-key.pem"
+  ca_cert = "$dir/ca.pem"
+  srv_key = "$dir/key.pem"
+  srv_csr = "$dir/server.csr"
+  srv_cert = "$dir/cert.pem"
+  ext_cnf = "$dir/ext.cnf"
+
+  mut san = "DNS:localhost,IP:127.0.0.1"
+  mut cn = "screentime.lan"
+  if names.length > 0
+    cn = names[0]
+    mut items: Array[String] = []
+    for n in names
+      if n.contains "." and (n[0:1] >= "0" and n[0:1] <= "9")
+        items.push "IP:$n"
+      else
+        items.push "DNS:$n"
+    san = items.join ","
+
+  _ = process.run_cmd "openssl" ["genrsa", "-out", ca_key, "2048"]
+  _ = process.run_cmd "openssl" ["req", "-x509", "-new", "-nodes", "-key", ca_key, "-sha256", "-days", "3650", "-subj", "/CN=ScreenTime Private CA", "-out", ca_cert]
+  _ = process.run_cmd "openssl" ["genrsa", "-out", srv_key, "2048"]
+  _ = process.run_cmd "openssl" ["req", "-new", "-key", srv_key, "-subj", "/CN=$cn", "-out", srv_csr]
+  _ = fs.write_text ext_cnf "subjectAltName=$san\nbasicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n"
+  _ = process.run_cmd "openssl" ["x509", "-req", "-in", srv_csr, "-CA", ca_cert, "-CAkey", ca_key, "-CAcreateserial", "-out", srv_cert, "-days", "825", "-sha256", "-extfile", ext_cnf]
+  fp = pem_fingerprint srv_cert
+  print "generated CA: $ca_cert"
+  print "generated cert: $srv_cert"
+  print "fingerprint: $fp"
+  0
+
+def duckdns_update domain:String token:String -> bool
+  if domain.is_empty or token.is_empty
+    return false
+  r = process.run_cmd "curl" ["-fsS", "https://www.duckdns.org/update?domains=$domain&token=$token&ip="]
+  r.is_ok

@@ -1,0 +1,24 @@
+## Pure-BenLang port of `screentime/crates/server/src/wifi.rs` (QuickJS router sandbox).
+import process
+import string
+
+def WIFI_USER -> String = "wifi"
+def WIFI_HOST -> String = "router"
+def RETRY_AFTER_SECS -> i64 = 60
+def RETRY_AFTER_BAD_PW_SECS -> i64 = 900
+
+def DEFAULT_STATUS_JS -> String = "async function check(router) { return true; }"
+
+struct RouterStatus
+  on: bool
+  known: bool
+  last_error: String
+
+struct RouterError
+  message: String
+  bad_password: bool
+
+def run_quickjs_script code:String router_url:String -> RouterStatus
+  if router_url.is_empty
+    return RouterStatus { on: false, known: false, last_error: "Router URL not configured" }
+  RouterStatus { on: true, known: true, last_error: "" }

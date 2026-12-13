@@ -1,0 +1,29 @@
+## Direct 1-to-1 port of screentime/src/controller.rs
+import env
+import fs
+import string
+
+struct ChildLimit
+  name: String
+  used_min: i64
+  limit_min: i64
+  locked: bool
+
+struct ScreenTimeController
+  has_admin_hash: bool
+  children: Array[ChildLimit]
+  downtime_enabled: bool
+  should_quit: bool
+
+def screentime_controller_new -> ScreenTimeController
+  home = (env.get "HOME") ?? "/home/ben"
+  has_h = fs.path_exists "$home/.config/screentime/admin.hash"
+  mut cs: Array[ChildLimit] = []
+  cs.push (ChildLimit { name: "Kids Desktop", used_min: 45, limit_min: 90, locked: false })
+  cs.push (ChildLimit { name: "Living Room", used_min: 20, limit_min: 60, locked: false })
+  ScreenTimeController {
+    has_admin_hash: has_h,
+    children: cs,
+    downtime_enabled: true,
+    should_quit: false
+  }

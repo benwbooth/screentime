@@ -1,0 +1,71 @@
+## Auto-ported from config.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+
+# use anyhow::{Context,Result}
+# use std::path::PathBuf
+# rs:config.rs:5
+struct Config
+  listen: String
+  db_url: String
+  tls: Option[Array[Path]]
+  admin_password_hash: Option[String]
+  public_url: String
+  ntfy_url: Option[String]
+  ntfy_token: Option[String]
+  ntfy_reply_url: Option[String]
+  vapid_subject: Option[String]
+  web_dir: Option[Path]
+  default_allowance_minutes: i64
+
+def Config_default -> Config
+  Config
+    listen: ""
+    db_url: ""
+    tls: None
+    admin_password_hash: None
+    public_url: ""
+    ntfy_url: None
+    ntfy_token: None
+    ntfy_reply_url: None
+    vapid_subject: None
+    web_dir: None
+    default_allowance_minutes: 0
+
+# --- impl Config (rs:config.rs:27) ---
+# rs:config.rs:28
+def Config_from_env -> Result[Config]
+  mut var = fn (name) = (var name).ok |> filter (fn (v) = not v.is_empty)
+  mut credential = fn (name)
+    mut path = (Path (var_os "CREDENTIALS_DIRECTORY"?)).join name
+    path.exists.then (fn () = path.to_string_lossy.into_owned)
+  mut var_or_credential = fn (name, cred) = (var name).or_else (fn () = credential cred)
+  mut from_file = fn (name, cred)
+    _m0 = var_or_credential name cred
+    match _m0
+      Some ->
+        mut path = _m0.unwrap
+        Ok (Some ((read_to_string path).with_context (fn () = "reading $name at $path")?).trim)
+      None -> Ok None
+  mut tls = match_expr [var_or_credential "SCREENTIME_TLS_CERT" "tls-cert", var_or_credential "SCREENTIME_TLS_KEY" "tls-key"]
+  mut listen = (var "SCREENTIME_LISTEN").unwrap_or_else (fn () = "127.0.0.1:8443")
+  mut scheme = rs_compat.if_else tls.is_some "https" "http"
+  Ok (Config
+    public_url: (((var "SCREENTIME_PUBLIC_URL").unwrap_or_else (fn () = "$scheme://$listen")).trim_end_matches "/")
+    listen: listen
+    db_url: ((var "SCREENTIME_DB").unwrap_or_else (fn () = "sqlite://screentime.db"))
+    tls: tls
+    admin_password_hash: ((var "SCREENTIME_ADMIN_PASSWORD_HASH").r_or (from_file "SCREENTIME_ADMIN_PASSWORD_HASH_FILE" "admin-hash"?))
+    ntfy_url: (var "SCREENTIME_NTFY_URL")
+    ntfy_token: ((var "SCREENTIME_NTFY_TOKEN").r_or (from_file "SCREENTIME_NTFY_TOKEN_FILE" "ntfy-token"?))
+    ntfy_reply_url: (var "SCREENTIME_NTFY_REPLY_URL")
+    vapid_subject: (var "SCREENTIME_VAPID_SUBJECT")
+    web_dir: (((var "SCREENTIME_WEB_DIR") |> map Path).or_else fn ()
+    mut exe = current_exe.ok?
+    mut dir = exe.parent?.parent?.join "share/screentime/web"
+    (dir.join "index.html").exists.then_some dir)
+    default_allowance_minutes: (match_expr (var "SCREENTIME_DEFAULT_ALLOWANCE")))
+

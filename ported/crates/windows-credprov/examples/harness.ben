@@ -1,0 +1,141 @@
+## Auto-ported from harness.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+
+## Drives the credential provider the way LogonUI does, for testing without a sign-in screen:
+## `harness.exe <path to screentime_credprov.dll> [admin password]`.
+# --- mod harness (rs:harness.rs:5) ---
+# use screentime_credprov::CLSID_STR
+# use std::ffi::c_void
+# use windows::Win32::Foundation::{HWND,HMODULE}
+# use windows::Win32::Graphics::Gdi::HBITMAP
+# use windows::Win32::System::Com::IClassFactory
+# use windows::Win32::System::LibraryLoader::{GetProcAddress,LoadLibraryW}
+# use windows::Win32::UI::Shell::*
+# use windows::core::{BOOL,GUID,HRESULT,Interface,PCWSTR,PWSTR,Ref,Result,implement,s}
+# rs:harness.rs:16
+struct Events
+
+# --- impl Events_Impl (rs:harness.rs:18) ---
+# rs:harness.rs:19
+def Events_Impl_SetFieldState self:Events_Impl _:Ref[ICredentialProviderCredential] _:i64 _:CREDENTIAL_PROVIDER_FIELD_STATE -> Result[i64]
+  Ok 
+
+# rs:harness.rs:20
+def Events_Impl_SetFieldInteractiveState self:Events_Impl _:Ref[ICredentialProviderCredential] _:i64 _:CREDENTIAL_PROVIDER_FIELD_INTERACTIVE_STATE -> Result[i64]
+  Ok 
+
+# rs:harness.rs:21
+def Events_Impl_SetFieldString self:Events_Impl _:Ref[ICredentialProviderCredential] id:i64 s:PCWSTR -> Result[i64]
+  print "  tile field $id <- ${s.unwrap_or_default}"
+  Ok 
+
+# rs:harness.rs:25
+def Events_Impl_SetFieldCheckbox self:Events_Impl _:Ref[ICredentialProviderCredential] _:i64 _:BOOL _:PCWSTR -> Result[i64]
+  Ok 
+
+# rs:harness.rs:26
+def Events_Impl_SetFieldBitmap self:Events_Impl _:Ref[ICredentialProviderCredential] _:i64 _:HBITMAP -> Result[i64]
+  Ok 
+
+# rs:harness.rs:27
+def Events_Impl_SetFieldComboBoxSelectedItem self:Events_Impl _:Ref[ICredentialProviderCredential] _:i64 _:i64 -> Result[i64]
+  Ok 
+
+# rs:harness.rs:28
+def Events_Impl_DeleteFieldComboBoxItem self:Events_Impl _:Ref[ICredentialProviderCredential] _:i64 _:i64 -> Result[i64]
+  Ok 
+
+# rs:harness.rs:29
+def Events_Impl_AppendFieldComboBoxItem self:Events_Impl _:Ref[ICredentialProviderCredential] _:i64 _:PCWSTR -> Result[i64]
+  Ok 
+
+# rs:harness.rs:30
+def Events_Impl_SetFieldSubmitButton self:Events_Impl _:Ref[ICredentialProviderCredential] _:i64 _:i64 -> Result[i64]
+  Ok 
+
+# rs:harness.rs:31
+def Events_Impl_OnCreatingWindow self:Events_Impl -> Result[HWND]
+  Ok HWND_default
+
+# rs:harness.rs:34
+def take p:PWSTR -> String
+  mut s = p.unwrap_or_default
+  windows_Win32_System_Com_CoTaskMemFree (Some p[0])
+  s
+
+# type GetClassObject = extern
+# rs:harness.rs:42
+def main -> Result[i64]
+  mut args = args
+  mut dll = args[1].encode_utf16.chain (Some 0)
+  mut module = LoadLibraryW (PCWSTR dll.as_ptr)?
+  mut entry = (GetProcAddress module (s_macro "DllGetClassObject")).expect "DllGetClassObject export"
+  mut get = transmute entry
+  mut clsid = (GUID_try_from (CLSID_STR.trim_matches (fn (c) = (c == "{") or (c == "}")))).unwrap
+  mut factory: c_void = null_mut
+  (get clsid IClassFactory.IID factory).ok?
+  mut factory = IClassFactory_from_raw factory
+  mut provider = factory.CreateInstance None?
+  provider.SetUsageScenario CPUS_LOGON 0?
+  mut n = provider.GetFieldDescriptorCount?
+  print "$n fields:"
+  for i in 0..n
+    mut d = provider.GetFieldDescriptorAt i?
+    mut d = d
+    print "  $i: type ${d.cpft[0]} ${take d.pszLabel}"
+  _tup0 = [0, 0, BOOL_default]
+  mut count = _tup0[0]
+  mut default = _tup0[1]
+  mut auto = _tup0[2]
+  provider.GetCredentialCount count default auto?
+  print "tiles: $count"
+  if count == 0
+    return Ok 
+  mut cred = provider.GetCredentialAt 0?
+  mut events = Events
+  cred.Advise events?
+  cred.SetSelected?
+  print "status: ${take (cred.GetStringValue 2?)}"
+  mut bitmap = cred.GetBitmapValue 0
+  print ("tile image: " + (rs_compat.if_else bitmap.is_some "ok" "missing") + "")
+  _tup1 = [0, 0]
+  mut items = _tup1[0]
+  mut sel = _tup1[1]
+  cred.GetComboBoxValueCount 8 items sel?
+  mut amounts = (0..items) |> map (fn (i) = take (cred.GetComboBoxValueAt 8 i).unwrap)
+  print "parent amounts: $amounts, selected $sel"
+  print "click 'Request more time':"
+  cred.CommandLinkClicked 4?
+  print "click it again:"
+  cred.CommandLinkClicked 4?
+  _tup2 = [0, 0]
+  mut n = _tup2[0]
+  mut sel = _tup2[1]
+  cred.GetComboBoxValueCount 6 n sel?
+  mut parents = (0..n) |> map (fn (i) = take (cred.GetComboBoxValueAt 6 i).unwrap)
+  print "parents: $parents, preselected $sel"
+  for password in ["", (args.get 2).map_or "wrong" (fn (s) = s)]
+    print "submit 'My parent is here' with a password of ${password.length} chars:"
+    mut p = password.encode_utf16.chain (Some 0)
+    cred.SetStringValue 7 (PCWSTR p.as_ptr)?
+    mut resp = CREDENTIAL_PROVIDER_GET_SERIALIZATION_RESPONSE_default
+    mut ser = CREDENTIAL_PROVIDER_CREDENTIAL_SERIALIZATION_default
+    mut text = PWSTR_null
+    mut icon = CREDENTIAL_PROVIDER_STATUS_ICON_default
+    cred.GetSerialization resp ser text icon?
+    print "  -> response ${resp[0]} icon ${icon[0]}: ${take text}"
+  print "bad field id is refused: ${(cred.GetStringValue 99).is_none}"
+  Ok 
+
+# rs:harness.rs:108
+def main -> Result[i64]
+  harness_main
+
+# rs:harness.rs:113
+def main -> i64
+  0
+

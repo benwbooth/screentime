@@ -1,0 +1,38 @@
+## Pure-BenLang port of `screentime/crates/server/src/notify.rs` (WebPush & ntfy).
+import json
+import process
+import string
+
+struct Notifier
+  url: String
+  reply_url: String
+  public_url: String
+  vapid_subject: String
+
+def notifier_new ntfy_url:String public_url:String -> Notifier
+  mut subj = "mailto:screentime@example.invalid"
+  if public_url.starts_with "https://"
+    subj = public_url
+  mut rurl = ""
+  if not ntfy_url.is_empty
+    rurl = "$ntfy_url-answers"
+  Notifier { url: ntfy_url, reply_url: rurl, public_url, vapid_subject: subj }
+
+def quick_amounts requested:i64 -> Array[i64]
+  mut out: Array[i64] = []
+  if requested > 0
+    out.push requested
+  for m in [15, 30, 60]
+    if out.length < 2 and (not (out.contains m))
+      out.push m
+  out
+
+def send_webpush endpoint:String payload:String -> bool
+  r = process.run_cmd "curl" ["-fsS", "-X", "POST", "-H", "Content-Type: application/json", "-d", payload, endpoint]
+  r.is_ok
+
+def follow_replies reply_url:String -> String
+  if reply_url.is_empty
+    return ""
+  r = process.run_cmd "curl" ["-fsS", "$reply_url/json?poll=1"]
+  r.value_or ""

@@ -1,0 +1,538 @@
+## Pure-BenLang ScreenTime Desktop Controller (`src/app_controller.ben`).
+## Direct port & expansion of `screentime/src/controller.rs` and Leptos web UI state.
+import env
+import fs
+import string
+import policy
+import storage
+import daemon
+
+struct ChildLimit
+  name: String
+  username: String
+  used_min: i64
+  limit_min: i64
+  bonus_min: i64
+  locked: bool
+  quick_locked: bool
+  allowances: Array[i64]
+  downtime_days: i64
+  downtime_start: i64
+  downtime_end: i64
+  hist_week: Array[i64]
+
+struct PendingRequest
+  id: i64
+  username: String
+  display_name: String
+  host: String
+  requested_minutes: i64
+  reason: String
+  created_at: String
+
+struct LocalAccountItem
+  name: String
+  admin: bool
+  kid: String
+  is_new: bool
+
+struct ComputerItem
+  hostname: String
+  last_seen: String
+  accounts: Array[LocalAccountItem]
+
+struct ScreenTimeController
+  has_admin_hash: bool
+  children: Array[ChildLimit]
+  requests: Array[PendingRequest]
+  computers: Array[ComputerItem]
+  downtime_enabled: bool
+  wifi_enabled: bool
+  wifi_locked: bool
+  wifi_on: bool
+  wifi_url: String
+  wifi_user: String
+  wifi_password_set: bool
+  wifi_script_tab: i64
+  wifi_test_msg: String
+  push_enabled: bool
+  push_devices: i64
+  active_tab: String
+  hist_kid_idx: i64
+  hist_span: String
+  hist_offset: i64
+  hist_selected_bar: i64
+  sched_kid_idx: i64
+  sched_dirty: bool
+  new_kid_text: String
+  new_host_text: String
+  pw_text: String
+  focused_field: String
+  issued_token_host: String
+  issued_token_val: String
+  status_banner: String
+  popup_kind: String
+  popup_target: i64
+  popup_host: String
+  popup_acct: String
+  show_preview: bool
+  preview_minutes: i64
+  show_greeter: bool
+  should_quit: bool
+
+def screentime_controller_new -> ScreenTimeController
+  home = env.get "HOME" ?? "/home/ben"
+  has_h = fs.path_exists "$home/.config/screentime/admin.hash"
+  mut cs: Array[ChildLimit] = []
+  cs.push (ChildLimit {
+    name: "Kids Desktop",
+    username: "kids-desktop",
+    used_min: 45,
+    limit_min: 90,
+    bonus_min: 0,
+    locked: false,
+    quick_locked: false,
+    allowances: [90, 90, 90, 90, 90, 120, 120],
+    downtime_days: 31,
+    downtime_start: 1200,
+    downtime_end: 420,
+    hist_week: [65, 82, 45, 78, 90, 110, 45]
+  })
+  cs.push (ChildLimit {
+    name: "Living Room",
+    username: "living-room",
+    used_min: 20,
+    limit_min: 60,
+    bonus_min: 0,
+    locked: false,
+    quick_locked: false,
+    allowances: [60, 60, 60, 60, 60, 90, 90],
+    downtime_days: 31,
+    downtime_start: 1200,
+    downtime_end: 420,
+    hist_week: [40, 55, 30, 50, 60, 75, 20]
+  })
+
+  mut reqs: Array[PendingRequest] = []
+  reqs.push (PendingRequest {
+    id: 1,
+    username: "kids-desktop",
+    display_name: "Kids Desktop",
+    host: "kids-pc",
+    requested_minutes: 30,
+    reason: "Need to finish the boss fight, almost done!",
+    created_at: "11:49 AM"
+  })
+
+  mut comps: Array[ComputerItem] = []
+  comps.push (ComputerItem {
+    hostname: "kids-pc",
+    last_seen: "Today, 11:52 AM",
+    accounts: [
+      LocalAccountItem { name: "ben", admin: true, kid: "", is_new: false },
+      LocalAccountItem { name: "chloe", admin: false, kid: "kids-desktop", is_new: false },
+      LocalAccountItem { name: "guest", admin: false, kid: "", is_new: true }
+    ]
+  })
+  comps.push (ComputerItem {
+    hostname: "living-room-htpc",
+    last_seen: "Today, 11:40 AM",
+    accounts: [
+      LocalAccountItem { name: "ben", admin: true, kid: "", is_new: false },
+      LocalAccountItem { name: "living", admin: false, kid: "living-room", is_new: false }
+    ]
+  })
+
+  ScreenTimeController {
+    has_admin_hash: has_h,
+    children: cs,
+    requests: reqs,
+    computers: comps,
+    downtime_enabled: true,
+    wifi_enabled: false,
+    wifi_locked: false,
+    wifi_on: true,
+    wifi_url: "http://192.168.1.1",
+    wifi_user: "admin",
+    wifi_password_set: true,
+    wifi_script_tab: 0,
+    wifi_test_msg: "",
+    push_enabled: false,
+    push_devices: 1,
+    active_tab: "today",
+    hist_kid_idx: 0,
+    hist_span: "week",
+    hist_offset: 0,
+    hist_selected_bar: 6,
+    sched_kid_idx: 0,
+    sched_dirty: false,
+    new_kid_text: "",
+    new_host_text: "",
+    pw_text: "",
+    focused_field: "",
+    issued_token_host: "",
+    issued_token_val: "",
+    status_banner: "",
+    popup_kind: "",
+    popup_target: -1,
+    popup_host: "",
+    popup_acct: "",
+    show_preview: false,
+    preview_minutes: 5,
+    show_greeter: false,
+    should_quit: false
+  }
+
+def child_effective_limit c:ChildLimit -> i64
+  c.limit_min + c.bonus_min
+
+def child_remaining_min c:ChildLimit -> i64
+  mut rem = (child_effective_limit c) - c.used_min
+  if rem < 0
+    rem = 0
+  rem
+
+def child_used_pct c:ChildLimit -> i64
+  eff = child_effective_limit c
+  if eff <= 0
+    return 100
+  mut pct = (c.used_min * 100) / eff
+  if pct < 0
+    pct = 0
+  if pct > 100
+    pct = 100
+  pct
+
+def resolve_request inout ctl:ScreenTimeController idx:i64 mins:i64 -> ()
+  if idx < 0 or idx >= ctl.requests.length
+    return ()
+  req = ctl.requests[idx]
+  if mins > 0
+    mut ci: i64 = 0
+    while ci < ctl.children.length
+      if ctl.children[ci].username == req.username or ctl.children[ci].name == req.display_name
+        mut ch = ctl.children[ci]
+        ch.bonus_min += mins
+        ctl.children.set ci ch
+      ci += 1
+    ctl.status_banner = "Gave ${req.display_name} +${mins} min"
+  else
+    ctl.status_banner = "Declined request from ${req.display_name}"
+  mut next_reqs: Array[PendingRequest] = []
+  mut i: i64 = 0
+  while i < ctl.requests.length
+    if i != idx
+      next_reqs.push ctl.requests[i]
+    i += 1
+  ctl.requests = next_reqs
+
+def add_bonus_to_child inout ctl:ScreenTimeController idx:i64 mins:i64 -> ()
+  if idx < 0 or idx >= ctl.children.length
+    return ()
+  mut c = ctl.children[idx]
+  c.bonus_min += mins
+  if c.limit_min + c.bonus_min < 0
+    c.bonus_min = 0 - c.limit_min
+  ctl.children.set idx c
+  if mins >= 0
+    ctl.status_banner = "Added +${mins} min for ${c.name}"
+  else
+    ctl.status_banner = "Took ${0 - mins} min from ${c.name}"
+
+def handle_action inout ctl:ScreenTimeController act:String -> ()
+  if act.is_empty
+    return ()
+  if act == "window:close"
+    ctl.should_quit = true
+    return ()
+  if act == "menu:close" or act == "popup:close"
+    ctl.popup_kind = ""
+    ctl.popup_target = -1
+    return ()
+  if act == "toggle:downtime"
+    ctl.downtime_enabled = not ctl.downtime_enabled
+    if ctl.downtime_enabled
+      ctl.status_banner = "Downtime enabled"
+    else
+      ctl.status_banner = "Downtime paused"
+    return ()
+  if act == "toggle:preview"
+    ctl.show_preview = not ctl.show_preview
+    return ()
+  if act == "preview:dismiss"
+    ctl.show_preview = false
+    return ()
+  if act == "preview:req15"
+    ctl.requests.push (PendingRequest {
+      id: ctl.requests.length + 10,
+      username: "kids-desktop",
+      display_name: "Kids Desktop",
+      host: "kids-pc",
+      requested_minutes: 15,
+      reason: "Requested from 5-min warning toast",
+      created_at: "Just now"
+    })
+    ctl.show_preview = false
+    ctl.status_banner = "Sent +15m request from warning toast"
+    return ()
+  if act == "toggle:greeter"
+    ctl.show_greeter = not ctl.show_greeter
+    return ()
+  if act == "greeter:close"
+    ctl.show_greeter = false
+    return ()
+  if act == "greeter:req15"
+    ctl.requests.push (PendingRequest {
+      id: ctl.requests.length + 20,
+      username: "living-room",
+      display_name: "Living Room",
+      host: "greeter",
+      requested_minutes: 15,
+      reason: "Asked at sign-in screen",
+      created_at: "Just now"
+    })
+    ctl.show_greeter = false
+    ctl.status_banner = "Sent sign-in request (+15 min)"
+    return ()
+  if act == "greeter:parent_approve"
+    add_bonus_to_child ctl 0 30
+    ctl.show_greeter = false
+    ctl.status_banner = "Parent approved +30 min on the spot"
+    return ()
+  if act.starts_with "tab:"
+    ctl.active_tab = act[4:]
+    ctl.popup_kind = ""
+    ctl.show_greeter = false
+    return ()
+  if act.starts_with "lock:"
+    idx = string.parse_i64 act[5:] -1
+    if idx >= 0 and idx < ctl.children.length
+      mut c = ctl.children[idx]
+      c.locked = not c.locked
+      ctl.children.set idx c
+      if c.locked
+        ctl.status_banner = "Locked ${c.name}"
+      else
+        ctl.status_banner = "Unlocked ${c.name}"
+    return ()
+  if act.starts_with "quick_lock:"
+    idx = string.parse_i64 act[11:] -1
+    if idx >= 0 and idx < ctl.children.length
+      mut c = ctl.children[idx]
+      c.quick_locked = true
+      ctl.children.set idx c
+      ctl.status_banner = "Quick-locked ${c.name} once"
+    return ()
+  if act.starts_with "bonus:"
+    parts = act.split ":"
+    if parts.length >= 3
+      idx = string.parse_i64 parts[1] -1
+      mins = string.parse_i64 parts[2] 0
+      add_bonus_to_child ctl idx mins
+      ctl.popup_kind = ""
+    return ()
+  if act.starts_with "take:"
+    parts = act.split ":"
+    if parts.length >= 3
+      idx = string.parse_i64 parts[1] -1
+      mins = string.parse_i64 parts[2] 0
+      add_bonus_to_child ctl idx (0 - mins)
+    return ()
+  if act.starts_with "req_resolve:"
+    parts = act.split ":"
+    if parts.length >= 3
+      idx = string.parse_i64 parts[1] -1
+      mins = string.parse_i64 parts[2] 0
+      resolve_request ctl idx mins
+      ctl.popup_kind = ""
+    return ()
+  if act.starts_with "popup:custom_kid:"
+    idx = string.parse_i64 act[17:] -1
+    ctl.popup_kind = "custom_kid"
+    ctl.popup_target = idx
+    return ()
+  if act.starts_with "popup:custom_req:"
+    idx = string.parse_i64 act[17:] -1
+    ctl.popup_kind = "custom_req"
+    ctl.popup_target = idx
+    return ()
+  if act.starts_with "popup:map_acct:"
+    parts = act.split ":"
+    if parts.length >= 4
+      ctl.popup_kind = "map_acct"
+      ctl.popup_host = parts[2]
+      ctl.popup_acct = parts[3]
+    return ()
+  if act.starts_with "map_set:"
+    kid_u = act[8:]
+    mut ci: i64 = 0
+    while ci < ctl.computers.length
+      if ctl.computers[ci].hostname == ctl.popup_host
+        mut comp = ctl.computers[ci]
+        mut ai: i64 = 0
+        while ai < comp.accounts.length
+          if comp.accounts[ai].name == ctl.popup_acct
+            mut acc = comp.accounts[ai]
+            acc.kid = kid_u
+            acc.is_new = false
+            comp.accounts.set ai acc
+          ai += 1
+        ctl.computers.set ci comp
+      ci += 1
+    ctl.popup_kind = ""
+    ctl.status_banner = "Updated account mapping for ${ctl.popup_acct}"
+    return ()
+  if act == "wifi:lock"
+    ctl.wifi_locked = not ctl.wifi_locked
+    ctl.wifi_on = not ctl.wifi_locked
+    if ctl.wifi_locked
+      ctl.status_banner = "Wi-Fi locked off"
+    else
+      ctl.status_banner = "Wi-Fi unlocked"
+    return ()
+  if act == "wifi:toggle"
+    ctl.wifi_enabled = not ctl.wifi_enabled
+    if ctl.wifi_enabled
+      ctl.status_banner = "Wi-Fi time enabled"
+    else
+      ctl.status_banner = "Wi-Fi time paused"
+    return ()
+  if act == "wifi:test"
+    res = daemon.run_router_script "status" storage.DEFAULT_STATUS_SCRIPT ctl.wifi_url ctl.wifi_user ""
+    if res.logs.length > 0
+      ctl.wifi_test_msg = res.logs[0]
+    else
+      ctl.wifi_test_msg = res.message
+    ctl.status_banner = "Tested router script"
+    return ()
+  if act.starts_with "script_tab:"
+    ctl.wifi_script_tab = string.parse_i64 act[11:] 0
+    return ()
+  if act.starts_with "hist_kid:"
+    ctl.hist_kid_idx = string.parse_i64 act[9:] 0
+    return ()
+  if act.starts_with "hist_span:"
+    ctl.hist_span = act[10:]
+    ctl.hist_offset = 0
+    return ()
+  if act == "hist_prev"
+    ctl.hist_offset -= 1
+    return ()
+  if act == "hist_next"
+    if ctl.hist_offset < 0
+      ctl.hist_offset += 1
+    return ()
+  if act.starts_with "hist_bar:"
+    ctl.hist_selected_bar = string.parse_i64 act[9:] 0
+    return ()
+  if act.starts_with "sched_kid:"
+    ctl.sched_kid_idx = string.parse_i64 act[10:] 0
+    return ()
+  if act.starts_with "sched_day_toggle:"
+    wd = string.parse_i64 act[17:] -1
+    if ctl.sched_kid_idx >= 0 and ctl.sched_kid_idx < ctl.children.length and wd >= 0 and wd < 7
+      mut ch = ctl.children[ctl.sched_kid_idx]
+      if ch.allowances[wd] >= 0
+        ch.allowances.set wd -1
+      else
+        ch.allowances.set wd 90
+      ctl.children.set ctl.sched_kid_idx ch
+      ctl.sched_dirty = true
+    return ()
+  if act.starts_with "sched_day_add:"
+    parts = act.split ":"
+    if parts.length >= 3 and ctl.sched_kid_idx >= 0 and ctl.sched_kid_idx < ctl.children.length
+      wd = string.parse_i64 parts[1] 0
+      delta = string.parse_i64 parts[2] 0
+      mut ch = ctl.children[ctl.sched_kid_idx]
+      if wd >= 0 and wd < 7
+        mut cur = ch.allowances[wd]
+        if cur < 0
+          cur = 60
+        cur += delta
+        if cur < 15
+          cur = 15
+        if cur > 720
+          cur = 720
+        ch.allowances.set wd cur
+        if wd == 2
+          ch.limit_min = cur
+        ctl.children.set ctl.sched_kid_idx ch
+        ctl.sched_dirty = true
+    return ()
+  if act.starts_with "sched_dt_day:"
+    wd = string.parse_i64 act[13:] -1
+    if ctl.sched_kid_idx >= 0 and ctl.sched_kid_idx < ctl.children.length and wd >= 0 and wd < 7
+      mut ch = ctl.children[ctl.sched_kid_idx]
+      ch.downtime_days = ch.downtime_days ^ (1 << wd)
+      ctl.children.set ctl.sched_kid_idx ch
+      ctl.sched_dirty = true
+    return ()
+  if act == "sched_save"
+    ctl.sched_dirty = false
+    ctl.status_banner = "Saved schedule"
+    return ()
+  if act.starts_with "field:"
+    ctl.focused_field = act[6:]
+    return ()
+  if act == "add_kid"
+    name = ctl.new_kid_text.trim
+    if not name.is_empty
+      ctl.children.push (ChildLimit {
+        name,
+        username: string.to_ascii_lower name,
+        used_min: 0,
+        limit_min: 90,
+        bonus_min: 0,
+        locked: false,
+        quick_locked: false,
+        allowances: [90, 90, 90, 90, 90, 120, 120],
+        downtime_days: 31,
+        downtime_start: 1200,
+        downtime_end: 420,
+        hist_week: [0, 0, 0, 0, 0, 0, 0]
+      })
+      ctl.new_kid_text = ""
+      ctl.status_banner = "Added $name"
+    return ()
+  if act == "add_computer"
+    h = ctl.new_host_text.trim
+    if not h.is_empty
+      ctl.computers.push (ComputerItem {
+        hostname: h,
+        last_seen: "Never checked in",
+        accounts: []
+      })
+      ctl.issued_token_host = h
+      ctl.issued_token_val = storage.random_token "stc"
+      ctl.new_host_text = ""
+      ctl.status_banner = "Registered $h"
+    return ()
+  if act.starts_with "rm_computer:"
+    host = act[12:]
+    mut next_c: Array[ComputerItem] = []
+    for comp in ctl.computers
+      if comp.hostname != host
+        next_c.push comp
+    ctl.computers = next_c
+    ctl.status_banner = "Removed $host"
+    return ()
+  if act == "push:toggle"
+    ctl.push_enabled = not ctl.push_enabled
+    if ctl.push_enabled
+      ctl.push_devices += 1
+      ctl.status_banner = "Notifications enabled on this device"
+    else
+      ctl.status_banner = "Notifications turned off"
+    return ()
+  if act == "push:test"
+    ctl.status_banner = "Sent test Web Push to ${ctl.push_devices} device(s)"
+    return ()
+  if act == "pw:save"
+    if ctl.pw_text.length >= storage.MIN_PASSWORD_CHARS
+      ctl.has_admin_hash = true
+      ctl.pw_text = ""
+      ctl.status_banner = "Admin password updated"
+    else
+      ctl.status_banner = "Use at least ${storage.MIN_PASSWORD_CHARS} characters"
+    return ()

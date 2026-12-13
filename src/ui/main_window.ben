@@ -1,0 +1,81 @@
+## Direct 1-to-1 port of screentime/qml/Main.qml (valid BenLang 2.0)
+import ui
+import string
+
+struct ScreenTimeIds
+  tree: UiTree
+  scroll_id: i64
+
+def render_basic_card_row name:String used_min:i64 limit_min:i64 locked:bool idx:i64 -> El
+  mut ltxt = "Lock Now"
+  if locked
+    ltxt = "Unlock"
+  pct = (used_min * 100) / limit_min
+  ui.Card pad=16 spacing=8 radius=12 bg=(ui.rgb 39 40 43) border=(ui.rgb 56 58 62) children=[
+    ui.Row spacing=8 height=24 children=[
+      ui.Label text=name size=15 bold=true fg=(ui.rgb 242 242 246) height=22 flex=1,
+      ui.Button text=ltxt width=92 height=28 radius=14 primary=locked action="lock:$idx"
+    ],
+    ui.Progress value=pct height=6,
+    ui.Label text="$used_min min used of $limit_min min daily allowance" size=12 fg=(ui.rgb 152 156 164) height=18
+  ]
+
+def qml_screentime_window downtime_enabled:bool win_w:i64 win_h:i64 scroll_y:i64 -> ScreenTimeIds
+  mut t = ui.ui_tree_new ui.hearth_dark
+  bg = ui.color_rgb 28 29 31
+  card_bg = ui.color_rgb 39 40 43
+  card_bd = ui.color_rgb 56 58 62
+  fg = ui.color_rgb 242 242 246
+  muted = ui.color_rgb 152 156 164
+
+  root = ui.ui_column t 0 0 0 1
+  ui.ui_set_bg t root bg
+
+  hdr = ui.ui_row t 10 12 46 0
+  ui.ui_set_bg t hdr (ui.color_rgb 35 36 39)
+  ttl = ui.ui_label t "Screen Time" 0 22 1
+  ui.ui_set_font t ttl 15 true
+  ui.ui_set_fg t ttl fg
+  chrome = ui.ui_ChromeButtons
+  chrome_id = ui.ui_mount t chrome
+  ui.ui_append t hdr ttl
+  ui.ui_append t hdr chrome_id
+  ui.ui_append t root hdr
+
+  sv = ui.ui_scroll t scroll_y 22 14 1
+
+  names = ["Kids Desktop", "Living Room"]
+  useds = [45, 20]
+  limits = [90, 60]
+  mut idx: i64 = 0
+  while idx < 2
+    card = ui.ui_card t 16 8 0 0 12
+    ui.ui_set_bg t card card_bg
+    ui.ui_set_border t card card_bd
+    r1 = ui.ui_row t 8 0 24 0
+    nl = ui.ui_label t names[idx] 0 22 1
+    ui.ui_set_font t nl 15 true
+    ui.ui_set_fg t nl fg
+    lbtn = ui.ui_pill_button t "Lock Now" 92 28 false true "lock:$idx"
+    ui.ui_append t r1 nl
+    ui.ui_append t r1 lbtn
+    ui.ui_append t card r1
+
+    pct = (useds[idx] * 100) / limits[idx]
+    ui.ui_append t card (ui.ui_progress t pct 6)
+    sl = ui.ui_label t "${useds[idx]} min used of ${limits[idx]} min daily allowance" 0 18 0
+    ui.ui_set_font t sl 12 false
+    ui.ui_set_fg t sl muted
+    ui.ui_append t card sl
+    ui.ui_append t sv card
+    idx += 1
+
+  dcard = ui.ui_card t 16 8 0 0 12
+  ui.ui_set_bg t dcard card_bg
+  ui.ui_set_border t dcard card_bd
+  ui.ui_append t dcard (ui.ui_switch t "Schedule bedtime Downtime (8:00 PM – 7:00 AM)" downtime_enabled 0 "toggle:downtime")
+  ui.ui_append t sv dcard
+
+  ui.ui_append t root sv
+  ui.ui_layout t root 0 0 win_w win_h
+  ScreenTimeIds { tree: t, scroll_id: sv }
