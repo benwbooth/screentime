@@ -1,0 +1,503 @@
+## ScreenTime common policy, schedule, and date/time types.
+## Derived from crates/common/src/lib.rs via ben-port v2 (Rust -> BenLang Waves A-D).
+import string
+import json
+import ffi
+
+def bonus_presets -> Array[i64]
+  [15, 30, 45, 60]
+
+def warning_thresholds -> Array[i64]
+  [10, 5, 1]
+
+def wifi_username -> String
+  "wifi"
+
+## Linux user names: a lowercase letter or underscore, then up to 31 of [a-z0-9_-].
+def valid_username name:String -> bool
+  n = name.length
+  if n == 0 or n > 32
+    return false
+  if name == wifi_username
+    return false
+  c0 = str_byte_at name 0
+  ok0 = (c0 >= 97 and c0 <= 122) or c0 == 95
+  if not ok0
+    return false
+  mut i = 1
+  while i < n
+    c = str_byte_at name i
+    ok = (c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 95 or c == 45
+    if not ok
+      return false
+    i += 1
+  true
+
+## --- Calendar & LocalDateTime helpers ---
+
+def days_from_ymd y:i64 m:i64 d:i64 -> i64
+  mut yy = y
+  if m <= 2
+    yy -= 1
+  mut era = 0
+  if yy >= 0
+    era = yy / 400
+  else
+    era = (yy - 399) / 400
+  yoe = yy - era * 400
+  mut mm = 0
+  if m > 2
+    mm = m - 3
+  else
+    mm = m + 9
+  doy = (153 * mm + 2) / 5 + d - 1
+  doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+  era * 146097 + doe - 719468
+
+def _pad2 n:i64 -> String
+  if n < 10
+    return "0$n"
+  "$n"
+
+def _pad4 n:i64 -> String
+  s = "$n"
+  if s.length == 1
+    return "000$s"
+  if s.length == 2
+    return "00$s"
+  if s.length == 3
+    return "0$s"
+  s
+
+def ymd_from_days z0:i64 -> String
+  z = z0 + 719468
+  mut era = 0
+  if z >= 0
+    era = z / 146097
+  else
+    era = (z - 146096) / 146097
+  doe = z - era * 146097
+  yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+  mut y = yoe + era * 400
+  doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+  mp = (5 * doy + 2) / 153
+  d = doy - (153 * mp + 2) / 5 + 1
+  mut m = 0
+  if mp < 10
+    m = mp + 3
+  else
+    m = mp - 9
+  if m <= 2
+    y += 1
+  _pad4 y + "-" + _pad2 m + "-" + _pad2 d
+
+def parse_int_or s:String fallback:i64 -> i64
+  string.parse_i64 s.trim fallback
+
+def parse_ymd_days ymd:String -> i64
+  parts = string.split ymd "-"
+  if parts.length != 3
+    return 0
+  y = parse_int_or parts[0] 1970
+  m = parse_int_or parts[1] 1
+  d = parse_int_or parts[2] 1
+  days_from_ymd y m d
+
+def ymd_add_days ymd:String delta:i64 -> String
+  ymd_from_days (parse_ymd_days ymd + delta)
+
+def weekday_from_days days:i64 -> i64
+  mut w = (days + 3) % 7
+  if w < 0
+    w += 7
+  w
+
+def weekday_from_ymd ymd:String -> i64
+  weekday_from_days (parse_ymd_days ymd)
+
+def weekday_name wd:i64 -> String
+  if wd == 0
+    return "Mon"
+  if wd == 1
+    return "Tue"
+  if wd == 2
+    return "Wed"
+  if wd == 3
+    return "Thu"
+  if wd == 4
+    return "Fri"
+  if wd == 5
+    return "Sat"
+  "Sun"
+
+def parse_hhmm_minutes hhmm:String -> i64
+  parts = string.split hhmm.trim ":"
+  if parts.length < 2
+    return 0
+  h = parse_int_or parts[0] 0
+  m = parse_int_or parts[1] 0
+  h * 60 + m
+
+def format_hhmm mins:i64 -> String
+  h = (mins / 60) % 24
+  m = mins % 60
+  _pad2 h + ":" + _pad2 m
+
+def format_hhmmss mins:i64 -> String
+  format_hhmm mins + ":00"
+
+def unix_to_rfc3339 secs:i64 -> String
+  mut days = secs / 86400
+  mut rem = secs % 86400
+  if rem < 0
+    rem += 86400
+    days -= 1
+  h = rem / 3600
+  m = (rem % 3600) / 60
+  s = rem % 60
+  ymd_from_days days + "T" + _pad2 h + ":" + _pad2 m + ":" + _pad2 s + "Z"
+
+def now_unix_secs -> i64
+  time_unix_secs
+
+def now_rfc3339 -> String
+  unix_to_rfc3339 now_unix_secs
+
+def local_utc_offset_secs -> i64
+  mut off = 0
+  unsafe
+    libc = ffi.dlopen "libc.so.6"
+    if libc != 0
+      sym = ffi.dlsym libc "localtime_r"
+      if sym != 0
+        t_buf = ffi.alloc 8
+        tm_buf = ffi.alloc 64
+        ffi.write_i64 t_buf 0 now_unix_secs
+        res = ffi.call2 sym t_buf tm_buf
+        if res != 0
+          off = ffi.read_i64 tm_buf 40
+          if off < -50400 or off > 50400
+            off = 0
+        ffi.free t_buf
+        ffi.free tm_buf
+  off
+
+def local_now_secs -> i64
+  now_unix_secs + local_utc_offset_secs
+
+def today_local_ymd -> String
+  s = local_now_secs
+  mut days = s / 86400
+  if s % 86400 < 0
+    days -= 1
+  ymd_from_days days
+
+def local_now_minutes_of_day -> i64
+  s = local_now_secs
+  mut rem = s % 86400
+  if rem < 0
+    rem += 86400
+  rem / 60
+
+def local_now_hour -> i64
+  local_now_minutes_of_day / 60
+
+struct LocalDateTime
+  day_num: i64
+  minute: i64
+
+def local_dt_now -> LocalDateTime
+  s = local_now_secs
+  mut days = s / 86400
+  mut rem = s % 86400
+  if rem < 0
+    rem += 86400
+    days -= 1
+  LocalDateTime
+    day_num: days
+    minute: rem / 60
+
+def local_dt_from_ymd_hm ymd:String hhmm:String -> LocalDateTime
+  LocalDateTime
+    day_num: parse_ymd_days ymd
+    minute: parse_hhmm_minutes hhmm
+
+def local_dt_total_mins dt:LocalDateTime -> i64
+  dt.day_num * 1440 + dt.minute
+
+def local_dt_to_iso dt:LocalDateTime -> String
+  ymd_from_days dt.day_num + "T" + format_hhmmss dt.minute
+
+def local_dt_format_human dt:LocalDateTime -> String
+  wd = weekday_name (weekday_from_days dt.day_num)
+  h24 = dt.minute / 60
+  m = dt.minute % 60
+  mut ampm = "AM"
+  if h24 >= 12
+    ampm = "PM"
+  mut h12 = h24 % 12
+  if h12 == 0
+    h12 = 12
+  "$wd $h12:" + _pad2 m + " $ampm"
+
+## --- Core Policy & DowntimeWindow types (from crates/common/src/lib.rs) ---
+
+struct DowntimeWindow
+  days_mask: i64
+  start_min: i64
+  end_min: i64
+
+def downtime_has_day w:DowntimeWindow wd:i64 -> bool
+  if wd < 0 or wd > 6
+    return false
+  ((w.days_mask >> wd) & 1) == 1
+
+def downtime_crosses_midnight w:DowntimeWindow -> bool
+  w.end_min <= w.start_min
+
+def downtime_active_until w:DowntimeWindow now:LocalDateTime -> i64
+  today_wd = weekday_from_days now.day_num
+  t = now.minute
+  if downtime_has_day w today_wd and t >= w.start_min
+    if downtime_crosses_midnight w
+      return (now.day_num + 1) * 1440 + w.end_min
+    elif t < w.end_min
+      return now.day_num * 1440 + w.end_min
+  yest_wd = weekday_from_days (now.day_num - 1)
+  if downtime_crosses_midnight w and downtime_has_day w yest_wd and t < w.end_min
+    return now.day_num * 1440 + w.end_min
+  return -1
+
+def downtime_next_start w:DowntimeWindow now:LocalDateTime -> i64
+  now_tot = local_dt_total_mins now
+  mut d = 0
+  while d <= 7
+    day = now.day_num + d
+    wd = weekday_from_days day
+    if downtime_has_day w wd
+      start_tot = day * 1440 + w.start_min
+      if start_tot > now_tot
+        return start_tot
+    d += 1
+  return -1
+
+def dt_from_total_mins tot:i64 -> LocalDateTime
+  mut d = tot / 1440
+  mut m = tot % 1440
+  if m < 0
+    m += 1440
+    d -= 1
+  LocalDateTime
+    day_num: d
+    minute: m
+
+struct Policy
+  username: String
+  day: String
+  daily_allowance_minutes: i64
+  bonus_minutes: i64
+  downtime: Array[DowntimeWindow]
+  locked: bool
+  taken_minutes: i64
+  quick_lock: i64
+
+struct Decision
+  allowed: bool
+  remaining_minutes: i64
+  deny_kind: String
+  deny_until_tot: i64
+
+def decision_message d:Decision -> String
+  if d.allowed
+    if d.remaining_minutes < 0
+      return "Allowed (no limit)"
+    rem = d.remaining_minutes
+    return "Allowed ($rem min left)"
+  if d.deny_kind == "Downtime"
+    until_dt = dt_from_total_mins d.deny_until_tot
+    return "Downtime until " + local_dt_format_human until_dt + "."
+  if d.deny_kind == "OutOfTime"
+    return "Screen time is used up for today."
+  if d.deny_kind == "NoPolicy"
+    return "Screen time settings have not been received yet."
+  if d.deny_kind == "Locked"
+    return "A parent has locked this computer for now."
+  "Denied."
+
+def _denied kind:String until_tot:i64 -> Decision
+  Decision
+    allowed: false
+    remaining_minutes: 0
+    deny_kind: kind
+    deny_until_tot: until_tot
+
+def _allowed rem:i64 -> Decision
+  Decision
+    allowed: true
+    remaining_minutes: rem
+    deny_kind: ""
+    deny_until_tot: -1
+
+## Derived directly from crates/common/src/lib.rs::evaluate.
+def evaluate has_policy:bool policy:Policy now:LocalDateTime used_minutes:i64 -> Decision
+  if not has_policy
+    return _denied "NoPolicy" -1
+  if policy.locked
+    return _denied "Locked" -1
+  mut max_until = -1
+  mut i = 0
+  while i < policy.downtime.length
+    u = downtime_active_until policy.downtime[i] now
+    if u > max_until
+      max_until = u
+    i += 1
+  if max_until >= 0
+    return _denied "Downtime" max_until
+  today_str = ymd_from_days now.day_num
+  mut bonus = 0
+  if policy.day == today_str
+    bonus = policy.bonus_minutes
+  mut by_allowance = -1
+  if policy.daily_allowance_minutes >= 0
+    mut rem = policy.daily_allowance_minutes + bonus - used_minutes
+    if rem < 0
+      rem = 0
+    by_allowance = rem
+  if by_allowance == 0
+    return _denied "OutOfTime" -1
+  now_tot = local_dt_total_mins now
+  mut min_next = -1
+  i = 0
+  while i < policy.downtime.length
+    ns = downtime_next_start policy.downtime[i] now
+    if ns >= 0 and (min_next < 0 or ns < min_next)
+      min_next = ns
+    i += 1
+  mut by_downtime = -1
+  if min_next >= 0
+    diff = min_next - now_tot
+    if diff > 0
+      by_downtime = diff
+    else
+      by_downtime = 0
+  mut remaining = -1
+  if by_allowance >= 0 and by_downtime >= 0
+    if by_allowance < by_downtime
+      remaining = by_allowance
+    else
+      remaining = by_downtime
+  elif by_allowance >= 0
+    remaining = by_allowance
+  elif by_downtime >= 0
+    remaining = by_downtime
+  _allowed remaining
+
+## Derived directly from crates/common/src/lib.rs::apply_override.
+def apply_override decision:Decision now:LocalDateTime override_until_tot:i64 -> Decision
+  now_tot = local_dt_total_mins now
+  if override_until_tot <= now_tot
+    return decision
+  if not decision.allowed and decision.deny_kind == "Locked"
+    return decision
+  mut by_override = override_until_tot - now_tot
+  if by_override < 1
+    by_override = 1
+  if not decision.allowed and decision.deny_kind == "Downtime"
+    return _allowed by_override
+  decision
+
+## --- JSON Serialization matching crates/common serde format ---
+
+def downtime_window_to_json w:DowntimeWindow -> String
+  mut days_arr: Array[String] = []
+  mut wd = 0
+  while wd < 7
+    if downtime_has_day w wd
+      days_arr.push (json.quote (weekday_name wd))
+    wd += 1
+  json.obj [
+    "\"days\":" + json.arr days_arr,
+    json.kv "start" (format_hhmmss w.start_min),
+    json.kv "end" (format_hhmmss w.end_min)
+  ]
+
+def downtime_list_to_json list:Array[DowntimeWindow] -> String
+  mut items: Array[String] = []
+  mut i = 0
+  while i < list.length
+    items.push (downtime_window_to_json list[i])
+    i += 1
+  json.arr items
+
+def policy_to_json p:Policy -> String
+  mut allow_val = "null"
+  if p.daily_allowance_minutes >= 0
+    da = p.daily_allowance_minutes
+    allow_val = "$da"
+  mut ql_val = "null"
+  if p.quick_lock > 0
+    ql = p.quick_lock
+    ql_val = "$ql"
+  json.obj [
+    json.kv "username" p.username,
+    json.kv "day" p.day,
+    "\"daily_allowance_minutes\":" + allow_val,
+    json.kv_int "bonus_minutes" p.bonus_minutes,
+    "\"downtime\":" + downtime_list_to_json p.downtime,
+    json.kv_bool "locked" p.locked,
+    json.kv_int "taken_minutes" p.taken_minutes,
+    "\"quick_lock\":" + ql_val
+  ]
+
+def decision_to_json d:Decision -> String
+  if d.allowed
+    mut rem_val = "null"
+    if d.remaining_minutes >= 0
+      rm = d.remaining_minutes
+      rem_val = "$rm"
+    return "{\"Allowed\":{\"remaining_minutes\":" + rem_val + "}}"
+  if d.deny_kind == "Downtime"
+    iso = local_dt_to_iso (dt_from_total_mins d.deny_until_tot)
+    return "{\"Denied\":{\"reason\":{\"Downtime\":{\"until\":" + json.quote iso + "}}}}"
+  "{\"Denied\":{\"reason\":" + json.quote d.deny_kind + "}}"
+
+test "valid_username_rules"
+  assert (valid_username "kid")
+  assert (valid_username "_svc-1")
+  assert (not (valid_username ""))
+  assert (not (valid_username "Kid"))
+  assert (not (valid_username "../etc"))
+  assert (not (valid_username "1kid"))
+  assert (not (valid_username "wifi"))
+
+test "evaluate_allowance_and_downtime"
+  mon = local_dt_from_ymd_hm "2026-06-15" "14:00"
+  assert (weekday_from_days mon.day_num == 0)
+  bed = DowntimeWindow
+    days_mask: 127
+    start_min: 21 * 60
+    end_min: 7 * 60
+  assert (downtime_crosses_midnight bed)
+  pol = Policy
+    username: "kid"
+    day: "2026-06-15"
+    daily_allowance_minutes: 60
+    bonus_minutes: 15
+    downtime: [bed]
+    locked: false
+    taken_minutes: 0
+    quick_lock: 0
+  d1 = evaluate true pol mon 30
+  assert d1.allowed
+  assert (d1.remaining_minutes == 45)
+  d2 = evaluate true pol mon 75
+  assert (not d2.allowed)
+  assert (d2.deny_kind == "OutOfTime")
+  late = local_dt_from_ymd_hm "2026-06-15" "21:30"
+  d3 = evaluate true pol late 10
+  assert (not d3.allowed)
+  assert (d3.deny_kind == "Downtime")
+  ov = local_dt_total_mins (local_dt_from_ymd_hm "2026-06-15" "22:00")
+  d4 = apply_override d3 late ov
+  assert d4.allowed
+  assert (d4.remaining_minutes == 30)

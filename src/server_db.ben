@@ -1,0 +1,607 @@
+## SQLite persistence layer for ScreenTime server.
+## Derived from crates/server/src/db.rs and crates/server/migrations/0001..0011 via ben-port v2.
+import sqlite
+import string
+import json
+import common
+import server_auth
+
+def _q s:String -> String
+  sqlite.sql_quote s
+
+def _opt_q s:String -> String
+  if s.length == 0
+    return "NULL"
+  sqlite.sql_quote s
+
+def open_db path:String -> sqlite.Db
+  db = sqlite.open path
+  if not (sqlite.is_open db)
+    return db
+  _ = sqlite.exec db "PRAGMA foreign_keys = ON;"
+  _ = sqlite.exec db "PRAGMA journal_mode = WAL;"
+  _ = sqlite.exec db "CREATE TABLE IF NOT EXISTS clients (id INTEGER PRIMARY KEY, hostname TEXT NOT NULL UNIQUE, token_hash TEXT NOT NULL UNIQUE, last_seen TEXT);"
+  _ = sqlite.exec db "CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, username TEXT NOT NULL UNIQUE, display_name TEXT);"
+  _ = sqlite.exec db "CREATE TABLE IF NOT EXISTS daily_allowances (user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, weekday INTEGER NOT NULL CHECK (weekday BETWEEN 0 AND 6), minutes INTEGER NOT NULL CHECK (minutes >= 0), PRIMARY KEY (user_id, weekday));"
+  _ = sqlite.exec db "CREATE TABLE IF NOT EXISTS downtime_windows (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, days INTEGER NOT NULL, start_time TEXT NOT NULL, end_time TEXT NOT NULL);"
+  _ = sqlite.exec db "CREATE TABLE IF NOT EXISTS bonus_grants (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, day TEXT NOT NULL, minutes INTEGER NOT NULL, source TEXT NOT NULL, granted_at TEXT NOT NULL);"
+  _ = sqlite.exec db "CREATE INDEX IF NOT EXISTS bonus_grants_user_day ON bonus_grants (user_id, day);"
+  _ = sqlite.exec db "CREATE TABLE IF NOT EXISTS time_requests (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, host TEXT NOT NULL, requested_minutes INTEGER, reason TEXT, status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'granted', 'denied', 'replaced')), granted_minutes INTEGER, action_token_hash TEXT NOT NULL, created_at TEXT NOT NULL, resolved_at TEXT);"
+  _ = sqlite.exec db "CREATE TABLE IF NOT EXISTS usage (user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, host TEXT NOT NULL, day TEXT NOT NULL, active_minutes INTEGER NOT NULL, local_bonus_minutes INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL, PRIMARY KEY (user_id, host, day));"
+  _ = sqlite.exec db "CREATE TABLE IF NOT EXISTS sessions (token_hash TEXT PRIMARY KEY, created_at TEXT NOT NULL, expires_at TEXT NOT NULL);"
+  _ = sqlite.exec db "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);"
+  _ = sqlite.exec db "CREATE TABLE IF NOT EXISTS push_subscriptions (id INTEGER PRIMARY KEY, endpoint TEXT NOT NULL UNIQUE, p256dh TEXT NOT NULL, auth TEXT NOT NULL, label TEXT, created_at TEXT NOT NULL);"
+  _ = sqlite.exec db "CREATE TABLE IF NOT EXISTS accounts (id INTEGER PRIMARY KEY, client_id INTEGER NOT NULL REFERENCES clients(id) ON DELETE CASCADE, name TEXT NOT NULL COLLATE NOCASE, is_admin INTEGER NOT NULL DEFAULT 0, user_id INTEGER REFERENCES users(id) ON DELETE SET NULL, decided INTEGER NOT NULL DEFAULT 0, first_seen TEXT NOT NULL, last_seen TEXT NOT NULL, UNIQUE (client_id, name));"
+  _ = sqlite.exec db "CREATE TABLE IF NOT EXISTS locks (user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, host TEXT NOT NULL COLLATE NOCASE, created_at TEXT NOT NULL, PRIMARY KEY (user_id, host));"
+  _ = sqlite.exec db "CREATE TABLE IF NOT EXISTS usage_hours (user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, host TEXT NOT NULL, day TEXT NOT NULL, hour INTEGER NOT NULL CHECK (hour BETWEEN 0 AND 23), minutes INTEGER NOT NULL, PRIMARY KEY (user_id, host, day, hour));"
+  _ = sqlite.exec db "CREATE TABLE IF NOT EXISTS play_sessions (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, host TEXT NOT NULL, day TEXT NOT NULL, started_at TEXT NOT NULL, ended_at TEXT NOT NULL, minutes INTEGER NOT NULL);"
+  _ = sqlite.exec db "CREATE INDEX IF NOT EXISTS play_sessions_by_day ON play_sessions (user_id, day);"
+  _ = sqlite.exec db "CREATE TABLE IF NOT EXISTS wifi (id INTEGER PRIMARY KEY CHECK (id = 1), enabled INTEGER NOT NULL DEFAULT 0, remaining_seconds INTEGER NOT NULL DEFAULT 0, counted_at TEXT NOT NULL, router_url TEXT NOT NULL DEFAULT 'http://192.168.1.1', router_user TEXT NOT NULL DEFAULT 'admin', router_password TEXT, script_on TEXT, script_off TEXT, script_status TEXT);"
+  _ = sqlite.exec db "INSERT OR IGNORE INTO wifi (id, counted_at) VALUES (1, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'));"
+  _ = sqlite.exec db "INSERT OR IGNORE INTO users (username, display_name) VALUES ('wifi', 'Wi-Fi');"
+  _ = sqlite.exec db "CREATE TABLE IF NOT EXISTS quick_locks (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, host TEXT NOT NULL COLLATE NOCASE, created_at INTEGER NOT NULL);"
+  _ = sqlite.exec db "CREATE INDEX IF NOT EXISTS quick_locks_user ON quick_locks (user_id, created_at);"
+  _ = sqlite.exec db "CREATE TABLE IF NOT EXISTS quick_lock_acks (quick_lock_id INTEGER NOT NULL REFERENCES quick_locks(id) ON DELETE CASCADE, host TEXT NOT NULL COLLATE NOCASE, PRIMARY KEY (quick_lock_id, host));"
+  db
+
+def get_setting db:sqlite.Db key:String -> String
+  rows = sqlite.query db ("SELECT value FROM settings WHERE key = " + _q key + ";")
+  if rows.length == 0 or rows[0].length == 0
+    return ""
+  rows[0][0]
+
+def set_setting db:sqlite.Db key:String val:String -> ()
+  _ = sqlite.exec db ("INSERT INTO settings (key, value) VALUES (" + _q key + ", " + _q val + ") ON CONFLICT(key) DO UPDATE SET value = excluded.value;")
+
+def admin_password_hash db:sqlite.Db -> String
+  get_setting db "admin_password_hash"
+
+def set_admin_password_hash db:sqlite.Db hash:String -> ()
+  set_setting db "admin_password_hash" hash
+
+def create_session db:sqlite.Db idle_secs:i64 -> String
+  token = server_auth.new_token
+  th = server_auth.hash_token token
+  now_s = common.now_unix_secs
+  created = common.unix_to_rfc3339 now_s
+  expires = common.unix_to_rfc3339 (now_s + idle_secs)
+  _ = sqlite.exec db ("INSERT INTO sessions (token_hash, created_at, expires_at) VALUES (" + _q th + ", " + _q created + ", " + _q expires + ");")
+  token
+
+def check_session db:sqlite.Db token:String is_background:bool idle_secs:i64 -> bool
+  if token.length == 0
+    return false
+  th = server_auth.hash_token token
+  now_s = common.now_unix_secs
+  now_iso = common.unix_to_rfc3339 now_s
+  rows = sqlite.query db ("SELECT 1 FROM sessions WHERE token_hash = " + _q th + " AND expires_at > " + _q now_iso + ";")
+  if rows.length == 0
+    return false
+  if not is_background
+    next_exp = common.unix_to_rfc3339 (now_s + idle_secs)
+    _ = sqlite.exec db ("UPDATE sessions SET expires_at = " + _q next_exp + " WHERE token_hash = " + _q th + ";")
+  true
+
+def delete_session db:sqlite.Db token:String -> ()
+  if token.length == 0
+    return ()
+  th = server_auth.hash_token token
+  _ = sqlite.exec db ("DELETE FROM sessions WHERE token_hash = " + _q th + ";")
+
+def delete_all_sessions db:sqlite.Db -> ()
+  _ = sqlite.exec db "DELETE FROM sessions;"
+
+struct ClientInfo
+  id: i64
+  hostname: String
+  last_seen: String
+
+def add_client db:sqlite.Db hostname:String -> String
+  token = server_auth.new_token
+  th = server_auth.hash_token token
+  _ = sqlite.exec db ("INSERT INTO clients (hostname, token_hash) VALUES (" + _q hostname + ", " + _q th + ") ON CONFLICT(hostname) DO UPDATE SET token_hash = excluded.token_hash;")
+  token
+
+def list_clients db:sqlite.Db -> Array[ClientInfo]
+  rows = sqlite.query db "SELECT id, hostname, COALESCE(last_seen, '') FROM clients ORDER BY hostname;"
+  mut out: Array[ClientInfo] = []
+  mut i = 0
+  while i < rows.length
+    if rows[i].length >= 3
+      ci = ClientInfo
+        id: common.parse_int_or rows[i][0] 0
+        hostname: rows[i][1]
+        last_seen: rows[i][2]
+      out.push ci
+    i += 1
+  out
+
+def remove_client db:sqlite.Db hostname:String -> ()
+  _ = sqlite.exec db ("DELETE FROM clients WHERE hostname = " + _q hostname + ";")
+
+def auth_client db:sqlite.Db token:String -> ClientInfo
+  if token.length == 0
+    return ClientInfo
+      id: 0
+      hostname: ""
+      last_seen: ""
+  th = server_auth.hash_token token
+  rows = sqlite.query db ("SELECT id, hostname, COALESCE(last_seen, '') FROM clients WHERE token_hash = " + _q th + ";")
+  if rows.length == 0 or rows[0].length < 2
+    return ClientInfo
+      id: 0
+      hostname: ""
+      last_seen: ""
+  cid = common.parse_int_or rows[0][0] 0
+  host = rows[0][1]
+  now_iso = common.now_rfc3339
+  _ = sqlite.exec db ("UPDATE clients SET last_seen = " + _q now_iso + " WHERE id = $cid;")
+  ClientInfo
+    id: cid
+    hostname: host
+    last_seen: now_iso
+
+def user_id db:sqlite.Db username:String -> i64
+  rows = sqlite.query db ("SELECT id FROM users WHERE username = " + _q username + ";")
+  if rows.length == 0 or rows[0].length == 0
+    return 0
+  common.parse_int_or rows[0][0] 0
+
+def ensure_user db:sqlite.Db username:String default_allowance:i64 -> i64
+  existing = user_id db username
+  if existing > 0
+    return existing
+  _ = sqlite.exec db ("INSERT OR IGNORE INTO users (username) VALUES (" + _q username + ");")
+  uid = user_id db username
+  if uid > 0 and default_allowance >= 0 and username != common.wifi_username
+    mut wd = 0
+    while wd < 7
+      _ = sqlite.exec db "INSERT OR IGNORE INTO daily_allowances (user_id, weekday, minutes) VALUES ($uid, $wd, $default_allowance);"
+      wd += 1
+  uid
+
+def display_name db:sqlite.Db uid:i64 fallback:String -> String
+  rows = sqlite.query db "SELECT COALESCE(display_name, '') FROM users WHERE id = $uid;"
+  if rows.length > 0 and rows[0].length > 0 and rows[0][0].length > 0
+    return rows[0][0]
+  fallback
+
+def set_display_name db:sqlite.Db uid:i64 name:String -> ()
+  trimmed = name.trim
+  _ = sqlite.exec db ("UPDATE users SET display_name = " + _opt_q trimmed + " WHERE id = $uid;")
+
+def get_allowances db:sqlite.Db uid:i64 -> Array[i64]
+  mut arr = [-1, -1, -1, -1, -1, -1, -1]
+  rows = sqlite.query db "SELECT weekday, minutes FROM daily_allowances WHERE user_id = $uid;"
+  mut i = 0
+  while i < rows.length
+    if rows[i].length >= 2
+      wd = common.parse_int_or rows[i][0] -1
+      mins = common.parse_int_or rows[i][1] -1
+      if wd >= 0 and wd < 7
+        arr[wd] = mins
+    i += 1
+  arr
+
+def set_allowances db:sqlite.Db uid:i64 allowances:Array[i64] -> ()
+  _ = sqlite.exec db "DELETE FROM daily_allowances WHERE user_id = $uid;"
+  mut wd = 0
+  while wd < 7 and wd < allowances.length
+    val = allowances[wd]
+    if val >= 0
+      _ = sqlite.exec db "INSERT INTO daily_allowances (user_id, weekday, minutes) VALUES ($uid, $wd, $val);"
+    wd += 1
+
+def get_downtime db:sqlite.Db uid:i64 -> Array[common.DowntimeWindow]
+  rows = sqlite.query db "SELECT days, start_time, end_time FROM downtime_windows WHERE user_id = $uid ORDER BY id;"
+  mut out: Array[common.DowntimeWindow] = []
+  mut i = 0
+  while i < rows.length
+    if rows[i].length >= 3
+      w = common.DowntimeWindow
+        days_mask: common.parse_int_or rows[i][0] 0
+        start_min: common.parse_hhmm_minutes rows[i][1]
+        end_min: common.parse_hhmm_minutes rows[i][2]
+      out.push w
+    i += 1
+  out
+
+def set_downtime db:sqlite.Db uid:i64 windows:Array[common.DowntimeWindow] -> ()
+  _ = sqlite.exec db "DELETE FROM downtime_windows WHERE user_id = $uid;"
+  mut i = 0
+  while i < windows.length
+    w = windows[i]
+    dm = w.days_mask
+    _ = sqlite.exec db ("INSERT INTO downtime_windows (user_id, days, start_time, end_time) VALUES ($uid, $dm, " + _q (common.format_hhmmss w.start_min) + ", " + _q (common.format_hhmmss w.end_min) + ");")
+    i += 1
+
+def add_bonus db:sqlite.Db uid:i64 day:String minutes:i64 source:String -> ()
+  now_iso = common.now_rfc3339
+  _ = sqlite.exec db ("INSERT INTO bonus_grants (user_id, day, minutes, source, granted_at) VALUES ($uid, " + _q day + ", $minutes, " + _q source + ", " + _q now_iso + ");")
+
+def bonus_for_day db:sqlite.Db uid:i64 day:String -> i64
+  rows = sqlite.query db ("SELECT COALESCE(SUM(minutes), 0) FROM bonus_grants WHERE user_id = $uid AND day = " + _q day + ";")
+  if rows.length == 0 or rows[0].length == 0
+    return 0
+  common.parse_int_or rows[0][0] 0
+
+def record_usage db:sqlite.Db uid:i64 host:String day:String active_minutes:i64 local_bonus_minutes:i64 -> ()
+  now_iso = common.now_rfc3339
+  _ = sqlite.exec db ("INSERT INTO usage (user_id, host, day, active_minutes, local_bonus_minutes, updated_at) VALUES ($uid, " + _q host + ", " + _q day + ", $active_minutes, $local_bonus_minutes, " + _q now_iso + ") ON CONFLICT(user_id, host, day) DO UPDATE SET active_minutes = excluded.active_minutes, local_bonus_minutes = excluded.local_bonus_minutes, updated_at = excluded.updated_at;")
+  hr = common.local_now_hour
+  _ = sqlite.exec db ("INSERT INTO usage_hours (user_id, host, day, hour, minutes) VALUES ($uid, " + _q host + ", " + _q day + ", $hr, $active_minutes) ON CONFLICT(user_id, host, day, hour) DO UPDATE SET minutes = MAX(minutes, excluded.minutes);")
+
+def used_today_total db:sqlite.Db uid:i64 day:String -> i64
+  rows = sqlite.query db ("SELECT COALESCE(SUM(active_minutes), 0) FROM usage WHERE user_id = $uid AND day = " + _q day + ";")
+  if rows.length == 0 or rows[0].length == 0
+    return 0
+  common.parse_int_or rows[0][0] 0
+
+def local_bonus_today_total db:sqlite.Db uid:i64 day:String -> i64
+  rows = sqlite.query db ("SELECT COALESCE(SUM(local_bonus_minutes), 0) FROM usage WHERE user_id = $uid AND day = " + _q day + ";")
+  if rows.length == 0 or rows[0].length == 0
+    return 0
+  common.parse_int_or rows[0][0] 0
+
+def get_locks db:sqlite.Db uid:i64 -> Array[String]
+  rows = sqlite.query db "SELECT host FROM locks WHERE user_id = $uid ORDER BY host;"
+  mut out: Array[String] = []
+  mut i = 0
+  while i < rows.length
+    if rows[i].length > 0
+      out.push rows[i][0]
+    i += 1
+  out
+
+def is_locked_on_host db:sqlite.Db uid:i64 host:String -> bool
+  rows = sqlite.query db ("SELECT 1 FROM locks WHERE user_id = $uid AND (host = '*' OR LOWER(host) = LOWER(" + _q host + "));")
+  rows.length > 0
+
+def set_lock db:sqlite.Db uid:i64 host:String locked:bool -> ()
+  if locked
+    now_iso = common.now_rfc3339
+    _ = sqlite.exec db ("INSERT OR REPLACE INTO locks (user_id, host, created_at) VALUES ($uid, " + _q host + ", " + _q now_iso + ");")
+  else
+    if host == "*"
+      _ = sqlite.exec db "DELETE FROM locks WHERE user_id = $uid;"
+    else
+      _ = sqlite.exec db ("DELETE FROM locks WHERE user_id = $uid AND LOWER(host) = LOWER(" + _q host + ");")
+
+def create_quick_lock db:sqlite.Db uid:i64 host:String -> i64
+  now_s = common.now_unix_secs
+  _ = sqlite.exec db ("INSERT INTO quick_locks (user_id, host, created_at) VALUES ($uid, " + _q host + ", $now_s);")
+  rows = sqlite.query db "SELECT last_insert_rowid();"
+  if rows.length > 0 and rows[0].length > 0
+    return common.parse_int_or rows[0][0] 0
+  0
+
+def pending_quick_lock db:sqlite.Db uid:i64 host:String -> i64
+  cutoff = common.now_unix_secs - 180
+  rows = sqlite.query db ("SELECT q.id FROM quick_locks q WHERE q.user_id = $uid AND q.created_at >= $cutoff AND (q.host = '*' OR LOWER(q.host) = LOWER(" + _q host + ")) AND NOT EXISTS (SELECT 1 FROM quick_lock_acks a WHERE a.quick_lock_id = q.id AND LOWER(a.host) = LOWER(" + _q host + ")) ORDER BY q.id DESC LIMIT 1;")
+  if rows.length > 0 and rows[0].length > 0
+    return common.parse_int_or rows[0][0] 0
+  0
+
+def ack_quick_lock db:sqlite.Db uid:i64 host:String qid:i64 -> ()
+  _ = sqlite.exec db ("INSERT OR IGNORE INTO quick_lock_acks (quick_lock_id, host) VALUES ($qid, " + _q host + ");")
+
+def policy_for db:sqlite.Db uid:i64 username:String host:String day:String -> common.Policy
+  wd = common.weekday_from_ymd day
+  allowances = get_allowances db uid
+  mut daily = allowances[wd]
+  raw_bonus = bonus_for_day db uid day
+  mut bonus = raw_bonus
+  mut taken = 0
+  if bonus < 0
+    taken = 0 - bonus
+    bonus = 0
+    if daily >= 0
+      if daily >= taken
+        daily = daily - taken
+        taken = 0
+      else
+        taken = taken - daily
+        daily = 0
+  dt_wins = get_downtime db uid
+  locked = is_locked_on_host db uid host
+  ql = pending_quick_lock db uid host
+  common.Policy
+    username: username
+    day: day
+    daily_allowance_minutes: daily
+    bonus_minutes: bonus
+    downtime: dt_wins
+    locked: locked
+    taken_minutes: taken
+    quick_lock: ql
+
+struct CreatedRequest
+  id: i64
+  action_token: String
+
+def create_request db:sqlite.Db uid:i64 host:String requested_minutes:i64 reason:String -> CreatedRequest
+  now_iso = common.now_rfc3339
+  _ = sqlite.exec db ("UPDATE time_requests SET status = 'replaced', resolved_at = " + _q now_iso + " WHERE user_id = $uid AND status = 'pending';")
+  tok = server_auth.new_token
+  th = server_auth.hash_token tok
+  mut mins_sql = "NULL"
+  if requested_minutes > 0
+    mins_sql = "$requested_minutes"
+  _ = sqlite.exec db ("INSERT INTO time_requests (user_id, host, requested_minutes, reason, status, action_token_hash, created_at) VALUES ($uid, " + _q host + ", $mins_sql, " + _opt_q reason + ", 'pending', " + _q th + ", " + _q now_iso + ");")
+  rows = sqlite.query db "SELECT last_insert_rowid();"
+  mut rid = 0
+  if rows.length > 0 and rows[0].length > 0
+    rid = common.parse_int_or rows[0][0] 0
+  CreatedRequest
+    id: rid
+    action_token: tok
+
+def resolve_request db:sqlite.Db req_id:i64 granted_minutes:i64 -> bool
+  rows = sqlite.query db "SELECT user_id, status FROM time_requests WHERE id = $req_id;"
+  if rows.length == 0 or rows[0].length < 2
+    return false
+  uid = common.parse_int_or rows[0][0] 0
+  status = rows[0][1]
+  if status != "pending"
+    return false
+  now_iso = common.now_rfc3339
+  if granted_minutes > 0
+    _ = sqlite.exec db ("UPDATE time_requests SET status = 'granted', granted_minutes = $granted_minutes, resolved_at = " + _q now_iso + " WHERE id = $req_id;")
+    add_bonus db uid common.today_local_ymd granted_minutes "request"
+  else
+    _ = sqlite.exec db ("UPDATE time_requests SET status = 'denied', granted_minutes = 0, resolved_at = " + _q now_iso + " WHERE id = $req_id;")
+  true
+
+def request_id_by_action_token db:sqlite.Db token:String -> i64
+  if token.length == 0
+    return 0
+  th = server_auth.hash_token token
+  rows = sqlite.query db ("SELECT id FROM time_requests WHERE action_token_hash = " + _q th + " AND status = 'pending';")
+  if rows.length == 0 or rows[0].length == 0
+    return 0
+  common.parse_int_or rows[0][0] 0
+
+def _allowances_to_json arr:Array[i64] -> String
+  mut items: Array[String] = []
+  mut i = 0
+  while i < 7
+    if i < arr.length and arr[i] >= 0
+      v = arr[i]
+      items.push "$v"
+    else
+      items.push "null"
+    i += 1
+  json.arr items
+
+def _usage_today_to_json db:sqlite.Db uid:i64 day:String -> String
+  rows = sqlite.query db ("SELECT host, active_minutes, local_bonus_minutes FROM usage WHERE user_id = $uid AND day = " + _q day + " ORDER BY host;")
+  mut items: Array[String] = []
+  mut i = 0
+  while i < rows.length
+    if rows[i].length >= 3
+      items.push (json.obj [
+        json.kv "host" rows[i][0],
+        json.kv_int "active_minutes" (common.parse_int_or rows[i][1] 0),
+        json.kv_int "local_bonus_minutes" (common.parse_int_or rows[i][2] 0)
+      ])
+    i += 1
+  json.arr items
+
+def build_user_overview_json db:sqlite.Db uid:i64 username:String today:String now_dt:common.LocalDateTime -> String
+  name = display_name db uid username
+  is_wifi = username == common.wifi_username
+  allowances = get_allowances db uid
+  dt_wins = get_downtime db uid
+  bonus = bonus_for_day db uid today
+  locks = get_locks db uid
+  mut lock_items: Array[String] = []
+  mut li = 0
+  while li < locks.length
+    lock_items.push (json.quote locks[li])
+    li += 1
+  used = used_today_total db uid today
+  local_b = local_bonus_today_total db uid today
+  mut pol = policy_for db uid username "*" today
+  pol.bonus_minutes = pol.bonus_minutes + local_b
+  dec = common.evaluate true pol now_dt used
+  mut tl_val = "null"
+  if dec.allowed and dec.remaining_minutes >= 0
+    rm = dec.remaining_minutes
+    tl_val = "$rm"
+  json.obj [
+    json.kv "username" username,
+    json.kv_bool "wifi" is_wifi,
+    "\"time_left\":" + tl_val,
+    json.kv "name" name,
+    "\"allowances\":" + _allowances_to_json allowances,
+    "\"downtime\":" + common.downtime_list_to_json dt_wins,
+    json.kv_int "bonus_today" bonus,
+    "\"locks\":" + json.arr lock_items,
+    "\"usage_today\":" + _usage_today_to_json db uid today,
+    json.kv_int "used_today" used,
+    "\"decision\":" + common.decision_to_json dec
+  ]
+
+def build_pending_requests_json db:sqlite.Db -> String
+  rows = sqlite.query db "SELECT r.id, u.username, r.host, COALESCE(r.requested_minutes, -1), COALESCE(r.reason, ''), r.status, COALESCE(r.granted_minutes, -1), r.created_at FROM time_requests r JOIN users u ON u.id = r.user_id WHERE r.status = 'pending' ORDER BY r.id DESC;"
+  mut items: Array[String] = []
+  mut i = 0
+  while i < rows.length
+    if rows[i].length >= 8
+      rm = common.parse_int_or rows[i][3] -1
+      gm = common.parse_int_or rows[i][6] -1
+      mut rm_json = "null"
+      if rm >= 0
+        rm_json = "$rm"
+      mut gm_json = "null"
+      if gm >= 0
+        gm_json = "$gm"
+      mut rsn_json = "null"
+      if rows[i][4].length > 0
+        rsn_json = json.quote rows[i][4]
+      items.push (json.obj [
+        json.kv_int "id" (common.parse_int_or rows[i][0] 0),
+        json.kv "username" rows[i][1],
+        json.kv "host" rows[i][2],
+        "\"requested_minutes\":" + rm_json,
+        "\"reason\":" + rsn_json,
+        json.kv "status" rows[i][5],
+        "\"granted_minutes\":" + gm_json,
+        json.kv "created_at" rows[i][7]
+      ])
+    i += 1
+  json.arr items
+
+def build_clients_json db:sqlite.Db -> String
+  clients = list_clients db
+  mut items: Array[String] = []
+  mut i = 0
+  while i < clients.length
+    c = clients[i]
+    cid = c.id
+    mut ls_json = "null"
+    if c.last_seen.length > 0
+      ls_json = json.quote c.last_seen
+    acc_rows = sqlite.query db "SELECT a.name, a.is_admin, COALESCE(u.username, ''), a.decided FROM accounts a LEFT JOIN users u ON u.id = a.user_id WHERE a.client_id = $cid ORDER BY a.name;"
+    mut accs: Array[String] = []
+    mut j = 0
+    while j < acc_rows.length
+      if acc_rows[j].length >= 4
+        mut kid_json = "null"
+        if acc_rows[j][2].length > 0
+          kid_json = json.quote acc_rows[j][2]
+        accs.push (json.obj [
+          json.kv "name" acc_rows[j][0],
+          json.kv_bool "admin" (common.parse_int_or acc_rows[j][1] 0 != 0),
+          "\"kid\":" + kid_json,
+          json.kv_bool "new" (common.parse_int_or acc_rows[j][3] 0 == 0)
+        ])
+      j += 1
+    items.push (json.obj [
+      json.kv "hostname" c.hostname,
+      "\"last_seen\":" + ls_json,
+      "\"accounts\":" + json.arr accs
+    ])
+    i += 1
+  json.arr items
+
+def build_wifi_json db:sqlite.Db -> String
+  rows = sqlite.query db "SELECT enabled, router_url, router_user, COALESCE(router_password, ''), COALESCE(script_on, ''), COALESCE(script_off, ''), COALESCE(script_status, '') FROM wifi WHERE id = 1;"
+  mut enabled = false
+  mut r_url = "http://192.168.1.1"
+  mut r_user = "admin"
+  mut pw_set = false
+  mut custom: Array[String] = []
+  if rows.length > 0 and rows[0].length >= 7
+    enabled = common.parse_int_or rows[0][0] 0 != 0
+    r_url = rows[0][1]
+    r_user = rows[0][2]
+    pw_set = rows[0][3].length > 0
+    if rows[0][4].length > 0
+      custom.push (json.quote "on")
+    if rows[0][5].length > 0
+      custom.push (json.quote "off")
+    if rows[0][6].length > 0
+      custom.push (json.quote "status")
+  router_status = json.obj [
+    "\"on\":null",
+    "\"last_changed_at\":null",
+    "\"last_error\":null",
+    "\"last_error_at\":null"
+  ]
+  json.obj [
+    json.kv "username" common.wifi_username,
+    json.kv_bool "enabled" enabled,
+    json.kv_bool "password_set" pw_set,
+    json.kv "router_url" r_url,
+    json.kv "router_user" r_user,
+    "\"wanted_on\":null",
+    "\"router\":" + router_status,
+    "\"custom_scripts\":" + json.arr custom
+  ]
+
+def update_wifi_settings db:sqlite.Db enabled:bool router_url:String router_user:String router_password:String -> ()
+  mut en_i = 0
+  if enabled
+    en_i = 1
+  if router_password.length > 0
+    _ = sqlite.exec db ("UPDATE wifi SET enabled = $en_i, router_url = " + _q router_url + ", router_user = " + _q router_user + ", router_password = " + _q router_password + " WHERE id = 1;")
+  else
+    _ = sqlite.exec db ("UPDATE wifi SET enabled = $en_i, router_url = " + _q router_url + ", router_user = " + _q router_user + " WHERE id = 1;")
+
+def build_overview_json db:sqlite.Db -> String
+  today = common.today_local_ymd
+  now_dt = common.local_dt_now
+  urows = sqlite.query db "SELECT id, username FROM users ORDER BY (username = 'wifi'), username;"
+  mut user_items: Array[String] = []
+  mut i = 0
+  while i < urows.length
+    if urows[i].length >= 2
+      uid = common.parse_int_or urows[i][0] 0
+      uname = urows[i][1]
+      user_items.push (build_user_overview_json db uid uname today now_dt)
+    i += 1
+  json.obj [
+    json.kv "today" today,
+    "\"users\":" + json.arr user_items,
+    "\"pending_requests\":" + build_pending_requests_json db,
+    "\"clients\":" + build_clients_json db,
+    "\"wifi\":" + build_wifi_json db
+  ]
+
+def build_history_json db:sqlite.Db days_count:i64 -> String
+  today = common.today_local_ymd
+  start_day = common.ymd_add_days today (0 - days_count + 1)
+  rows = sqlite.query db ("SELECT u.username, g.day, SUM(g.active_minutes) FROM usage g JOIN users u ON u.id = g.user_id WHERE g.day >= " + _q start_day + " GROUP BY u.username, g.day ORDER BY g.day DESC, u.username;")
+  mut items: Array[String] = []
+  mut i = 0
+  while i < rows.length
+    if rows[i].length >= 3
+      items.push (json.obj [
+        json.kv "username" rows[i][0],
+        json.kv "day" rows[i][1],
+        json.kv_int "minutes" (common.parse_int_or rows[i][2] 0)
+      ])
+    i += 1
+  json.obj [
+    json.kv "from" start_day,
+    json.kv "to" today,
+    "\"days\":" + json.arr items
+  ]
+
+def build_push_info_json db:sqlite.Db -> String
+  rows = sqlite.query db "SELECT COUNT(*) FROM push_subscriptions;"
+  mut cnt = 0
+  if rows.length > 0 and rows[0].length > 0
+    cnt = common.parse_int_or rows[0][0] 0
+  json.obj [
+    json.kv "public_key" "",
+    json.kv_int "subscriptions" cnt
+  ]
+
+test "db_client_user_session_policy_roundtrip"
+  db = open_db ":memory:"
+  assert (sqlite.is_open db)
+  tok = add_client db "laptop"
+  assert (tok.length == 64)
+  c = auth_client db tok
+  assert (c.id > 0)
+  assert (c.hostname == "laptop")
+  bad = auth_client db "wrong_token"
+  assert (bad.id == 0)
+  uid = ensure_user db "ryan" 60
+  assert (uid > 0)
+  day = common.today_local_ymd
+  add_bonus db uid day 30 "web"
+  pol = policy_for db uid "ryan" "laptop" day
+  assert (pol.daily_allowance_minutes == 60)
+  assert (pol.bonus_minutes == 30)
+  assert (not pol.locked)
+  set_lock db uid "laptop" true
+  pol2 = policy_for db uid "ryan" "laptop" day
+  assert pol2.locked
+  sess = create_session db 300
+  assert (check_session db sess false 300)
+  assert (not (check_session db "bogus" false 300))
+  delete_session db sess
+  assert (not (check_session db sess false 300))

@@ -1,0 +1,178 @@
+## Admin password hashing/verification, session cookies, and client bearer token hashing.
+## Derived from crates/server/src/auth.rs via ben-port v2 (Rust -> BenLang Waves A-D).
+import encoding
+import ffi
+import string
+import common
+
+def session_cookie_name -> String
+  "screentime_session"
+
+def session_idle_secs -> i64
+  300
+
+def background_header -> String
+  "x-screentime-background"
+
+def min_password_chars -> i64
+  7
+
+def _hex_byte b:i64 -> String
+  digits = "0123456789abcdef"
+  hi = (b >> 4) & 15
+  lo = b & 15
+  digits.substr hi (hi + 1) + digits.substr lo (lo + 1)
+
+def _open_libcrypto -> i64
+  mut h = 0
+  unsafe
+    h = ffi.dlopen "libcrypto.so.3"
+    if h == 0
+      h = ffi.dlopen "libcrypto.so.1.1"
+    if h == 0
+      h = ffi.dlopen "libcrypto.so"
+  h
+
+def _random_bytes_hex count:i64 -> String
+  lib = _open_libcrypto
+  if lib != 0
+    mut hex_out = ""
+    unsafe
+      sym = ffi.dlsym lib "RAND_bytes"
+      if sym != 0
+        buf = ffi.alloc count
+        rc = ffi.call2 sym buf count
+        if rc == 1
+          mut i = 0
+          while i < count
+            b = ffi.read_u8 buf i
+            hex_out = hex_out + _hex_byte b
+            i += 1
+        ffi.free buf
+    if hex_out.length == count * 2
+      return hex_out
+  mut acc = ""
+  mut i = 0
+  while acc.length < count * 2
+    ns = common.now_unix_secs
+    acc = acc + encoding.sha256_hex "$acc:$i:$ns"
+    i += 1
+  acc.substr 0 (count * 2)
+
+def new_token -> String
+  _random_bytes_hex 32
+
+def hash_token token:String -> String
+  encoding.sha256_hex token
+
+def const_eq a:String b:String -> bool
+  if a.length != b.length
+    return false
+  mut diff = 0
+  mut i = 0
+  while i < a.length
+    diff = diff | (str_byte_at a i ^ str_byte_at b i)
+    i += 1
+  diff == 0
+
+def _iterated_sha256 password:String salt:String rounds:i64 -> String
+  mut cur = encoding.sha256_hex "$salt:$password"
+  mut i = 1
+  while i < rounds
+    cur = encoding.sha256_hex "$cur:$salt:$password"
+    i += 1
+  cur
+
+def _pbkdf2_sha256_hex password:String salt:String iters:i64 -> String
+  lib = _open_libcrypto
+  if lib == 0
+    return ""
+  mut hex = ""
+  unsafe
+    evp_sha256 = ffi.dlsym lib "EVP_sha256"
+    pbkdf2 = ffi.dlsym lib "PKCS5_PBKDF2_HMAC"
+    if evp_sha256 != 0 and pbkdf2 != 0
+      md = ffi.call0 evp_sha256
+      if md != 0
+        pw_ptr = ffi.cstr password
+        salt_ptr = ffi.cstr salt
+        out_buf = ffi.alloc 32
+        rc = ffi.call8 pbkdf2 pw_ptr password.length salt_ptr salt.length iters md 32 out_buf
+        if rc == 1
+          mut i = 0
+          while i < 32
+            hex = hex + _hex_byte (ffi.read_u8 out_buf i)
+            i += 1
+        ffi.free out_buf
+  hex
+
+def hash_password password:String -> String
+  salt = _random_bytes_hex 16
+  iters = 100000
+  dk = _pbkdf2_sha256_hex password salt iters
+  if dk.length == 64
+    return "\$pbkdf2-sha256\$i=$iters\$$salt\$$dk"
+  dk2 = _iterated_sha256 password salt 4096
+  "\$sha256-iter\$i=4096\$$salt\$$dk2"
+
+def verify_password stored:String password:String -> bool
+  s = stored.trim
+  if s.length == 0
+    return false
+  parts = string.split s "\$"
+  if parts.length != 5
+    return false
+  scheme = parts[1]
+  param = parts[2]
+  salt = parts[3]
+  expected = parts[4]
+  if not (param.starts_with "i=")
+    return false
+  iters = common.parse_int_or (param.substr 2 param.length) 0
+  if iters <= 0 or salt.length == 0 or expected.length == 0
+    return false
+  if scheme == "pbkdf2-sha256"
+    actual = _pbkdf2_sha256_hex password salt iters
+    if actual.length == 0
+      return false
+    return const_eq actual expected
+  if scheme == "sha256-iter"
+    actual = _iterated_sha256 password salt iters
+    return const_eq actual expected
+  false
+
+def cookie_value cookie_header:String name:String -> String
+  if cookie_header.length == 0
+    return ""
+  pairs = string.split cookie_header ";"
+  mut i = 0
+  while i < pairs.length
+    kv = pairs[i].trim
+    eq = string.index_of kv "="
+    if eq > 0
+      k = (kv.substr 0 eq).trim
+      v = (kv.substr (eq + 1) kv.length).trim
+      if k == name
+        return v
+    i += 1
+  ""
+
+def bearer_token auth_header:String -> String
+  t = auth_header.trim
+  if t.starts_with "Bearer "
+    return (t.substr 7 t.length).trim
+  if t.starts_with "bearer "
+    return (t.substr 7 t.length).trim
+  ""
+
+test "password_round_trip"
+  h = hash_password "hunter2"
+  assert (verify_password h "hunter2")
+  assert (not (verify_password h "hunter3"))
+  assert (not (verify_password "not a hash" "hunter2"))
+
+test "cookie_and_bearer_parsing"
+  assert (cookie_value "foo=1; screentime_session=abc123; bar=2" "screentime_session" == "abc123")
+  assert (cookie_value "other=val" "screentime_session" == "")
+  assert (bearer_token "Bearer tok_xyz" == "tok_xyz")
+  assert (bearer_token "Basic abc" == "")

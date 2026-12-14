@@ -1,0 +1,21 @@
+## One-tap request approval page (/r/:token) for phone notification links.
+## Derived from crates/server/src/request_page.rs via ben-port v2 (Rust -> BenLang Waves A-D).
+import sqlite
+import server_db
+import common
+
+def render_request_page db:sqlite.Db token:String -> String
+  rid = server_db.request_id_by_action_token db token
+  if rid <= 0
+    return "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>Screen time</title><link rel=\"stylesheet\" href=\"/styles.css\"></head><body><div class=\"login\"><div class=\"card login-card\"><h1>Already handled</h1><p class=\"muted\">This time request has already been answered or replaced.</p><a href=\"/\">Open Screen time</a></div></div></body></html>"
+  "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>Time request</title><link rel=\"stylesheet\" href=\"/styles.css\"></head><body><div class=\"login\"><div class=\"card login-card\"><h1>Time request</h1><p>Approve extra screen time:</p><div class=\"picker\"><form method=\"post\" action=\"/r/$token/15\"><button class=\"chip\">+15m</button></form><form method=\"post\" action=\"/r/$token/30\"><button class=\"chip\">+30m</button></form><form method=\"post\" action=\"/r/$token/45\"><button class=\"chip\">+45m</button></form><form method=\"post\" action=\"/r/$token/60\"><button class=\"chip\">+60m</button></form><form method=\"post\" action=\"/r/$token/0\"><button class=\"chip no\">No</button></form></div></div></div></body></html>"
+
+def handle_request_action db:sqlite.Db token:String mins_str:String -> String
+  rid = server_db.request_id_by_action_token db token
+  if rid <= 0
+    return "Already handled."
+  mins = common.parse_int_or mins_str 0
+  _ = server_db.resolve_request db rid mins
+  if mins > 0
+    return "Granted $mins minutes."
+  "Denied."

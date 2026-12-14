@@ -1,0 +1,91 @@
+## Client enforcement daemon loop (policy polling, warning toasts, logind session locking).
+## Derived from crates/client/src/agent.rs and state.rs via ben-port v2 (Rust -> BenLang Waves A-D).
+import json
+import string
+import ffi
+import common
+import client_config
+import client_logind
+import client_server
+
+def _jstr raw:String key:String -> String
+  (json.get raw key) ?? ""
+
+def _parse_policy_json raw:String username:String -> common.Policy
+  mut day = _jstr raw "day"
+  if day.length == 0
+    day = common.today_local_ymd
+  allow_s = _jstr raw "daily_allowance_minutes"
+  mut allow = -1
+  if allow_s.length > 0 and allow_s != "null"
+    allow = common.parse_int_or allow_s -1
+  bonus = common.parse_int_or (_jstr raw "bonus_minutes") 0
+  locked = string.to_ascii_lower (_jstr raw "locked") == "true"
+  taken = common.parse_int_or (_jstr raw "taken_minutes") 0
+  ql_s = _jstr raw "quick_lock"
+  mut ql = 0
+  if ql_s.length > 0 and ql_s != "null"
+    ql = common.parse_int_or ql_s 0
+  mut empty_dt: Array[common.DowntimeWindow] = []
+  common.Policy
+    username: username
+    day: day
+    daily_allowance_minutes: allow
+    bonus_minutes: bonus
+    downtime: empty_dt
+    locked: locked
+    taken_minutes: taken
+    quick_lock: ql
+
+def check_user_once cfg:client_config.ClientConfig username:String used_minutes:i64 -> common.Decision
+  raw = client_server.fetch_policy_json cfg username
+  if raw.length == 0
+    mut empty_dt: Array[common.DowntimeWindow] = []
+    empty = common.Policy
+      username: username
+      day: common.today_local_ymd
+      daily_allowance_minutes: -1
+      bonus_minutes: 0
+      downtime: empty_dt
+      locked: false
+      taken_minutes: 0
+      quick_lock: 0
+    return common.evaluate false empty common.local_dt_now used_minutes
+  pol = _parse_policy_json raw username
+  if pol.quick_lock > 0
+    _ = client_logind.lock_sessions
+    _ = client_server.ack_quick_lock cfg username pol.quick_lock
+  dec = common.evaluate true pol common.local_dt_now used_minutes
+  if not dec.allowed
+    _ = client_logind.lock_sessions
+  elif dec.remaining_minutes >= 0
+    thresholds = common.warning_thresholds
+    mut ti = 0
+    while ti < thresholds.length
+      if dec.remaining_minutes == thresholds[ti]
+        _ = client_logind.warn_user username dec.remaining_minutes
+      ti += 1
+  dec
+
+def run_daemon cfg:client_config.ClientConfig -> i64
+  srv = cfg.server_url
+  host = cfg.hostname
+  print "screentime daemon started (server=$srv, host=$host)"
+  mut used = 0
+  while true
+    mut i = 0
+    while i < cfg.users.length
+      u = cfg.users[i]
+      dec = check_user_once cfg u used
+      _ = client_server.report_usage cfg u common.today_local_ymd used 0
+      msg = common.decision_message dec
+      print "$u: $msg"
+      i += 1
+    unsafe
+      libc = ffi.dlopen "libc.so.6"
+      if libc != 0
+        sym = ffi.dlsym libc "sleep"
+        if sym != 0
+          _ = ffi.call1 sym cfg.poll_secs
+    used += 1
+  0

@@ -1,0 +1,50 @@
+## Client daemon HTTP API calls to screentime server via std/http_client (zero curl shell-outs).
+## Derived from crates/client/src/server.rs via ben-port v2 (Rust -> BenLang Waves A-D).
+import http_client
+import json
+import client_config
+
+def _auth_headers cfg:client_config.ClientConfig -> Array[String]
+  tok = cfg.token
+  [
+    "Authorization: Bearer $tok",
+    "Content-Type: application/json"
+  ]
+
+def fetch_policy_json cfg:client_config.ClientConfig username:String -> String
+  srv = cfg.server_url
+  url = "$srv/api/client/policy/$username"
+  resp = http_client.http_get url (_auth_headers cfg) 5000
+  if resp.status == 200
+    return resp.body
+  ""
+
+def report_usage cfg:client_config.ClientConfig username:String day:String active_minutes:i64 local_bonus:i64 -> bool
+  srv = cfg.server_url
+  url = "$srv/api/client/usage"
+  body = json.obj [
+    json.kv "username" username,
+    json.kv "day" day,
+    json.kv_int "active_minutes" active_minutes,
+    json.kv_int "local_bonus_minutes" local_bonus
+  ]
+  resp = http_client.http_request "POST" url body (_auth_headers cfg) 5000
+  resp.status >= 200 and resp.status < 300
+
+def request_more_time cfg:client_config.ClientConfig username:String minutes:i64 reason:String -> bool
+  srv = cfg.server_url
+  url = "$srv/api/client/requests"
+  body = json.obj [
+    json.kv "username" username,
+    json.kv "host" cfg.hostname,
+    json.kv_int "requested_minutes" minutes,
+    json.kv "reason" reason
+  ]
+  resp = http_client.http_request "POST" url body (_auth_headers cfg) 5000
+  resp.status >= 200 and resp.status < 300
+
+def ack_quick_lock cfg:client_config.ClientConfig username:String qid:i64 -> bool
+  srv = cfg.server_url
+  url = "$srv/api/client/quick-lock/$username/$qid"
+  resp = http_client.http_request "POST" url "{}" (_auth_headers cfg) 5000
+  resp.status >= 200 and resp.status < 300

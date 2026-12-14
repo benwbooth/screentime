@@ -1,0 +1,121 @@
+## ScreenTime server configuration from environment variables & systemd credentials.
+## Derived from crates/server/src/config.rs via ben-port v2 (Rust -> BenLang Waves A-D).
+import env
+import fs
+import string
+import common
+
+struct ServerConfig
+  listen: String
+  db_path: String
+  tls_cert: String
+  tls_key: String
+  admin_password_hash: String
+  public_url: String
+  ntfy_url: String
+  ntfy_token: String
+  ntfy_reply_url: String
+  vapid_subject: String
+  web_dir: String
+  default_allowance_minutes: i64
+
+def _env_nonempty name:String -> String
+  (env.get_env_or name "").trim
+
+def _cred_path cred:String -> String
+  cdir = _env_nonempty "CREDENTIALS_DIRECTORY"
+  if cdir.length == 0
+    return ""
+  p = "$cdir/$cred"
+  if fs.path_exists p
+    return p
+  ""
+
+def _env_or_cred name:String cred:String -> String
+  v = _env_nonempty name
+  if v.length > 0
+    return v
+  _cred_path cred
+
+def _read_secret_file path:String -> String
+  if path.length == 0
+    return ""
+  if not (fs.path_exists path)
+    return ""
+  ((fs.read_text path) ?? "").trim
+
+def _strip_sqlite_prefix url:String -> String
+  if url.starts_with "sqlite://"
+    return url.substr 9 url.length
+  if url.starts_with "sqlite:"
+    return url.substr 7 url.length
+  url
+
+def _strip_trailing_slash s:String -> String
+  mut out = s
+  while out.length > 0 and out.ends_with "/"
+    out = out.substr 0 (out.length - 1)
+  out
+
+def load_server_config -> ServerConfig
+  tls_cert = _env_or_cred "SCREENTIME_TLS_CERT" "tls-cert"
+  tls_key = _env_or_cred "SCREENTIME_TLS_KEY" "tls-key"
+  mut listen = _env_nonempty "SCREENTIME_LISTEN"
+  if listen.length == 0
+    listen = "127.0.0.1:8443"
+  mut scheme = "http"
+  if tls_cert.length > 0 and tls_key.length > 0
+    scheme = "https"
+  mut public_url = _env_nonempty "SCREENTIME_PUBLIC_URL"
+  if public_url.length == 0
+    public_url = "$scheme://$listen"
+  public_url = _strip_trailing_slash public_url
+  mut db_raw = _env_nonempty "SCREENTIME_DB"
+  if db_raw.length == 0
+    db_raw = "screentime.db"
+  db_path = _strip_sqlite_prefix db_raw
+  mut admin_hash = _env_nonempty "SCREENTIME_ADMIN_PASSWORD_HASH"
+  if admin_hash.length == 0
+    hfile = _env_or_cred "SCREENTIME_ADMIN_PASSWORD_HASH_FILE" "admin-hash"
+    admin_hash = _read_secret_file hfile
+  ntfy_url = _env_nonempty "SCREENTIME_NTFY_URL"
+  mut ntfy_token = _env_nonempty "SCREENTIME_NTFY_TOKEN"
+  if ntfy_token.length == 0
+    tfile = _env_or_cred "SCREENTIME_NTFY_TOKEN_FILE" "ntfy-token"
+    ntfy_token = _read_secret_file tfile
+  ntfy_reply_url = _env_nonempty "SCREENTIME_NTFY_REPLY_URL"
+  vapid_subject = _env_nonempty "SCREENTIME_VAPID_SUBJECT"
+  web_dir = _env_nonempty "SCREENTIME_WEB_DIR"
+  mut def_allow = 60
+  allow_env = _env_nonempty "SCREENTIME_DEFAULT_ALLOWANCE"
+  if allow_env.length > 0
+    def_allow = common.parse_int_or allow_env 60
+  ServerConfig
+    listen: listen
+    db_path: db_path
+    tls_cert: tls_cert
+    tls_key: tls_key
+    admin_password_hash: admin_hash
+    public_url: public_url
+    ntfy_url: ntfy_url
+    ntfy_token: ntfy_token
+    ntfy_reply_url: ntfy_reply_url
+    vapid_subject: vapid_subject
+    web_dir: web_dir
+    default_allowance_minutes: def_allow
+
+def parse_listen_host listen:String -> String
+  idx = string.index_of listen ":"
+  if idx < 0
+    return "127.0.0.1"
+  h = listen.substr 0 idx
+  if h.length == 0
+    return "0.0.0.0"
+  h
+
+def parse_listen_port listen:String -> i64
+  idx = string.index_of listen ":"
+  if idx < 0
+    return 8443
+  p = listen.substr (idx + 1) listen.length
+  common.parse_int_or p 8443

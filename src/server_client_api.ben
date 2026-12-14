@@ -1,0 +1,116 @@
+## Client daemon REST API (/api/client/*), authenticated by per-machine Bearer tokens.
+## Derived from crates/server/src/client_api.rs via ben-port v2 (Rust -> BenLang Waves A-D).
+import sqlite
+import string
+import json
+import common
+import server_config
+import server_auth
+import server_db
+import server_notify
+
+struct ApiReply
+  status: i64
+  content_type: String
+  body: String
+  set_cookie: String
+
+def reply_json status:i64 body:String -> ApiReply
+  ApiReply
+    status: status
+    content_type: "application/json"
+    body: body
+    set_cookie: ""
+
+def reply_text status:i64 body:String -> ApiReply
+  ApiReply
+    status: status
+    content_type: "text/plain; charset=utf-8"
+    body: body
+    set_cookie: ""
+
+def reply_empty status:i64 -> ApiReply
+  ApiReply
+    status: status
+    content_type: "text/plain; charset=utf-8"
+    body: ""
+    set_cookie: ""
+
+def _json_str raw:String key:String -> String
+  (json.get raw key) ?? ""
+
+def _json_int raw:String key:String fallback:i64 -> i64
+  v = _json_str raw key
+  if v.length == 0
+    return fallback
+  common.parse_int_or v fallback
+
+def handle_client_api db:sqlite.Db cfg:server_config.ServerConfig method:String path:String auth_hdr:String body:String -> ApiReply
+  tok = server_auth.bearer_token auth_hdr
+  client = server_db.auth_client db tok
+  if client.id <= 0
+    return reply_text 401 "unauthorized"
+
+  if method == "GET" and path.starts_with "/api/client/policy/"
+    username = path.substr 19 path.length
+    if not (common.valid_username username)
+      return reply_text 400 "invalid username"
+    uid = server_db.ensure_user db username cfg.default_allowance_minutes
+    today = common.today_local_ymd
+    pol = server_db.policy_for db uid username client.hostname today
+    return reply_json 200 (common.policy_to_json pol)
+
+  if method == "POST" and path == "/api/client/usage"
+    username = _json_str body "username"
+    if not (common.valid_username username)
+      return reply_text 400 "invalid username"
+    active = _json_int body "active_minutes" 0
+    if active < 0 or active > 1440
+      return reply_text 400 "more minutes than a day has"
+    local_b = _json_int body "local_bonus_minutes" 0
+    mut day = _json_str body "day"
+    if day.length == 0
+      day = common.today_local_ymd
+    uid = server_db.ensure_user db username cfg.default_allowance_minutes
+    server_db.record_usage db uid client.hostname day active local_b
+    return reply_empty 204
+
+  if method == "POST" and (path == "/api/client/requests" or path == "/api/client/request")
+    username = _json_str body "username"
+    if not (common.valid_username username)
+      return reply_text 400 "invalid username"
+    uid = server_db.ensure_user db username cfg.default_allowance_minutes
+    mut mins = _json_int body "requested_minutes" 0
+    if mins > 1440
+      mins = 1440
+    reason = _json_str body "reason"
+    cr = server_db.create_request db uid client.hostname mins reason
+    _ = server_notify.notify_time_request cfg username client.hostname mins reason cr.action_token
+    return reply_json 201 (json.obj [json.kv_int "id" cr.id])
+
+  if method == "POST" and path.starts_with "/api/client/quick-lock/"
+    rest = path.substr 23 path.length
+    slash = string.index_of rest "/"
+    if slash <= 0
+      return reply_text 400 "bad quick-lock path"
+    username = rest.substr 0 slash
+    id_str = rest.substr (slash + 1) rest.length
+    if not (common.valid_username username)
+      return reply_text 400 "invalid username"
+    uid = server_db.user_id db username
+    if uid <= 0
+      return reply_text 404 "not found"
+    qid = common.parse_int_or id_str 0
+    server_db.ack_quick_lock db uid client.hostname qid
+    return reply_empty 204
+
+  if method == "POST" and path == "/api/client/accounts"
+    mut pin_hash = server_db.admin_password_hash db
+    if pin_hash.length == 0
+      pin_hash = cfg.admin_password_hash
+    mut pin_json = "null"
+    if pin_hash.length > 0
+      pin_json = json.quote pin_hash
+    return reply_json 200 ("{\"limited\":{},\"parent_pin_hash\":" + pin_json + "}")
+
+  reply_text 404 "not found"

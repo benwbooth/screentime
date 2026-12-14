@@ -1,0 +1,66 @@
+## systemd-logind D-Bus client (pure libdbus-1 FFI, zero loginctl shell-outs) + desktop warning toast.
+## Derived from crates/client/src/logind.rs via ben-port v2 (Rust -> BenLang Waves A-D).
+import dbus
+import ffi
+import fs
+import string
+import common
+
+def _open_libdbus -> i64
+  mut h = 0
+  unsafe
+    h = ffi.dlopen "libdbus-1.so.3"
+    if h == 0
+      h = ffi.dlopen "libdbus-1.so"
+  h
+
+def _logind_manager_call method:String -> bool
+  lib = _open_libdbus
+  if lib == 0
+    return false
+  mut ok = false
+  unsafe
+    bus_get = ffi.dlsym lib "dbus_bus_get"
+    msg_new = ffi.dlsym lib "dbus_message_new_method_call"
+    send_reply = ffi.dlsym lib "dbus_connection_send_with_reply_and_block"
+    msg_unref = ffi.dlsym lib "dbus_message_unref"
+    if bus_get != 0 and msg_new != 0 and send_reply != 0 and msg_unref != 0
+      conn = ffi.call2 bus_get 1 0
+      if conn != 0
+        dest_c = ffi.cstr "org.freedesktop.login1"
+        path_c = ffi.cstr "/org/freedesktop/login1"
+        iface_c = ffi.cstr "org.freedesktop.login1.Manager"
+        meth_c = ffi.cstr method
+        msg = ffi.call4 msg_new dest_c path_c iface_c meth_c
+        if msg != 0
+          reply = ffi.call4 send_reply conn msg 3000 0
+          _ = ffi.call1 msg_unref msg
+          if reply != 0
+            _ = ffi.call1 msg_unref reply
+            ok = true
+  ok
+
+def lock_sessions -> bool
+  _logind_manager_call "LockSessions"
+
+def warn_user username:String remaining_minutes:i64 -> bool
+  summary = "Screen time warning ($username)"
+  body = "$remaining_minutes minute(s) of screen time remaining."
+  dbus.dbus_notify "Screen time" summary body 2
+
+def human_accounts -> Array[String]
+  mut out: Array[String] = []
+  if not (fs.path_exists "/etc/passwd")
+    return out
+  raw = (fs.read_text "/etc/passwd") ?? ""
+  lines = string.split raw "\n"
+  mut i = 0
+  while i < lines.length
+    f = string.split lines[i] ":"
+    if f.length >= 7
+      uid = common.parse_int_or f[2] -1
+      shell = f[6]
+      if uid >= 1000 and uid < 60000 and not (shell.ends_with "nologin") and not (shell.ends_with "false")
+        out.push f[0]
+    i += 1
+  out

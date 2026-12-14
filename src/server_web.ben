@@ -1,0 +1,216 @@
+## ScreenTime HTTP/1.1 web server serving the real Screen Time web app + REST APIs.
+## Derived from crates/server/src/lib.rs via ben-port v2 (Rust -> BenLang Waves A-D).
+import net
+import http
+import sqlite
+import string
+import encoding
+import fs
+import server_config
+import server_auth
+import server_db
+import server_client_api
+import server_admin
+import server_request_page
+
+def _csp_header -> String
+  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+
+## Real web frontend assets from main's crates/web/static/ embedded natively via @embed_str.
+def _embedded_index_html -> String
+  @embed_str("../web/index.html")
+
+def _embedded_styles_css -> String
+  @embed_str("../web/styles.css")
+
+def _embedded_main_js -> String
+  @embed_str("../web/main.js")
+
+def _embedded_manifest -> String
+  @embed_str("../web/manifest.webmanifest")
+
+def _embedded_sw_js -> String
+  @embed_str("../web/sw.js")
+
+def _embedded_icon_svg -> String
+  @embed_str("../web/icon.svg")
+
+def _embedded_push_js -> String
+  @embed_str("../web/push.js")
+
+def _ui_etag -> String
+  h = encoding.sha256_hex (_embedded_index_html + _embedded_styles_css + _embedded_main_js)
+  sub = h.substr 0 16
+  "\"$sub\""
+
+struct ParsedReq
+  method: String
+  path: String
+  query: String
+  auth_hdr: String
+  cookie_hdr: String
+  is_bg: bool
+  content_length: i64
+  body: String
+
+def _parse_http_raw raw:String -> ParsedReq
+  sep = string.index_of raw "\r\n\r\n"
+  mut hdr_part = raw
+  mut body_part = ""
+  if sep >= 0
+    hdr_part = raw.substr 0 sep
+    body_part = raw.substr (sep + 4) raw.length
+  lines = string.split hdr_part "\r\n"
+  mut method = "GET"
+  mut full_path = "/"
+  if lines.length > 0
+    req_parts = string.split lines[0] " "
+    if req_parts.length >= 2
+      method = req_parts[0]
+      full_path = req_parts[1]
+  qpos = string.index_of full_path "?"
+  mut path = full_path
+  mut query = ""
+  if qpos >= 0
+    path = full_path.substr 0 qpos
+    query = full_path.substr (qpos + 1) full_path.length
+  mut auth_hdr = ""
+  mut cookie_hdr = ""
+  mut is_bg = false
+  mut cl = 0
+  mut i = 1
+  while i < lines.length
+    colon = string.index_of lines[i] ":"
+    if colon > 0
+      k = string.to_ascii_lower (lines[i].substr 0 colon).trim
+      v = (lines[i].substr (colon + 1) lines[i].length).trim
+      if k == "authorization"
+        auth_hdr = v
+      elif k == "cookie"
+        cookie_hdr = v
+      elif k == server_auth.background_header
+        is_bg = true
+      elif k == "content-length"
+        cl = string.parse_i64 v 0
+    i += 1
+  ParsedReq
+    method: method
+    path: path
+    query: query
+    auth_hdr: auth_hdr
+    cookie_hdr: cookie_hdr
+    is_bg: is_bg
+    content_length: cl
+    body: body_part
+
+def _format_response rep:server_client_api.ApiReply ui_tag:String -> String
+  st = rep.status
+  reason = http.http_reason st
+  ct = rep.content_type
+  blen = rep.body.length
+  csp = _csp_header
+  mut out = "HTTP/1.1 $st $reason\r\n"
+  out = out + "Content-Type: $ct\r\n"
+  out = out + "Content-Length: $blen\r\n"
+  out = out + "Connection: close\r\n"
+  out = out + "x-screentime-ui: $ui_tag\r\n"
+  out = out + "Content-Security-Policy: $csp\r\n"
+  out = out + "X-Content-Type-Options: nosniff\r\n"
+  out = out + "Referrer-Policy: no-referrer\r\n"
+  out = out + "Cache-Control: no-cache\r\n"
+  if rep.set_cookie.length > 0
+    sc = rep.set_cookie
+    out = out + "Set-Cookie: $sc\r\n"
+  out + "\r\n" + rep.body
+
+def _try_disk_asset cfg:server_config.ServerConfig rel:String -> String
+  if cfg.web_dir.length == 0
+    return ""
+  wd = cfg.web_dir
+  p = "$wd/$rel"
+  if not (fs.path_exists p)
+    return ""
+  (fs.read_text p) ?? ""
+
+def _asset_reply ct:String disk:String embedded:String -> server_client_api.ApiReply
+  mut body = embedded
+  if disk.length > 0
+    body = disk
+  server_client_api.ApiReply
+    status: 200
+    content_type: ct
+    body: body
+    set_cookie: ""
+
+def _serve_static cfg:server_config.ServerConfig path:String -> server_client_api.ApiReply
+  if path == "/styles.css"
+    return _asset_reply "text/css; charset=utf-8" (_try_disk_asset cfg "styles.css") _embedded_styles_css
+  if path == "/main.js"
+    return _asset_reply "application/javascript; charset=utf-8" (_try_disk_asset cfg "main.js") _embedded_main_js
+  if path == "/push.js"
+    return _asset_reply "application/javascript; charset=utf-8" (_try_disk_asset cfg "push.js") _embedded_push_js
+  if path == "/sw.js"
+    return _asset_reply "application/javascript; charset=utf-8" (_try_disk_asset cfg "sw.js") _embedded_sw_js
+  if path == "/manifest.webmanifest"
+    return _asset_reply "application/manifest+json" (_try_disk_asset cfg "manifest.webmanifest") _embedded_manifest
+  if path == "/icon.svg"
+    return _asset_reply "image/svg+xml" (_try_disk_asset cfg "icon.svg") _embedded_icon_svg
+  _asset_reply "text/html; charset=utf-8" (_try_disk_asset cfg "index.html") _embedded_index_html
+
+def route_request db:sqlite.Db cfg:server_config.ServerConfig req:ParsedReq -> server_client_api.ApiReply
+  if req.method == "GET" and req.path == "/healthz"
+    return server_client_api.reply_text 200 "ok"
+  if req.path.starts_with "/api/client/"
+    return server_client_api.handle_client_api db cfg req.method req.path req.auth_hdr req.body
+  if req.path.starts_with "/api/"
+    return server_admin.handle_admin_api db cfg req.method req.path req.query req.cookie_hdr req.is_bg req.body
+  if req.path.starts_with "/r/"
+    rest = req.path.substr 3 req.path.length
+    slash = string.index_of rest "/"
+    if req.method == "GET" and slash < 0
+      html = server_request_page.render_request_page db rest
+      return server_client_api.ApiReply
+        status: 200
+        content_type: "text/html; charset=utf-8"
+        body: html
+        set_cookie: ""
+    if req.method == "POST" and slash > 0
+      tok = rest.substr 0 slash
+      mins = rest.substr (slash + 1) rest.length
+      msg = server_request_page.handle_request_action db tok mins
+      return server_client_api.reply_text 200 msg
+  _serve_static cfg req.path
+
+def serve cfg:server_config.ServerConfig -> i64
+  db = server_db.open_db cfg.db_path
+  if not (sqlite.is_open db)
+    dp = cfg.db_path
+    print "error: failed to open sqlite database at $dp"
+    return 1
+  if cfg.admin_password_hash.length == 0 and (server_db.admin_password_hash db).length == 0
+    print "warn: no admin password set; the web UI can't be signed into"
+  host = server_config.parse_listen_host cfg.listen
+  port = server_config.parse_listen_port cfg.listen
+  ui_tag = _ui_etag
+  lfd = (net.net_listen host port) ?? -1
+  if lfd < 0
+    print "error: failed to listen on $host:$port"
+    return 1
+  print "listening on http://$host:$port"
+  while true
+    cfd = (net.net_accept lfd) ?? -1
+    if cfd < 0
+      continue
+    mut raw = net.net_read cfd 65536
+    if raw.length > 0
+      mut req = _parse_http_raw raw
+      while req.content_length > 0 and req.body.length < req.content_length
+        more = net.net_read cfd 65536
+        if more.length == 0
+          break
+        req.body = req.body + more
+      rep = route_request db cfg req
+      wire = _format_response rep ui_tag
+      _ = net.net_write cfd wire
+    net.net_close cfd
+  0

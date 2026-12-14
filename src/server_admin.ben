@@ -1,0 +1,237 @@
+## Admin REST API (/api/*), behind password-protected HttpOnly session cookie.
+## Derived from crates/server/src/admin.rs via ben-port v2 (Rust -> BenLang Waves A-D).
+import sqlite
+import string
+import json
+import common
+import server_config
+import server_auth
+import server_db
+import server_client_api
+
+def _json_str raw:String key:String -> String
+  (json.get raw key) ?? ""
+
+def _json_int raw:String key:String fallback:i64 -> i64
+  v = _json_str raw key
+  if v.length == 0
+    return fallback
+  common.parse_int_or v fallback
+
+def _json_bool raw:String key:String fallback:bool -> bool
+  v = string.to_ascii_lower (_json_str raw key).trim
+  if v == "true"
+    return true
+  if v == "false"
+    return false
+  fallback
+
+def _effective_admin_hash db:sqlite.Db cfg:server_config.ServerConfig -> String
+  h = server_db.admin_password_hash db
+  if h.length > 0
+    return h
+  cfg.admin_password_hash
+
+def _session_cookie cfg:server_config.ServerConfig token:String -> String
+  mut sec = ""
+  if cfg.public_url.starts_with "https://"
+    sec = "; Secure"
+  cname = server_auth.session_cookie_name
+  "$cname=$token; Path=/; HttpOnly; SameSite=Strict$sec"
+
+def _clear_cookie -> String
+  cname = server_auth.session_cookie_name
+  "$cname=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"
+
+def _parse_allowances_body body:String -> Array[i64]
+  mut arr = [-1, -1, -1, -1, -1, -1, -1]
+  lb = string.index_of body "["
+  rb = string.index_of body "]"
+  if lb < 0 or rb <= lb
+    return arr
+  inner = body.substr (lb + 1) rb
+  parts = string.split inner ","
+  mut i = 0
+  while i < 7 and i < parts.length
+    tok = parts[i].trim
+    if tok == "null" or tok.length == 0
+      arr[i] = -1
+    else
+      arr[i] = common.parse_int_or tok -1
+    i += 1
+  arr
+
+def _query_int query:String key:String fallback:i64 -> i64
+  if query.length == 0
+    return fallback
+  parts = string.split query "&"
+  mut i = 0
+  while i < parts.length
+    eq = string.index_of parts[i] "="
+    if eq > 0
+      k = parts[i].substr 0 eq
+      v = parts[i].substr (eq + 1) parts[i].length
+      if k == key
+        return common.parse_int_or v fallback
+    i += 1
+  fallback
+
+def handle_admin_api db:sqlite.Db cfg:server_config.ServerConfig method:String path:String query:String cookie_hdr:String is_bg:bool body:String -> server_client_api.ApiReply
+  if method == "POST" and path == "/api/login"
+    stored = _effective_admin_hash db cfg
+    if stored.length == 0
+      return server_client_api.reply_text 503 "no admin password has been set"
+    pw = _json_str body "password"
+    if not (server_auth.verify_password stored pw)
+      return server_client_api.reply_text 401 "unauthorized"
+    tok = server_db.create_session db server_auth.session_idle_secs
+    return server_client_api.ApiReply
+      status: 204
+      content_type: "text/plain; charset=utf-8"
+      body: ""
+      set_cookie: _session_cookie cfg tok
+
+  if method == "POST" and path == "/api/logout"
+    tok = server_auth.cookie_value cookie_hdr server_auth.session_cookie_name
+    server_db.delete_session db tok
+    return server_client_api.ApiReply
+      status: 204
+      content_type: "text/plain; charset=utf-8"
+      body: ""
+      set_cookie: _clear_cookie
+
+  sess_tok = server_auth.cookie_value cookie_hdr server_auth.session_cookie_name
+  if not (server_db.check_session db sess_tok is_bg server_auth.session_idle_secs)
+    return server_client_api.reply_text 401 "unauthorized"
+
+  if method == "POST" and path == "/api/keepalive"
+    return server_client_api.reply_empty 204
+
+  if method == "POST" and path == "/api/password"
+    cur_pw = _json_str body "current"
+    new_pw = _json_str body "new"
+    min_c = server_auth.min_password_chars
+    if new_pw.length < min_c
+      return server_client_api.reply_text 400 "Use at least $min_c characters."
+    stored = _effective_admin_hash db cfg
+    if not (server_auth.verify_password stored cur_pw)
+      return server_client_api.reply_text 400 "The current password isn't right."
+    nh = server_auth.hash_password new_pw
+    server_db.set_admin_password_hash db nh
+    server_db.delete_all_sessions db
+    tok = server_db.create_session db server_auth.session_idle_secs
+    return server_client_api.ApiReply
+      status: 204
+      content_type: "text/plain; charset=utf-8"
+      body: ""
+      set_cookie: _session_cookie cfg tok
+
+  if method == "GET" and path == "/api/overview"
+    return server_client_api.reply_json 200 (server_db.build_overview_json db)
+
+  if method == "GET" and path == "/api/history"
+    mut days = _query_int query "days" 14
+    if days < 1
+      days = 1
+    if days > 90
+      days = 90
+    return server_client_api.reply_json 200 (server_db.build_history_json db days)
+
+  if method == "POST" and path == "/api/users"
+    username = _json_str body "username"
+    if not (common.valid_username username)
+      return server_client_api.reply_text 400 "invalid username"
+    uid = server_db.ensure_user db username cfg.default_allowance_minutes
+    dname = _json_str body "name"
+    if dname.length > 0
+      server_db.set_display_name db uid dname
+    return server_client_api.reply_json 201 (json.obj [json.kv "username" username])
+
+  if path.starts_with "/api/users/"
+    rest = path.substr 11 path.length
+    slash = string.index_of rest "/"
+    mut uname = rest
+    mut sub = ""
+    if slash > 0
+      uname = rest.substr 0 slash
+      sub = rest.substr (slash + 1) rest.length
+    uid = server_db.user_id db uname
+    if uid <= 0
+      return server_client_api.reply_text 404 "user not found"
+
+    if method == "GET" and sub.length == 0
+      today = common.today_local_ymd
+      return server_client_api.reply_json 200 (server_db.build_user_overview_json db uid uname today common.local_dt_now)
+
+    if method == "PUT" and sub == "allowances"
+      arr = _parse_allowances_body body
+      server_db.set_allowances db uid arr
+      return server_client_api.reply_empty 204
+
+    if method == "POST" and sub == "bonus"
+      mins = _json_int body "minutes" 0
+      if mins != 0
+        server_db.add_bonus db uid common.today_local_ymd mins "web"
+      return server_client_api.reply_empty 204
+
+    if method == "PUT" and sub == "lock"
+      mut host = _json_str body "host"
+      if host.length == 0
+        host = "*"
+      locked = _json_bool body "locked" true
+      server_db.set_lock db uid host locked
+      return server_client_api.reply_empty 204
+
+    if method == "POST" and sub == "quick-lock"
+      mut host = _json_str body "host"
+      if host.length == 0
+        host = "*"
+      qid = server_db.create_quick_lock db uid host
+      return server_client_api.reply_json 200 (json.obj [json.kv_int "id" qid])
+
+    if method == "PUT" and sub == "name"
+      nm = _json_str body "name"
+      server_db.set_display_name db uid nm
+      return server_client_api.reply_empty 204
+
+  if method == "GET" and path == "/api/requests"
+    return server_client_api.reply_json 200 (server_db.build_pending_requests_json db)
+
+  if method == "POST" and path.starts_with "/api/requests/" and path.ends_with "/resolve"
+    mid = path.substr 14 (path.length - 8)
+    rid = common.parse_int_or mid 0
+    mins = _json_int body "granted_minutes" 0
+    if not (server_db.resolve_request db rid mins)
+      return server_client_api.reply_text 404 "request not found"
+    return server_client_api.reply_empty 204
+
+  if method == "GET" and path == "/api/clients"
+    return server_client_api.reply_json 200 (server_db.build_clients_json db)
+
+  if method == "POST" and path == "/api/clients"
+    host = (_json_str body "hostname").trim
+    if host.length == 0 or host.length > 128
+      return server_client_api.reply_text 400 "invalid hostname"
+    tok = server_db.add_client db host
+    return server_client_api.reply_json 201 (json.obj [json.kv "hostname" host, json.kv "token" tok])
+
+  if method == "DELETE" and path.starts_with "/api/clients/"
+    host = path.substr 13 path.length
+    server_db.remove_client db host
+    return server_client_api.reply_empty 204
+
+  if method == "GET" and path == "/api/wifi"
+    return server_client_api.reply_json 200 (server_db.build_wifi_json db)
+
+  if method == "PUT" and path == "/api/wifi/settings"
+    en = _json_bool body "enabled" false
+    rurl = _json_str body "router_url"
+    rusr = _json_str body "router_user"
+    rpw = _json_str body "router_password"
+    server_db.update_wifi_settings db en rurl rusr rpw
+    return server_client_api.reply_empty 204
+
+  if method == "GET" and path == "/api/push"
+    return server_client_api.reply_json 200 (server_db.build_push_info_json db)
+
+  server_client_api.reply_text 404 "not found"

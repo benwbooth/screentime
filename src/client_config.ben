@@ -1,0 +1,61 @@
+## Client daemon configuration.
+## Derived from crates/client/src/config.rs via ben-port v2 (Rust -> BenLang Waves A-D).
+import env
+import fs
+import json
+import string
+import common
+
+struct ClientConfig
+  server_url: String
+  token: String
+  hostname: String
+  state_dir: String
+  poll_secs: i64
+  users: Array[String]
+
+def _jstr raw:String key:String fallback:String -> String
+  v = (json.get raw key) ?? ""
+  if v.length == 0
+    return fallback
+  v
+
+def load_client_config -> ClientConfig
+  mut cfg_path = (env.get_env_or "SCREENTIME_CLIENT_CONFIG" "").trim
+  if cfg_path.length == 0
+    cfg_path = "/etc/screentime/client.json"
+  mut raw = ""
+  if fs.path_exists cfg_path
+    raw = (fs.read_text cfg_path) ?? ""
+  mut srv = (env.get_env_or "SCREENTIME_SERVER_URL" "").trim
+  if srv.length == 0
+    srv = _jstr raw "server_url" "http://127.0.0.1:8443"
+  mut tok = (env.get_env_or "SCREENTIME_CLIENT_TOKEN" "").trim
+  if tok.length == 0
+    tok = _jstr raw "token" ""
+  mut host = (env.get_env_or "HOSTNAME" "").trim
+  if host.length == 0
+    host = _jstr raw "hostname" "localhost"
+  mut sdir = (env.get_env_or "SCREENTIME_STATE_DIR" "").trim
+  if sdir.length == 0
+    sdir = _jstr raw "state_dir" "/var/lib/screentime"
+  mut poll = common.parse_int_or (_jstr raw "poll_secs" "60") 60
+  if poll < 5
+    poll = 5
+  mut users: Array[String] = []
+  uenv = (env.get_env_or "SCREENTIME_USERS" "").trim
+  if uenv.length > 0
+    parts = string.split uenv ","
+    mut i = 0
+    while i < parts.length
+      u = parts[i].trim
+      if u.length > 0
+        users.push u
+      i += 1
+  ClientConfig
+    server_url: srv
+    token: tok
+    hostname: host
+    state_dir: sdir
+    poll_secs: poll
+    users: users

@@ -1,0 +1,38 @@
+## Certificate fingerprinting (pure BenLang PEM -> DER -> SHA-256, zero openssl CLI).
+## Derived from crates/server/src/certs.rs via ben-port v2 (Rust -> BenLang Waves A-D).
+import encoding
+import fs
+import string
+
+def _extract_first_pem_b64 pem:String -> String
+  lines = string.split pem "\n"
+  mut inside = false
+  mut b64 = ""
+  mut i = 0
+  while i < lines.length
+    line = lines[i].trim
+    if line.starts_with "-----BEGIN "
+      inside = true
+    elif line.starts_with "-----END "
+      if inside
+        return b64
+    elif inside
+      b64 = b64 + line
+    i += 1
+  b64
+
+def pem_fingerprint cert_path:String -> String
+  if not (fs.path_exists cert_path)
+    return ""
+  pem = (fs.read_text cert_path) ?? ""
+  b64 = _extract_first_pem_b64 pem
+  if b64.length == 0
+    return ""
+  der = (encoding.base64_decode b64) ?? ""
+  if der.length == 0
+    return ""
+  encoding.sha256_hex der
+
+test "pem_b64_extract"
+  sample = "-----BEGIN CERTIFICATE-----\nSGVsbG8=\n-----END CERTIFICATE-----\n"
+  assert (_extract_first_pem_b64 sample == "SGVsbG8=")

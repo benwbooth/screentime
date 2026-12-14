@@ -1,0 +1,30 @@
+## Phone notifications via ntfy using std/http_client (zero curl shell-outs).
+## Derived from crates/server/src/notify.rs via ben-port v2 (Rust -> BenLang Waves A-D).
+import http_client
+import server_config
+
+def send_ntfy cfg:server_config.ServerConfig title:String body:String click_url:String -> bool
+  if cfg.ntfy_url.length == 0
+    return false
+  mut headers: Array[String] = [
+    "Title: $title",
+    "Priority: high"
+  ]
+  if click_url.length > 0
+    headers.push "Click: $click_url"
+  if cfg.ntfy_token.length > 0
+    tok = cfg.ntfy_token
+    headers.push "Authorization: Bearer $tok"
+  resp = http_client.http_request "POST" cfg.ntfy_url body headers 5000
+  resp.status >= 200 and resp.status < 300
+
+def notify_time_request cfg:server_config.ServerConfig username:String host:String req_mins:i64 reason:String action_token:String -> bool
+  title = "$username asked for more time on $host"
+  mut body = "Requested more time."
+  if req_mins > 0
+    body = "Requested $req_mins minutes."
+  if reason.length > 0
+    body = "$body $reason"
+  pub_url = cfg.public_url
+  url = "$pub_url/r/$action_token"
+  send_ntfy cfg title body url
