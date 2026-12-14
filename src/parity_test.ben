@@ -3,7 +3,6 @@
 ## and BenUI render + hit-test + interactive event dispatch across all 6 tabs & overlays.
 import env
 import fs
-import http
 import json
 import string
 import ui
@@ -127,8 +126,8 @@ def test_storage_and_daemon inout st:TestState db_path:String -> ()
 
   storage.close_db pool
 
-def mk_req method:String path:String body:String="" -> HttpRequest
-  HttpRequest { method, path, body }
+def mk_req method:String path:String body:String="" -> WebRequest
+  WebRequest { method, path, body }
 
 def test_http_api inout st:TestState db_path:String -> ()
   mut pool = storage.open_db db_path
@@ -331,11 +330,57 @@ def test_interactive_ui inout st:TestState db_path:String -> ()
   check st "ui/persistence_sqlite_roundtrip" (saved_url == "http://192.168.1.254" and (storage.verify_password saved_hash "newpassword99")) "url=$saved_url"
   storage.close_db pool2
 
+def test_native_ffi inout st:TestState -> ()
+  ## 1. libc time + localtime_r + strftime FFI
+  now = storage.current_local_now
+  check st "ffi/local_now_libc" (now.date_str.length == 10 and now.weekday >= 0 and now.weekday < 7 and now.minutes >= 0 and now.minutes < 1440 and (now.iso.contains "T")) "date=${now.date_str} wd=${now.weekday} min=${now.minutes}"
+
+  ## 2. libcrypto RAND_bytes FFI
+  t1 = storage.random_token "st"
+  t2 = storage.random_token "st"
+  check st "ffi/random_token_libcrypto" ((t1.starts_with "st_") and t1.length == 35 and t2.length == 35 and t1 != t2) "t1=$t1 t2=$t2"
+
+  ## 3. libcrypto X.509 CA + Server Cert generation & SHA-256 fingerprint FFI
+  cdir = "/tmp/screentime_ffi_cert_test"
+  _ = fs.remove_file "$cdir/ca-key.pem"
+  _ = fs.remove_file "$cdir/ca.pem"
+  _ = fs.remove_file "$cdir/key.pem"
+  _ = fs.remove_file "$cdir/cert.pem"
+  rc_gen = storage.gen_cert cdir ["localhost", "127.0.0.1"]
+  ca_ok = fs.path_exists "$cdir/ca.pem"
+  cert_ok = fs.path_exists "$cdir/cert.pem"
+  key_ok = fs.path_exists "$cdir/key.pem"
+  fp = storage.pem_fingerprint "$cdir/cert.pem"
+  check st "ffi/gen_cert_and_fingerprint_libcrypto" (rc_gen == 0 and ca_ok and cert_ok and key_ok and fp.length == 95 and (fp.contains ":") and (not (fp.starts_with "error:"))) "rc=$rc_gen fp=$fp"
+  _ = fs.remove_file "$cdir/ca-key.pem"
+  _ = fs.remove_file "$cdir/ca.pem"
+  _ = fs.remove_file "$cdir/key.pem"
+  _ = fs.remove_file "$cdir/cert.pem"
+
+  ## 4. libdbus-1.so.3 logind Manager FFI
+  sessions = daemon.logind_list_sessions
+  lk_empty = daemon.logind_lock_session ""
+  term_zero = daemon.logind_terminate_user 0
+  check st "ffi/logind_libdbus" (sessions.length >= 0 and (not lk_empty) and (not term_zero)) "sessions=${sessions.length}"
+
+  ## 5. libssl.so.3 TLS cert pinning FFI
+  pin_empty = daemon.verify_pinned_cert "127.0.0.1:1" ""
+  pin_unreach = daemon.verify_pinned_cert "127.0.0.1:1" "AA:BB:CC"
+  check st "ffi/verify_pinned_cert_libssl" (pin_empty and (not pin_unreach)) "empty=$pin_empty unreach=$pin_unreach"
+
+  ## 6. http_client (libcurl.so.4) router control + notifications FFI
+  r_badpw = daemon.run_router_script "status" storage.DEFAULT_STATUS_SCRIPT "http://127.0.0.1:1" "admin" ""
+  r_unreach = daemon.run_router_script "status" storage.DEFAULT_STATUS_SCRIPT "http://127.0.0.1:1" "admin" "pw"
+  r_ntfy_empty = daemon.notify_send_ntfy "" "t" "m" 1 "s"
+  r_duck_empty = storage.duckdns_update "" ""
+  check st "ffi/http_client_router_and_notify" ((not r_badpw.ok) and r_badpw.bad_password and (not r_unreach.ok) and (not r_unreach.bad_password) and (not r_ntfy_empty) and (not r_duck_empty)) "badpw=${r_badpw.bad_password} msg=${r_unreach.message}"
+
 def run_all -> i64
   mut st = TestState { passed: 0, failed: 0 }
   db1 = "/tmp/screentime_parity_unit.db"
   db2 = "/tmp/screentime_parity_ui.db"
   test_policy st
+  test_native_ffi st
   test_storage_and_daemon st db1
   test_http_api st db1
   test_interactive_ui st db2

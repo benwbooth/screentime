@@ -2,7 +2,6 @@
 ## Direct port of `crates/server/src/{lib,admin,client_api,request_page}.rs` and `crates/web/src/lib.rs`.
 import env
 import hash
-import http
 import json
 import net
 import sqlite
@@ -11,6 +10,61 @@ import web
 import policy
 import storage
 import daemon
+
+struct WebRequest
+  method: String
+  path: String
+  body: String
+
+struct WebResponse
+  status: i64
+  content_type: String
+  body: String
+
+def web_reason status:i64 -> String
+  if status == 200
+    return "OK"
+  if status == 201
+    return "Created"
+  if status == 204
+    return "No Content"
+  if status == 400
+    return "Bad Request"
+  if status == 401
+    return "Unauthorized"
+  if status == 404
+    return "Not Found"
+  if status == 500
+    return "Internal Server Error"
+  if status == 503
+    return "Service Unavailable"
+  "OK"
+
+def web_json status:i64 body:String -> WebResponse
+  WebResponse { status, content_type: "application/json; charset=utf-8", body }
+
+def web_text status:i64 body:String -> WebResponse
+  WebResponse { status, content_type: "text/plain; charset=utf-8", body }
+
+def web_html status:i64 body:String -> WebResponse
+  WebResponse { status, content_type: "text/html; charset=utf-8", body }
+
+def web_parse_request raw:String -> WebRequest
+  parts = raw.split "\r\n\r\n"
+  head = parts[0]
+  mut body = ""
+  if parts.length > 1
+    body = parts[1]
+  lines = head.split "\r\n"
+  first = lines[0]
+  words = first.split " "
+  mut method = "GET"
+  mut path = "/"
+  if words.length >= 1
+    method = words[0]
+  if words.length >= 2
+    path = words[1]
+  WebRequest { method, path, body }
 
 def UI_VERSION_HEADER -> String = "x-screentime-ui"
 def CONTENT_SECURITY_POLICY -> String = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
@@ -55,8 +109,8 @@ def parse_auth_headers raw:String -> RequestAuth
           bearer = v[7:].trim
   RequestAuth { session_token: sess, bearer_token: bearer }
 
-def format_http_with_sec resp:HttpResponse etag:String extra_headers:String="" -> String
-  reason = http.http_reason resp.status
+def format_http_with_sec resp:WebResponse etag:String extra_headers:String="" -> String
+  reason = web_reason resp.status
   blen = resp.body.length
   csp = CONTENT_SECURITY_POLICY
   uhdr = UI_VERSION_HEADER
@@ -227,32 +281,32 @@ def history_json pool:SqlitePool -> String
     ])
   json.arr kid_items
 
-def handle_request pool:SqlitePool req:HttpRequest -> HttpResponse
+def handle_request pool:SqlitePool req:WebRequest -> WebResponse
   handle_request_with_auth pool req empty_auth
 
-def handle_request_with_auth pool:SqlitePool req:HttpRequest auth:RequestAuth -> HttpResponse
+def handle_request_with_auth pool:SqlitePool req:WebRequest auth:RequestAuth -> WebResponse
   p = strip_query req.path
   m = req.method
 
   ## Public health & SPA/login endpoints
   if p == "/healthz"
-    return http.http_text 200 "ok"
+    return web_text 200 "ok"
   if p == "/" or p == "/screentime/login"
-    return http.http_html 200 (render_spa_html pool)
+    return web_html 200 (render_spa_html pool)
   if p == "/api/login" and m == "POST"
     j = json.parse req.body
     pw = (j.get "password").as_str ?? ""
     stored = storage.get_admin_hash pool
     if stored.is_empty
-      return http.http_json 503 "{\"error\":\"no admin password configured\"}"
+      return web_json 503 "{\"error\":\"no admin password configured\"}"
     if storage.verify_password stored pw
       tok = storage.create_session pool
-      return http.http_json 200 (json.obj [json.kv_bool "ok" true, json.kv "session" tok])
-    return http.http_json 401 "{\"error\":\"unauthorized\"}"
+      return web_json 200 (json.obj [json.kv_bool "ok" true, json.kv "session" tok])
+    return web_json 401 "{\"error\":\"unauthorized\"}"
   if p == "/api/logout" and m == "POST"
     if not auth.session_token.is_empty
       storage.delete_session pool auth.session_token
-    return http.http_json 204 ""
+    return web_json 204 ""
 
   ## Token-authenticated mobile request pages (/r/{id}/{token}, /act/{id}/{token}/{mins})
   if p.starts_with "/r/"
@@ -263,9 +317,9 @@ def handle_request_with_auth pool:SqlitePool req:HttpRequest auth:RequestAuth ->
       rrow = storage.get_request_by_id_token pool rid tok
       if rrow.id > 0
         if rrow.status != "pending"
-          return http.http_html 200 "<!doctype html><html><body><h1>Already answered</h1><p>Request #${rrow.id} for ${rrow.username} is ${rrow.status}.</p></body></html>"
-        return http.http_html 200 "<!doctype html><html><body><h1>${rrow.username} wants ${rrow.requested_minutes} min more</h1><p>Host: ${rrow.host}</p><blockquote>${rrow.reason}</blockquote><p><a href=\"/act/${rrow.id}/${rrow.token}/0\">No</a> | <a href=\"/act/${rrow.id}/${rrow.token}/15\">+15 min</a> | <a href=\"/act/${rrow.id}/${rrow.token}/30\">+30 min</a> | <a href=\"/act/${rrow.id}/${rrow.token}/45\">+45 min</a> | <a href=\"/act/${rrow.id}/${rrow.token}/60\">+60 min</a></p></body></html>"
-    return http.http_html 404 "<!doctype html><html><body><h1>Not found</h1></body></html>"
+          return web_html 200 "<!doctype html><html><body><h1>Already answered</h1><p>Request #${rrow.id} for ${rrow.username} is ${rrow.status}.</p></body></html>"
+        return web_html 200 "<!doctype html><html><body><h1>${rrow.username} wants ${rrow.requested_minutes} min more</h1><p>Host: ${rrow.host}</p><blockquote>${rrow.reason}</blockquote><p><a href=\"/act/${rrow.id}/${rrow.token}/0\">No</a> | <a href=\"/act/${rrow.id}/${rrow.token}/15\">+15 min</a> | <a href=\"/act/${rrow.id}/${rrow.token}/30\">+30 min</a> | <a href=\"/act/${rrow.id}/${rrow.token}/45\">+45 min</a> | <a href=\"/act/${rrow.id}/${rrow.token}/60\">+60 min</a></p></body></html>"
+    return web_html 404 "<!doctype html><html><body><h1>Not found</h1></body></html>"
   if p.starts_with "/act/"
     segs = p.split "/"
     if segs.length >= 5
@@ -273,14 +327,14 @@ def handle_request_with_auth pool:SqlitePool req:HttpRequest auth:RequestAuth ->
       tok = segs[3]
       mins = string.parse_i64 segs[4] 0
       if rid > 0 and (storage.resolve_request_by_token pool rid tok mins)
-        return http.http_html 200 "<!doctype html><html><body><h1>Done</h1><p>Updated request #$rid ($mins min)</p></body></html>"
-    return http.http_html 404 "<!doctype html><html><body><h1>Invalid or already answered request</h1></body></html>"
+        return web_html 200 "<!doctype html><html><body><h1>Done</h1><p>Updated request #$rid ($mins min)</p></body></html>"
+    return web_html 404 "<!doctype html><html><body><h1>Invalid or already answered request</h1></body></html>"
 
   ## Client daemon API (/api/client/*) — requires Bearer token in Authorization header
   if p.starts_with "/api/client/"
     client_host = storage.verify_client_token pool auth.bearer_token
     if client_host.is_empty
-      return http.http_json 401 "{\"error\":\"unauthorized\"}"
+      return web_json 401 "{\"error\":\"unauthorized\"}"
     if p == "/api/client/policy" or p.starts_with "/api/client/policy/"
       mut uname = ""
       if p.starts_with "/api/client/policy/"
@@ -290,7 +344,7 @@ def handle_request_with_auth pool:SqlitePool req:HttpRequest auth:RequestAuth ->
         uname = (j.get "username").as_str ?? ""
       uid = storage.user_id_of pool uname
       if uid < 0
-        return http.http_json 404 "{\"error\":\"unknown user\"}"
+        return web_json 404 "{\"error\":\"unknown user\"}"
       now = storage.current_local_now
       allowances = storage.get_allowances pool uid
       mut lim: i64 = -1
@@ -300,7 +354,7 @@ def handle_request_with_auth pool:SqlitePool req:HttpRequest auth:RequestAuth ->
       locked_now = storage.is_user_locked pool uid client_host
       ql_id = storage.latest_unacked_quick_lock pool uid client_host
       mut dt_en = storage.is_downtime_enabled pool
-      return http.http_json 200 (json.obj [
+      return web_json 200 (json.obj [
         json.kv "username" uname,
         json.kv "day" now.date_str,
         json.kv_int "daily_allowance_minutes" lim,
@@ -317,16 +371,16 @@ def handle_request_with_auth pool:SqlitePool req:HttpRequest auth:RequestAuth ->
       uid = storage.ensure_user pool uname 120 uname
       if uid >= 0
         storage.record_usage pool uid day client_host mins
-      return http.http_json 204 ""
+      return web_json 204 ""
     if p == "/api/client/requests" and m == "POST"
       j = json.parse req.body
       uname = (j.get "username").as_str ?? ""
       mins = (j.get "requested_minutes").as_i64 ?? 15
       reason = (j.get "reason").as_str ?? ""
       if uname.is_empty
-        return http.http_json 400 "{\"error\":\"missing username\"}"
+        return web_json 400 "{\"error\":\"missing username\"}"
       rid = storage.create_request pool uname client_host mins reason
-      return http.http_json 201 (json.obj [json.kv_int "id" rid])
+      return web_json 201 (json.obj [json.kv_int "id" rid])
     if p.starts_with "/api/client/quick-lock/" and m == "POST"
       segs = p.split "/"
       if segs.length >= 6
@@ -334,8 +388,8 @@ def handle_request_with_auth pool:SqlitePool req:HttpRequest auth:RequestAuth ->
         qlid = string.parse_i64 segs[5] -1
         if uid >= 0 and qlid > 0
           storage.ack_quick_lock pool uid qlid
-          return http.http_json 204 ""
-      return http.http_json 404 "{\"error\":\"quick lock not found\"}"
+          return web_json 204 ""
+      return web_json 404 "{\"error\":\"quick lock not found\"}"
     if p == "/api/client/accounts" and m == "POST"
       raw_b = req.body.trim
       if raw_b.contains "\"name\""
@@ -369,59 +423,59 @@ def handle_request_with_auth pool:SqlitePool req:HttpRequest auth:RequestAuth ->
       for a in accts
         if (not a.admin) and (not a.kid.is_empty)
           lim_items.push (json.obj [json.kv "account" a.account, json.kv "kid" a.kid])
-      return http.http_json 200 (json.obj ["\"limited\":${json.arr lim_items}"])
-    return http.http_json 404 "{\"error\":\"not found\"}"
+      return web_json 200 (json.obj ["\"limited\":${json.arr lim_items}"])
+    return web_json 404 "{\"error\":\"not found\"}"
 
   ## Admin API (/api/*) — requires valid screentime_session cookie
   if p.starts_with "/api/"
     if not (storage.validate_session pool auth.session_token)
-      return http.http_json 401 "{\"error\":\"unauthorized\"}"
+      return web_json 401 "{\"error\":\"unauthorized\"}"
 
   if p == "/api/password" and m == "POST"
     j = json.parse req.body
     cur_pw = (j.get "current").as_str ?? ""
     new_pw = (j.get "new").as_str ?? ""
     if new_pw.length < storage.MIN_PASSWORD_CHARS
-      return http.http_json 400 "{\"error\":\"password too short\"}"
+      return web_json 400 "{\"error\":\"password too short\"}"
     stored = storage.get_admin_hash pool
     if stored.is_empty or cur_pw.is_empty or (not (storage.verify_password stored cur_pw))
-      return http.http_json 400 "{\"error\":\"current password mismatch\"}"
+      return web_json 400 "{\"error\":\"current password mismatch\"}"
     storage.set_setting pool "admin_password_hash" (storage.hash_password new_pw)
     storage.delete_all_sessions pool
     new_tok = storage.create_session pool
-    return http.http_json 200 (json.obj [json.kv_bool "ok" true, json.kv "session" new_tok])
+    return web_json 200 (json.obj [json.kv_bool "ok" true, json.kv "session" new_tok])
   if p == "/api/keepalive"
-    return http.http_json 204 ""
+    return web_json 204 ""
   if p == "/api/overview"
-    return http.http_json 200 (overview_json pool)
+    return web_json 200 (overview_json pool)
   if p == "/api/history"
-    return http.http_json 200 (history_json pool)
+    return web_json 200 (history_json pool)
   if p == "/api/users" and m == "POST"
     j = json.parse req.body
     uname = (j.get "username").as_str ?? ""
     if uname.is_empty
-      return http.http_json 400 "{\"error\":\"missing username\"}"
+      return web_json 400 "{\"error\":\"missing username\"}"
     _ = storage.ensure_user pool uname 120 uname
-    return http.http_json 201 "{\"ok\":true}"
+    return web_json 201 "{\"ok\":true}"
   if p.starts_with "/api/users/"
     segs = p.split "/"
     if segs.length == 4 and m == "GET"
       uname = segs[3]
       uid = storage.user_id_of pool uname
       if uid < 0
-        return http.http_json 404 "{\"error\":\"user not found\"}"
+        return web_json 404 "{\"error\":\"user not found\"}"
       users = storage.list_users_full pool true
       now = storage.current_local_now
       for u in users
         if u.username == uname
-          return http.http_json 200 (user_overview_json pool u now)
-      return http.http_json 404 "{\"error\":\"user not found\"}"
+          return web_json 200 (user_overview_json pool u now)
+      return web_json 404 "{\"error\":\"user not found\"}"
     if segs.length >= 5
       uname = segs[3]
       sub = segs[4]
       uid = storage.user_id_of pool uname
       if uid < 0
-        return http.http_json 404 "{\"error\":\"user not found\"}"
+        return web_json 404 "{\"error\":\"user not found\"}"
       if sub == "allowances" and m == "PUT"
         raw_b = req.body.trim
         mut inner = raw_b
@@ -438,7 +492,7 @@ def handle_request_with_auth pool:SqlitePool req:HttpRequest auth:RequestAuth ->
               mins.set wd mv
           wd += 1
         storage.set_allowances pool uid mins
-        return http.http_json 204 ""
+        return web_json 204 ""
       if sub == "downtime" and m == "PUT"
         raw_b = req.body.trim
         mut wins: Array[DowntimeWindow] = []
@@ -455,37 +509,37 @@ def handle_request_with_auth pool:SqlitePool req:HttpRequest auth:RequestAuth ->
               wins.push (DowntimeWindow { days_mask: dm, start_min: sm, end_min: em })
             ci += 1
         storage.set_downtime pool uid wins
-        return http.http_json 204 ""
+        return web_json 204 ""
       if sub == "bonus" and m == "POST"
         j = json.parse req.body
         mins = (j.get "minutes").as_i64 ?? 0
         if mins == 0
-          return http.http_json 400 "{\"error\":\"minutes must be non-zero\"}"
+          return web_json 400 "{\"error\":\"minutes must be non-zero\"}"
         storage.add_bonus pool uid storage.current_local_now.date_str mins "web"
-        return http.http_json 204 ""
+        return web_json 204 ""
       if sub == "lock" and m == "PUT"
         j = json.parse req.body
         comp = (j.get "computer").as_str ?? "*"
         lk = (j.get "locked").as_bool ?? false
         storage.set_lock_host pool uid comp lk
-        return http.http_json 204 ""
+        return web_json 204 ""
       if sub == "quick-lock" and m == "POST"
         j = json.parse req.body
         comp = (j.get "computer").as_str ?? "*"
         qlid = storage.create_quick_lock pool uid comp
-        return http.http_json 200 (json.obj [json.kv_bool "ok" true, json.kv_int "id" qlid])
+        return web_json 200 (json.obj [json.kv_bool "ok" true, json.kv_int "id" qlid])
       if sub == "name" and m == "PUT"
         j = json.parse req.body
         nm = ((j.get "name").as_str ?? "").trim
         if not nm.is_empty
           storage.set_display_name pool uid nm
-        return http.http_json 204 ""
+        return web_json 204 ""
   if p == "/api/requests" and m == "GET"
     reqs = storage.list_pending_requests pool
     mut arr: Array[String] = []
     for r in reqs
       arr.push (json.obj [json.kv_int "id" r.id, json.kv "username" r.username, json.kv "host" r.host, json.kv_int "requested_minutes" r.requested_minutes, json.kv "reason" r.reason, json.kv "created_at" r.created_at])
-    return http.http_json 200 (json.arr arr)
+    return web_json 200 (json.arr arr)
   if p.starts_with "/api/requests/" and p.ends_with "/resolve"
     segs = p.split "/"
     if segs.length >= 4
@@ -493,48 +547,48 @@ def handle_request_with_auth pool:SqlitePool req:HttpRequest auth:RequestAuth ->
       j = json.parse req.body
       mins = (j.get "minutes").as_i64 ?? 0
       if rid >= 0 and (storage.resolve_request_db pool rid mins)
-        return http.http_json 200 "{\"ok\":true}"
-    return http.http_json 404 "{\"error\":\"request not found\"}"
+        return web_json 200 "{\"ok\":true}"
+    return web_json 404 "{\"error\":\"request not found\"}"
   if p == "/api/clients" and m == "GET"
     cls = storage.list_clients pool
     mut arr: Array[String] = []
     for c in cls
       arr.push (json.obj [json.kv "hostname" c.hostname, json.kv "last_seen" c.last_seen])
-    return http.http_json 200 (json.arr arr)
+    return web_json 200 (json.arr arr)
   if p == "/api/clients" and m == "POST"
     j = json.parse req.body
     host = (j.get "hostname").as_str ?? ""
     if host.is_empty
-      return http.http_json 400 "{\"error\":\"missing hostname\"}"
+      return web_json 400 "{\"error\":\"missing hostname\"}"
     tok = storage.add_client pool host
-    return http.http_json 200 (json.obj [json.kv "hostname" host, json.kv "token" tok])
+    return web_json 200 (json.obj [json.kv "hostname" host, json.kv "token" tok])
   if p.starts_with "/api/clients/"
     segs = p.split "/"
     if segs.length == 4 and m == "DELETE"
       storage.remove_client pool segs[3]
-      return http.http_json 204 ""
+      return web_json 204 ""
     if segs.length >= 6 and segs[4] == "accounts" and m == "PUT"
       j = json.parse req.body
       kid = (j.get "kid").as_str ?? ""
       if storage.set_client_account_kid pool segs[3] segs[5] kid
-        return http.http_json 204 ""
-      return http.http_json 404 "{\"error\":\"account not found\"}"
+        return web_json 204 ""
+      return web_json 404 "{\"error\":\"account not found\"}"
   if p == "/api/push" and m == "GET"
     cnt = storage.push_subscription_count pool
-    return http.http_json 200 (json.obj [json.kv "public_key" "vapid-local-key", json.kv_int "subscriptions" cnt])
+    return web_json 200 (json.obj [json.kv "public_key" "vapid-local-key", json.kv_int "subscriptions" cnt])
   if p == "/api/push/subscribe" and m == "POST"
     j = json.parse req.body
     ep = (j.get "endpoint").as_str ?? ""
     lbl = (j.get "label").as_str ?? "Browser"
     if not ep.is_empty
       storage.upsert_push_subscription pool ep lbl req.body
-    return http.http_json 204 ""
+    return web_json 204 ""
   if p == "/api/push/unsubscribe" and m == "POST"
     j = json.parse req.body
     ep = (j.get "endpoint").as_str ?? ""
     if not ep.is_empty
       storage.delete_push_subscription pool ep
-    return http.http_json 204 ""
+    return web_json 204 ""
   if p == "/api/push/test" and m == "POST"
     eps = storage.list_push_endpoints pool
     mut delivered: i64 = 0
@@ -545,13 +599,13 @@ def handle_request_with_auth pool:SqlitePool req:HttpRequest auth:RequestAuth ->
           delivered += 1
       elif ep.starts_with "local://"
         delivered += 1
-    return http.http_json 200 (json.obj [json.kv_int "delivered" delivered])
+    return web_json 200 (json.obj [json.kv_int "delivered" delivered])
   if p == "/api/wifi" and m == "GET"
     en = (storage.get_setting pool "wifi_enabled" "0") == "1"
     u = storage.get_setting pool "wifi_url" "http://192.168.1.1"
     usr = storage.get_setting pool "wifi_user" "admin"
     pw = storage.get_setting pool "wifi_password" ""
-    return http.http_json 200 (json.obj [json.kv_bool "enabled" en, json.kv "router_url" u, json.kv "router_user" usr, json.kv_bool "password_set" (not pw.is_empty)])
+    return web_json 200 (json.obj [json.kv_bool "enabled" en, json.kv "router_url" u, json.kv "router_user" usr, json.kv_bool "password_set" (not pw.is_empty)])
   if p == "/api/wifi/settings" and m == "PUT"
     j = json.parse req.body
     en = (j.get "enabled").as_bool ?? false
@@ -568,9 +622,9 @@ def handle_request_with_auth pool:SqlitePool req:HttpRequest auth:RequestAuth ->
     pw = (j.get "router_password").as_str ?? ""
     if not pw.is_empty
       storage.set_setting pool "wifi_password" pw
-    return http.http_json 200 "{\"ok\":true}"
+    return web_json 200 "{\"ok\":true}"
   if p == "/api/wifi/scripts" and m == "GET"
-    return http.http_json 200 (json.obj [
+    return web_json 200 (json.obj [
       json.kv "status" (storage.get_router_script pool "status"),
       json.kv "on" (storage.get_router_script pool "on"),
       json.kv "off" (storage.get_router_script pool "off"),
@@ -583,7 +637,7 @@ def handle_request_with_auth pool:SqlitePool req:HttpRequest auth:RequestAuth ->
     j = json.parse req.body
     code = (j.get "code").as_str ?? ""
     storage.save_router_script pool kind code
-    return http.http_json 204 ""
+    return web_json 204 ""
   if p == "/api/wifi/test" and m == "POST"
     j = json.parse req.body
     kind = (j.get "script").as_str ?? "status"
@@ -592,8 +646,8 @@ def handle_request_with_auth pool:SqlitePool req:HttpRequest auth:RequestAuth ->
     usr = storage.get_setting pool "wifi_user" "admin"
     pw = storage.get_setting pool "wifi_password" ""
     res = daemon.run_router_script kind code u usr pw
-    return http.http_json 200 (json.obj [json.kv_bool "ok" res.ok, json.kv "value" res.value_str, json.kv "message" res.message])
-  http.http_json 404 "{\"error\":\"not found\"}"
+    return web_json 200 (json.obj [json.kv_bool "ok" res.ok, json.kv "value" res.value_str, json.kv "message" res.message])
+  web_json 404 "{\"error\":\"not found\"}"
 
 def serve_http pool:SqlitePool host:String port:i64 once:bool=false -> i64
   lfd = (net.net_listen host port) ?? -1
@@ -608,7 +662,7 @@ def serve_http pool:SqlitePool host:String port:i64 once:bool=false -> i64
       break
     raw = net.net_read cfd 65536
     if not raw.is_empty
-      req = http.http_parse_request raw
+      req = web_parse_request raw
       auth = parse_auth_headers raw
       resp = handle_request_with_auth pool req auth
       mut extra = ""
