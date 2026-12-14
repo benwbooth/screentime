@@ -1,0 +1,291 @@
+## Pure-BenLang Comprehensive Parity & Interactive UI Test Suite (`tests/parity_test.ben`).
+## Tests: Policy evaluator, SQLite WAL persistence, Daemon/PAM, HTTP REST API,
+## and BenUI render + hit-test + interactive event dispatch across all 6 tabs & overlays.
+import env
+import fs
+import http
+import json
+import string
+import ui
+import policy
+import storage
+import daemon
+import web_server
+import app_controller
+import app_ui
+
+struct TestState
+  passed: i64
+  failed: i64
+
+def check inout st:TestState name:String ok:bool detail:String="" -> ()
+  if ok
+    st.passed += 1
+    print "[PASS] $name"
+  else
+    st.failed += 1
+    print "[FAIL] $name: $detail"
+
+def find_action_center tree:UiTree target_act:String -> Array[i64]
+  mut i: i64 = 0
+  while i < tree.nodes.length
+    n = tree.nodes[i]
+    if n.action == target_act and n.rect.w > 0 and n.rect.h > 0
+      return [n.rect.x + n.rect.w / 2, n.rect.y + n.rect.h / 2]
+    i += 1
+  [-1, -1]
+
+def test_policy inout st:TestState -> ()
+  ## Midnight-crossing downtime (21:00 -> 07:00) on Mon-Fri (mask 31)
+  dw = DowntimeWindow { days_mask: 31, start_min: 1260, end_min: 420 }
+  pol = Policy {
+    username: "kid",
+    day: "2026-12-14",
+    daily_allowance_minutes: 90,
+    bonus_minutes: 15,
+    downtime: [dw],
+    locked: false,
+    taken_minutes: 0,
+    quick_lock: 0
+  }
+  ## Midday (12:00 = 720), used 45 => 90 + 15 - 45 = 60 min left
+  d1 = policy.evaluate true pol "2026-12-14" 0 720 45
+  check st "policy/midday_allowed" (d1.allowed and d1.has_limit and d1.remaining_minutes == 60) "got rem=${d1.remaining_minutes}"
+
+  ## Late night (22:00 = 1320) on Monday => denied downtime
+  d2 = policy.evaluate true pol "2026-12-14" 0 1320 10
+  check st "policy/downtime_evening" ((not d2.allowed) and d2.reason.kind == "downtime") "got ${d2.reason.kind}"
+
+  ## Early morning (05:00 = 300) on Tuesday (wd=1, yesterday=Mon in mask) => denied downtime
+  d3 = policy.evaluate true pol "2026-12-15" 1 300 0
+  check st "policy/downtime_overnight_spill" ((not d3.allowed) and d3.reason.kind == "downtime") "got ${d3.reason.kind}"
+
+  ## Override allows through downtime
+  d4 = policy.apply_override d3 30
+  check st "policy/parent_override_downtime" (d4.allowed and d4.remaining_minutes == 30) "got allowed=${d4.allowed}"
+
+  ## Out of time
+  d5 = policy.evaluate true pol "2026-12-14" 0 720 105
+  check st "policy/out_of_time" ((not d5.allowed) and d5.reason.kind == "out_of_time") "got ${d5.reason.kind}"
+
+  ## Locked overrides even parent override
+  mut pol_lk = pol
+  pol_lk.locked = true
+  d6 = policy.evaluate true pol_lk "2026-12-14" 0 720 0
+  d7 = policy.apply_override d6 30
+  check st "policy/locked_denies_all" ((not d6.allowed) and d6.reason.kind == "locked" and (not d7.allowed)) "got ${d6.reason.kind}"
+
+def test_storage_and_daemon inout st:TestState db_path:String -> ()
+  _ = fs.remove_file db_path
+  mut pool = storage.open_db db_path
+  uid = storage.ensure_user pool "sam" 90 "Sam"
+  check st "storage/ensure_user" (uid > 0) "uid=$uid"
+
+  storage.set_allowances pool uid [60, 60, 60, 60, 60, 120, 120]
+  al = storage.get_allowances pool uid
+  check st "storage/allowances_roundtrip" (al.length == 7 and al[0] == 60 and al[5] == 120) "al0=${al[0]} al5=${al[5]}"
+
+  storage.set_downtime pool uid [DowntimeWindow { days_mask: 31, start_min: 1200, end_min: 420 }]
+  dts = storage.get_downtime pool uid
+  check st "storage/downtime_roundtrip" (dts.length == 1 and dts[0].start_min == 1200) "len=${dts.length}"
+
+  now = storage.current_local_now
+  storage.add_bonus pool uid now.date_str 30 "test"
+  check st "storage/bonus_sum" ((storage.get_bonus pool uid now.date_str) == 30) "bonus mismatch"
+
+  storage.record_usage pool uid now.date_str "kids-pc" 25
+  check st "storage/usage_today" ((storage.get_used_today pool uid now.date_str) == 25) "usage mismatch"
+
+  ## PAM allows unlocked user
+  pam_ok = daemon.pam_sm_acct_mgmt pool "sam" ["sam"]
+  check st "daemon/pam_allows_unlocked" (pam_ok == 0) "rc=$pam_ok"
+
+  ## Lock user -> PAM denies (6 = PAM_PERM_DENIED)
+  storage.set_user_locked pool uid true
+  check st "storage/user_locked" (storage.is_user_locked pool uid "") "expected locked"
+  pam_deny = daemon.pam_sm_acct_mgmt pool "sam" ["sam"]
+  check st "daemon/pam_denies_locked" (pam_deny == 6) "rc=$pam_deny"
+  storage.set_user_locked pool uid false
+
+  ## Quick lock + ack
+  ql = storage.create_quick_lock pool uid "kids-pc"
+  check st "storage/quick_lock_unacked" ((storage.latest_unacked_quick_lock pool uid "kids-pc") == ql) "ql=$ql"
+  storage.ack_quick_lock pool uid ql
+  check st "storage/quick_lock_acked" ((storage.latest_unacked_quick_lock pool uid "kids-pc") == 0) "still unacked"
+
+  ## Password hashing & verification
+  pw_h = storage.hash_password "secret123"
+  check st "storage/password_verify" ((storage.verify_password pw_h "secret123") and (not (storage.verify_password pw_h "wrong"))) "verify failed"
+
+  ## Client + account mapping
+  tok = storage.add_client pool "desk-pc"
+  check st "storage/add_client" (tok.starts_with "stc_") "tok=$tok"
+  storage.upsert_client_account pool "desk-pc" "sam_acct" false "" true
+  ok_map = storage.set_client_account_kid pool "desk-pc" "sam_acct" "sam"
+  accts = storage.list_client_accounts pool "desk-pc"
+  check st "storage/account_mapping" (ok_map and accts.length == 1 and accts[0].kid == "sam" and (not accts[0].is_new)) "mapping failed"
+
+  storage.close_db pool
+
+def mk_req method:String path:String body:String="" -> HttpRequest
+  HttpRequest { method, path, headers: [], body }
+
+def test_http_api inout st:TestState db_path:String -> ()
+  mut pool = storage.open_db db_path
+
+  r_hz = web_server.handle_request pool (mk_req "GET" "/healthz")
+  check st "web/healthz" (r_hz.status == 200 and r_hz.body == "ok") "status=${r_hz.status}"
+
+  r_spa = web_server.handle_request pool (mk_req "GET" "/")
+  check st "web/spa_root" (r_spa.status == 200 and (r_spa.body.contains "Screen time")) "status=${r_spa.status}"
+
+  r_pw = web_server.handle_request pool (mk_req "POST" "/api/password" "{\"new\":\"parentpass\"}")
+  check st "web/set_password" (r_pw.status == 200) "status=${r_pw.status}"
+
+  r_login_bad = web_server.handle_request pool (mk_req "POST" "/api/login" "{\"password\":\"wrong\"}")
+  check st "web/login_rejects_bad" (r_login_bad.status == 401) "status=${r_login_bad.status}"
+
+  r_login_ok = web_server.handle_request pool (mk_req "POST" "/api/login" "{\"password\":\"parentpass\"}")
+  check st "web/login_accepts_good" (r_login_ok.status == 200 and (r_login_ok.body.contains "session")) "status=${r_login_ok.status}"
+
+  r_add_u = web_server.handle_request pool (mk_req "POST" "/api/users" "{\"username\":\"riley\"}")
+  check st "web/add_user" (r_add_u.status == 201) "status=${r_add_u.status}"
+
+  r_bonus = web_server.handle_request pool (mk_req "POST" "/api/users/riley/bonus" "{\"minutes\":30}")
+  check st "web/add_bonus" (r_bonus.status == 204) "status=${r_bonus.status}"
+
+  r_lock = web_server.handle_request pool (mk_req "PUT" "/api/users/riley/lock" "{\"locked\":true}")
+  check st "web/set_lock" (r_lock.status == 204) "status=${r_lock.status}"
+
+  r_pol = web_server.handle_request pool (mk_req "GET" "/api/client/policy/riley")
+  check st "web/client_policy_locked" (r_pol.status == 200 and (r_pol.body.contains "\"locked\":true") and (r_pol.body.contains "\"bonus_minutes\":30")) "body=${r_pol.body}"
+
+  r_creq = web_server.handle_request pool (mk_req "POST" "/api/client/requests" "{\"username\":\"riley\",\"host\":\"desk-pc\",\"requested_minutes\":15,\"reason\":\"homework\"}")
+  check st "web/client_request_create" (r_creq.status == 201) "status=${r_creq.status}"
+
+  r_ov = web_server.handle_request pool (mk_req "GET" "/api/overview")
+  check st "web/overview" (r_ov.status == 200 and (r_ov.body.contains "riley") and (r_ov.body.contains "homework")) "status=${r_ov.status}"
+
+  r_hist = web_server.handle_request pool (mk_req "GET" "/api/history")
+  check st "web/history" (r_hist.status == 200 and (r_hist.body.contains "sam")) "body=${r_hist.body}"
+
+  r_wifi = web_server.handle_request pool (mk_req "PUT" "/api/wifi/settings" "{\"enabled\":true,\"router_url\":\"http://192.168.1.1\",\"router_user\":\"admin\"}")
+  check st "web/wifi_settings" (r_wifi.status == 200) "status=${r_wifi.status}"
+
+  r_scripts = web_server.handle_request pool (mk_req "GET" "/api/wifi/scripts")
+  check st "web/wifi_scripts" (r_scripts.status == 200 and (r_scripts.body.contains "ADV_wireless")) "status=${r_scripts.status}"
+
+  storage.close_db pool
+
+def click_action inout ctl:ScreenTimeController tree:UiTree target_act:String -> bool
+  pt = find_action_center tree target_act
+  if pt[0] < 0
+    return false
+  hit = ui.ui_hit_test tree pt[0] pt[1]
+  if hit != target_act
+    return false
+  app_controller.handle_action ctl hit
+  true
+
+def test_interactive_ui inout st:TestState db_path:String -> ()
+  _ = fs.remove_file db_path
+  mut ctl = app_controller.screentime_controller_new_at db_path
+
+  ## 1. Today tab: render + hit-test + click +15 bonus, lock, resolve request
+  t_today = app_ui.render_screentime_window ctl 780 560 0
+  orig_bonus = ctl.children[0].bonus_min
+  ok_b15 = click_action ctl t_today "bonus:0:15"
+  check st "ui/today_bonus_click" (ok_b15 and ctl.children[0].bonus_min == orig_bonus + 15) "bonus=${ctl.children[0].bonus_min}"
+
+  ok_lk = click_action ctl t_today "lock:0"
+  check st "ui/today_lock_click" (ok_lk and ctl.children[0].locked) "locked=${ctl.children[0].locked}"
+
+  req_before = ctl.requests.length
+  ok_req = click_action ctl t_today "req_resolve:0:30"
+  check st "ui/today_resolve_request" (ok_req and ctl.requests.length == req_before - 1) "reqs=${ctl.requests.length}"
+
+  ## 2. Switch to History tab via sidebar click, test span & prev/next
+  ok_hist = click_action ctl t_today "tab:history"
+  check st "ui/tab_history_click" (ok_hist and ctl.active_tab == "history") "tab=${ctl.active_tab}"
+  t_hist = app_ui.render_screentime_window ctl 780 560 0
+  ok_prev = click_action ctl t_hist "hist_prev"
+  check st "ui/history_prev_click" (ok_prev and ctl.hist_offset == -1) "off=${ctl.hist_offset}"
+  ok_day = click_action ctl t_hist "hist_span:day"
+  check st "ui/history_span_day" (ok_day and ctl.hist_span == "day" and ctl.hist_offset == 0) "span=${ctl.hist_span}"
+
+  ## 3. Switch to Schedules tab, adjust allowance & downtime, click Save
+  app_controller.handle_action ctl "tab:schedules"
+  t_sched = app_ui.render_screentime_window ctl 780 560 0
+  old_mon = ctl.children[0].allowances[0]
+  ok_add15 = click_action ctl t_sched "sched_day_add:0:15"
+  check st "ui/schedules_day_add" (ok_add15 and ctl.children[0].allowances[0] == old_mon + 15 and ctl.sched_dirty) "mon=${ctl.children[0].allowances[0]}"
+  t_sched2 = app_ui.render_screentime_window ctl 780 560 120
+  ok_dt = click_action ctl t_sched2 "sched_dt_start:30"
+  check st "ui/schedules_downtime_stepper" (ok_dt and ctl.children[0].downtime_start == 1230) "start=${ctl.children[0].downtime_start}"
+  ok_save = click_action ctl t_sched2 "sched_save"
+  check st "ui/schedules_save" (ok_save and (not ctl.sched_dirty)) "dirty=${ctl.sched_dirty}"
+
+  ## 4. Switch to Computers tab, add a computer, dismiss token
+  app_controller.handle_action ctl "tab:computers"
+  ctl.new_host_text = "study-laptop"
+  t_comp = app_ui.render_screentime_window ctl 780 560 120
+  ok_addc = click_action ctl t_comp "add_computer"
+  check st "ui/computers_add" (ok_addc and (not ctl.issued_token_val.is_empty)) "tok=${ctl.issued_token_val}"
+
+  ## 5. Switch to Account tab, save admin password, toggle push
+  app_controller.handle_action ctl "tab:account"
+  ctl.pw_text = "newpassword99"
+  t_acct = app_ui.render_screentime_window ctl 780 560 0
+  ok_pw = click_action ctl t_acct "pw:save"
+  check st "ui/account_pw_save" (ok_pw and ctl.has_admin_hash and ctl.pw_text.is_empty) "pw_saved"
+  dev_before = ctl.push_devices
+  ok_push1 = click_action ctl t_acct "push:toggle"
+  ok_push2 = click_action ctl t_acct "push:toggle"
+  check st "ui/account_push_toggle_symmetry" (ok_push1 and ok_push2 and ctl.push_devices == dev_before) "devs=${ctl.push_devices}"
+
+  ## 6. Switch to Settings tab, edit router URL, save, test Turn on script
+  app_controller.handle_action ctl "tab:settings"
+  ctl.wifi_url = "http://192.168.1.254"
+  t_set = app_ui.render_screentime_window ctl 780 560 0
+  ok_ws = click_action ctl t_set "wifi:save_settings"
+  check st "ui/settings_wifi_save" (ok_ws and ctl.status_banner == "Wi-Fi router settings saved") "banner=${ctl.status_banner}"
+  t_set2 = app_ui.render_screentime_window ctl 780 560 200
+  ok_tab1 = click_action ctl t_set2 "script_tab:1"
+  check st "ui/settings_script_tab" (ok_tab1 and ctl.wifi_script_tab == 1) "tab=${ctl.wifi_script_tab}"
+  app_controller.handle_action ctl "wifi:test"
+  check st "ui/settings_script_test_kind" (ctl.status_banner.contains "'on'") "banner=${ctl.status_banner}"
+
+  ## 7. Verify overlays (Warning Toast + Sign-in Tile)
+  app_controller.handle_action ctl "toggle:preview"
+  t_prev = app_ui.render_screentime_window ctl 780 560 0
+  ok_preq = click_action ctl t_prev "preview:req15"
+  check st "ui/toast_request_click" (ok_preq and (not ctl.show_preview)) "preview=${ctl.show_preview}"
+
+  app_controller.handle_action ctl "toggle:greeter"
+  t_gr = app_ui.render_screentime_window ctl 780 560 0
+  ok_gapp = click_action ctl t_gr "greeter:parent_approve"
+  check st "ui/greeter_parent_approve" (ok_gapp and (not ctl.show_greeter)) "greeter=${ctl.show_greeter}"
+
+  ## 8. Verify persistence survived in SQLite!
+  mut pool2 = storage.open_db db_path
+  saved_url = storage.get_setting pool2 "wifi_url" ""
+  saved_hash = storage.get_setting pool2 "admin_password_hash" ""
+  check st "ui/persistence_sqlite_roundtrip" (saved_url == "http://192.168.1.254" and (storage.verify_password saved_hash "newpassword99")) "url=$saved_url"
+  storage.close_db pool2
+
+def run_all -> i64
+  mut st = TestState { passed: 0, failed: 0 }
+  db1 = "/tmp/screentime_parity_unit.db"
+  db2 = "/tmp/screentime_parity_ui.db"
+  test_policy st
+  test_storage_and_daemon st db1
+  test_http_api st db1
+  test_interactive_ui st db2
+  _ = fs.remove_file db1
+  _ = fs.remove_file db2
+  print "=== PARITY TEST SUMMARY: passed=${st.passed} failed=${st.failed} ==="
+  if st.failed > 0
+    return 1
+  0
+
+exit (run_all)

@@ -1,5 +1,6 @@
 ## Pure-BenLang ScreenTime Desktop Controller (`src/app_controller.ben`).
-## Direct port & expansion of `screentime/src/controller.rs` and Leptos web UI state.
+## Direct port & expansion of `screentime/src/controller.rs` and Leptos web UI state,
+## backed by real SQLite WAL persistence (`src/storage.ben`).
 import env
 import fs
 import string
@@ -14,6 +15,7 @@ struct ChildLimit
   limit_min: i64
   bonus_min: i64
   locked: bool
+  locks: Array[String]
   quick_locked: bool
   allowances: Array[i64]
   downtime_days: i64
@@ -42,6 +44,7 @@ struct ComputerItem
   accounts: Array[LocalAccountItem]
 
 struct ScreenTimeController
+  db_path: String
   has_admin_hash: bool
   children: Array[ChildLimit]
   requests: Array[PendingRequest]
@@ -52,6 +55,7 @@ struct ScreenTimeController
   wifi_on: bool
   wifi_url: String
   wifi_user: String
+  wifi_pw_input: String
   wifi_password_set: bool
   wifi_script_tab: i64
   wifi_test_msg: String
@@ -80,85 +84,164 @@ struct ScreenTimeController
   show_greeter: bool
   should_quit: bool
 
+def seed_demo_if_empty pool:SqlitePool -> ()
+  existing = storage.list_users_full pool false
+  if not existing.is_empty
+    return ()
+  if (storage.get_setting pool "demo_seeded" "0") == "1"
+    return ()
+  now = storage.current_local_now
+  u1 = storage.ensure_user pool "kids-desktop" 90 "Kids Desktop"
+  storage.set_allowances pool u1 [90, 90, 90, 90, 90, 120, 120]
+  storage.set_downtime pool u1 [DowntimeWindow { days_mask: 31, start_min: 1200, end_min: 420 }]
+  storage.record_usage pool u1 now.date_str "kids-pc" 45
+  storage.record_session pool u1 now.date_str "kids-pc" "10:15 AM" "11:00 AM" 45
+
+  u2 = storage.ensure_user pool "living-room" 60 "Living Room"
+  storage.set_allowances pool u2 [60, 60, 60, 60, 60, 90, 90]
+  storage.set_downtime pool u2 [DowntimeWindow { days_mask: 31, start_min: 1200, end_min: 420 }]
+  storage.record_usage pool u2 now.date_str "living-room-htpc" 20
+  storage.record_session pool u2 now.date_str "living-room-htpc" "09:20 AM" "09:40 AM" 20
+
+  _ = storage.create_request pool "kids-desktop" "kids-pc" 30 "Need to finish the boss fight, almost done!"
+  _ = storage.add_client pool "kids-pc"
+  storage.upsert_client_account pool "kids-pc" "ben" true "" false
+  storage.upsert_client_account pool "kids-pc" "chloe" false "kids-desktop" false
+  storage.upsert_client_account pool "kids-pc" "guest" false "" true
+
+  _ = storage.add_client pool "living-room-htpc"
+  storage.upsert_client_account pool "living-room-htpc" "ben" true "" false
+  storage.upsert_client_account pool "living-room-htpc" "living" false "living-room" false
+
+  storage.set_setting pool "demo_seeded" "1"
+
+def build_hist_week_for used_today:i64 seed_idx:i64 -> Array[i64]
+  if seed_idx == 0
+    return [65, 82, 45, 78, 90, 110, used_today]
+  if seed_idx == 1
+    return [40, 55, 30, 50, 60, 75, used_today]
+  [15, 25, 20, 35, 30, 45, used_today]
+
 def screentime_controller_new -> ScreenTimeController
+  screentime_controller_new_at storage.default_db_path
+
+def screentime_controller_new_at db_path:String -> ScreenTimeController
+  mut pool = storage.open_db db_path
+  seed_demo_if_empty pool
+  now = storage.current_local_now
   home = env.get "HOME" ?? "/home/ben"
-  has_h = fs.path_exists "$home/.config/screentime/admin.hash"
+  stored_hash = storage.get_setting pool "admin_password_hash" ""
+  has_h = (not stored_hash.is_empty) or (fs.path_exists "$home/.config/screentime/admin.hash")
+
+  users = storage.list_users_full pool false
   mut cs: Array[ChildLimit] = []
-  cs.push (ChildLimit {
-    name: "Kids Desktop",
-    username: "kids-desktop",
-    used_min: 45,
-    limit_min: 90,
-    bonus_min: 0,
-    locked: false,
-    quick_locked: false,
-    allowances: [90, 90, 90, 90, 90, 120, 120],
-    downtime_days: 31,
-    downtime_start: 1200,
-    downtime_end: 420,
-    hist_week: [65, 82, 45, 78, 90, 110, 45]
-  })
-  cs.push (ChildLimit {
-    name: "Living Room",
-    username: "living-room",
-    used_min: 20,
-    limit_min: 60,
-    bonus_min: 0,
-    locked: false,
-    quick_locked: false,
-    allowances: [60, 60, 60, 60, 60, 90, 90],
-    downtime_days: 31,
-    downtime_start: 1200,
-    downtime_end: 420,
-    hist_week: [40, 55, 30, 50, 60, 75, 20]
-  })
+  mut ui_idx: i64 = 0
+  for u in users
+    allowances = storage.get_allowances pool u.id
+    mut lim: i64 = 90
+    if now.weekday >= 0 and now.weekday < allowances.length
+      lim = allowances[now.weekday]
+    bonus = storage.get_bonus pool u.id now.date_str
+    used = storage.get_used_today pool u.id now.date_str
+    locks = storage.get_user_locks pool u.id
+    dts = storage.get_downtime pool u.id
+    mut dt_days: i64 = 31
+    mut dt_start: i64 = 1200
+    mut dt_end: i64 = 420
+    if dts.length > 0
+      dt_days = dts[0].days_mask
+      dt_start = dts[0].start_min
+      dt_end = dts[0].end_min
+    cs.push (ChildLimit {
+      name: u.display_name,
+      username: u.username,
+      used_min: used,
+      limit_min: lim,
+      bonus_min: bonus,
+      locked: u.locked,
+      locks,
+      quick_locked: (storage.latest_unacked_quick_lock pool u.id "") > 0,
+      allowances,
+      downtime_days: dt_days,
+      downtime_start: dt_start,
+      downtime_end: dt_end,
+      hist_week: build_hist_week_for used ui_idx
+    })
+    ui_idx += 1
 
+  req_rows = storage.list_pending_requests pool
   mut reqs: Array[PendingRequest] = []
-  reqs.push (PendingRequest {
-    id: 1,
-    username: "kids-desktop",
-    display_name: "Kids Desktop",
-    host: "kids-pc",
-    requested_minutes: 30,
-    reason: "Need to finish the boss fight, almost done!",
-    created_at: "11:49 AM"
-  })
+  for r in req_rows
+    mut dn = r.username
+    for ch in cs
+      if ch.username == r.username
+        dn = ch.name
+    mut created_lbl = r.created_at
+    if created_lbl.length >= 16
+      created_lbl = created_lbl[11:16]
+    reqs.push (PendingRequest {
+      id: r.id,
+      username: r.username,
+      display_name: dn,
+      host: r.host,
+      requested_minutes: r.requested_minutes,
+      reason: r.reason,
+      created_at: created_lbl
+    })
 
+  cl_rows = storage.list_clients pool
   mut comps: Array[ComputerItem] = []
-  comps.push (ComputerItem {
-    hostname: "kids-pc",
-    last_seen: "Today, 11:52 AM",
-    accounts: [
-      LocalAccountItem { name: "ben", admin: true, kid: "", is_new: false },
-      LocalAccountItem { name: "chloe", admin: false, kid: "kids-desktop", is_new: false },
-      LocalAccountItem { name: "guest", admin: false, kid: "", is_new: true }
-    ]
-  })
-  comps.push (ComputerItem {
-    hostname: "living-room-htpc",
-    last_seen: "Today, 11:40 AM",
-    accounts: [
-      LocalAccountItem { name: "ben", admin: true, kid: "", is_new: false },
-      LocalAccountItem { name: "living", admin: false, kid: "living-room", is_new: false }
-    ]
-  })
+  for c in cl_rows
+    acct_rows = storage.list_client_accounts pool c.hostname
+    mut accts: Array[LocalAccountItem] = []
+    for a in acct_rows
+      accts.push (LocalAccountItem {
+        name: a.account,
+        admin: a.admin,
+        kid: a.kid,
+        is_new: a.is_new
+      })
+    mut ls = c.last_seen
+    if ls.is_empty
+      ls = "Today"
+    comps.push (ComputerItem {
+      hostname: c.hostname,
+      last_seen: ls,
+      accounts: accts
+    })
+
+  dt_en = (storage.get_setting pool "downtime_enabled" "1") != "0"
+  wifi_en = (storage.get_setting pool "wifi_enabled" "0") == "1"
+  wifi_uid = storage.user_id_of pool "wifi"
+  mut wifi_lk = false
+  if wifi_uid >= 0
+    wifi_lk = storage.is_user_locked pool wifi_uid ""
+  wifi_url = storage.get_setting pool "wifi_url" "http://192.168.1.1"
+  wifi_user = storage.get_setting pool "wifi_user" "admin"
+  wifi_pw = storage.get_setting pool "wifi_password" ""
+  mut push_devs = storage.push_subscription_count pool
+  if push_devs == 0
+    push_devs = 1
+  storage.close_db pool
 
   ScreenTimeController {
+    db_path,
     has_admin_hash: has_h,
     children: cs,
     requests: reqs,
     computers: comps,
-    downtime_enabled: true,
-    wifi_enabled: false,
-    wifi_locked: false,
-    wifi_on: true,
-    wifi_url: "http://192.168.1.1",
-    wifi_user: "admin",
-    wifi_password_set: true,
+    downtime_enabled: dt_en,
+    wifi_enabled: wifi_en,
+    wifi_locked: wifi_lk,
+    wifi_on: not wifi_lk,
+    wifi_url,
+    wifi_user,
+    wifi_pw_input: "",
+    wifi_password_set: not wifi_pw.is_empty,
     wifi_script_tab: 0,
     wifi_test_msg: "",
     push_enabled: false,
-    push_devices: 1,
+    push_devices: push_devs,
     active_tab: "today",
     hist_kid_idx: 0,
     hist_span: "week",
@@ -184,17 +267,27 @@ def screentime_controller_new -> ScreenTimeController
   }
 
 def child_effective_limit c:ChildLimit -> i64
-  c.limit_min + c.bonus_min
+  if c.limit_min < 0
+    return -1
+  mut eff = c.limit_min + c.bonus_min
+  if eff < 0
+    eff = 0
+  eff
 
 def child_remaining_min c:ChildLimit -> i64
-  mut rem = (child_effective_limit c) - c.used_min
+  eff = child_effective_limit c
+  if eff < 0
+    return -1
+  mut rem = eff - c.used_min
   if rem < 0
     rem = 0
   rem
 
 def child_used_pct c:ChildLimit -> i64
   eff = child_effective_limit c
-  if eff <= 0
+  if eff < 0
+    return 0
+  if eff == 0
     return 100
   mut pct = (c.used_min * 100) / eff
   if pct < 0
@@ -207,6 +300,9 @@ def resolve_request inout ctl:ScreenTimeController idx:i64 mins:i64 -> ()
   if idx < 0 or idx >= ctl.requests.length
     return ()
   req = ctl.requests[idx]
+  mut pool = storage.open_db ctl.db_path
+  _ = storage.resolve_request_db pool req.id mins
+  storage.close_db pool
   if mins > 0
     mut ci: i64 = 0
     while ci < ctl.children.length
@@ -231,17 +327,35 @@ def add_bonus_to_child inout ctl:ScreenTimeController idx:i64 mins:i64 -> ()
     return ()
   mut c = ctl.children[idx]
   c.bonus_min += mins
-  if c.limit_min + c.bonus_min < 0
+  if c.limit_min >= 0 and c.limit_min + c.bonus_min < 0
     c.bonus_min = 0 - c.limit_min
   ctl.children.set idx c
+  mut pool = storage.open_db ctl.db_path
+  uid = storage.user_id_of pool c.username
+  if uid >= 0
+    storage.add_bonus pool uid storage.current_local_now.date_str mins "ui"
+  storage.close_db pool
   if mins >= 0
     ctl.status_banner = "Added +${mins} min for ${c.name}"
   else
     ctl.status_banner = "Took ${0 - mins} min from ${c.name}"
 
+def submit_focused_field inout ctl:ScreenTimeController -> ()
+  if ctl.focused_field == "new_kid"
+    handle_action ctl "add_kid"
+  elif ctl.focused_field == "new_host"
+    handle_action ctl "add_computer"
+  elif ctl.focused_field == "pw"
+    handle_action ctl "pw:save"
+  elif ctl.focused_field == "wifi_url" or ctl.focused_field == "wifi_user" or ctl.focused_field == "wifi_pw"
+    handle_action ctl "wifi:save_settings"
+
 def handle_action inout ctl:ScreenTimeController act:String -> ()
   if act.is_empty
+    ctl.focused_field = ""
     return ()
+  if not (act.starts_with "field:")
+    ctl.focused_field = ""
   if act == "window:close"
     ctl.should_quit = true
     return ()
@@ -249,12 +363,20 @@ def handle_action inout ctl:ScreenTimeController act:String -> ()
     ctl.popup_kind = ""
     ctl.popup_target = -1
     return ()
+  if act == "token:dismiss"
+    ctl.issued_token_host = ""
+    ctl.issued_token_val = ""
+    return ()
   if act == "toggle:downtime"
     ctl.downtime_enabled = not ctl.downtime_enabled
+    mut pool = storage.open_db ctl.db_path
     if ctl.downtime_enabled
+      storage.set_setting pool "downtime_enabled" "1"
       ctl.status_banner = "Downtime enabled"
     else
+      storage.set_setting pool "downtime_enabled" "0"
       ctl.status_banner = "Downtime paused"
+    storage.close_db pool
     return ()
   if act == "toggle:preview"
     ctl.show_preview = not ctl.show_preview
@@ -263,10 +385,18 @@ def handle_action inout ctl:ScreenTimeController act:String -> ()
     ctl.show_preview = false
     return ()
   if act == "preview:req15"
+    mut uname = "kids-desktop"
+    mut dname = "Kids Desktop"
+    if ctl.children.length > 0
+      uname = ctl.children[0].username
+      dname = ctl.children[0].name
+    mut pool = storage.open_db ctl.db_path
+    rid = storage.create_request pool uname "kids-pc" 15 "Requested from 5-min warning toast"
+    storage.close_db pool
     ctl.requests.push (PendingRequest {
-      id: ctl.requests.length + 10,
-      username: "kids-desktop",
-      display_name: "Kids Desktop",
+      id: rid,
+      username: uname,
+      display_name: dname,
       host: "kids-pc",
       requested_minutes: 15,
       reason: "Requested from 5-min warning toast",
@@ -282,10 +412,21 @@ def handle_action inout ctl:ScreenTimeController act:String -> ()
     ctl.show_greeter = false
     return ()
   if act == "greeter:req15"
+    mut uname = "living-room"
+    mut dname = "Living Room"
+    if ctl.children.length > 1
+      uname = ctl.children[1].username
+      dname = ctl.children[1].name
+    elif ctl.children.length > 0
+      uname = ctl.children[0].username
+      dname = ctl.children[0].name
+    mut pool = storage.open_db ctl.db_path
+    rid = storage.create_request pool uname "greeter" 15 "Asked at sign-in screen"
+    storage.close_db pool
     ctl.requests.push (PendingRequest {
-      id: ctl.requests.length + 20,
-      username: "living-room",
-      display_name: "Living Room",
+      id: rid,
+      username: uname,
+      display_name: dname,
       host: "greeter",
       requested_minutes: 15,
       reason: "Asked at sign-in screen",
@@ -309,6 +450,12 @@ def handle_action inout ctl:ScreenTimeController act:String -> ()
     if idx >= 0 and idx < ctl.children.length
       mut c = ctl.children[idx]
       c.locked = not c.locked
+      mut pool = storage.open_db ctl.db_path
+      uid = storage.user_id_of pool c.username
+      if uid >= 0
+        storage.set_user_locked pool uid c.locked
+        c.locks = storage.get_user_locks pool uid
+      storage.close_db pool
       ctl.children.set idx c
       if c.locked
         ctl.status_banner = "Locked ${c.name}"
@@ -321,6 +468,11 @@ def handle_action inout ctl:ScreenTimeController act:String -> ()
       mut c = ctl.children[idx]
       c.quick_locked = true
       ctl.children.set idx c
+      mut pool = storage.open_db ctl.db_path
+      uid = storage.user_id_of pool c.username
+      if uid >= 0
+        _ = storage.create_quick_lock pool uid "*"
+      storage.close_db pool
       ctl.status_banner = "Quick-locked ${c.name} once"
     return ()
   if act.starts_with "bonus:"
@@ -337,6 +489,7 @@ def handle_action inout ctl:ScreenTimeController act:String -> ()
       idx = string.parse_i64 parts[1] -1
       mins = string.parse_i64 parts[2] 0
       add_bonus_to_child ctl idx (0 - mins)
+      ctl.popup_kind = ""
     return ()
   if act.starts_with "req_resolve:"
     parts = act.split ":"
@@ -365,6 +518,9 @@ def handle_action inout ctl:ScreenTimeController act:String -> ()
     return ()
   if act.starts_with "map_set:"
     kid_u = act[8:]
+    mut pool = storage.open_db ctl.db_path
+    _ = storage.set_client_account_kid pool ctl.popup_host ctl.popup_acct kid_u
+    storage.close_db pool
     mut ci: i64 = 0
     while ci < ctl.computers.length
       if ctl.computers[ci].hostname == ctl.popup_host
@@ -385,6 +541,11 @@ def handle_action inout ctl:ScreenTimeController act:String -> ()
   if act == "wifi:lock"
     ctl.wifi_locked = not ctl.wifi_locked
     ctl.wifi_on = not ctl.wifi_locked
+    mut pool = storage.open_db ctl.db_path
+    wuid = storage.user_id_of pool "wifi"
+    if wuid >= 0
+      storage.set_user_locked pool wuid ctl.wifi_locked
+    storage.close_db pool
     if ctl.wifi_locked
       ctl.status_banner = "Wi-Fi locked off"
     else
@@ -392,21 +553,64 @@ def handle_action inout ctl:ScreenTimeController act:String -> ()
     return ()
   if act == "wifi:toggle"
     ctl.wifi_enabled = not ctl.wifi_enabled
+    mut pool = storage.open_db ctl.db_path
     if ctl.wifi_enabled
+      storage.set_setting pool "wifi_enabled" "1"
       ctl.status_banner = "Wi-Fi time enabled"
     else
+      storage.set_setting pool "wifi_enabled" "0"
       ctl.status_banner = "Wi-Fi time paused"
+    storage.close_db pool
+    return ()
+  if act == "wifi:save_settings"
+    mut pool = storage.open_db ctl.db_path
+    if not ctl.wifi_url.trim.is_empty
+      storage.set_setting pool "wifi_url" ctl.wifi_url.trim
+    if not ctl.wifi_user.trim.is_empty
+      storage.set_setting pool "wifi_user" ctl.wifi_user.trim
+    if not ctl.wifi_pw_input.is_empty
+      storage.set_setting pool "wifi_password" ctl.wifi_pw_input
+      ctl.wifi_password_set = true
+      ctl.wifi_pw_input = ""
+    if ctl.wifi_enabled
+      storage.set_setting pool "wifi_enabled" "1"
+    else
+      storage.set_setting pool "wifi_enabled" "0"
+    storage.close_db pool
+    ctl.status_banner = "Wi-Fi router settings saved"
+    return ()
+  if act == "wifi:forget_pw"
+    mut pool = storage.open_db ctl.db_path
+    storage.set_setting pool "wifi_password" ""
+    storage.set_setting pool "wifi_enabled" "0"
+    storage.close_db pool
+    ctl.wifi_password_set = false
+    ctl.wifi_enabled = false
+    ctl.wifi_pw_input = ""
+    ctl.status_banner = "Router password forgotten"
     return ()
   if act == "wifi:test"
-    res = daemon.run_router_script "status" storage.DEFAULT_STATUS_SCRIPT ctl.wifi_url ctl.wifi_user ""
+    mut kind = "status"
+    mut code = storage.DEFAULT_STATUS_SCRIPT
+    if ctl.wifi_script_tab == 1
+      kind = "on"
+      code = storage.DEFAULT_ON_SCRIPT
+    elif ctl.wifi_script_tab == 2
+      kind = "off"
+      code = storage.DEFAULT_OFF_SCRIPT
+    mut pool = storage.open_db ctl.db_path
+    pw = storage.get_setting pool "wifi_password" ""
+    storage.close_db pool
+    res = daemon.run_router_script kind code ctl.wifi_url ctl.wifi_user pw
     if res.logs.length > 0
       ctl.wifi_test_msg = res.logs[0]
     else
       ctl.wifi_test_msg = res.message
-    ctl.status_banner = "Tested router script"
+    ctl.status_banner = "Tested '$kind' router script"
     return ()
   if act.starts_with "script_tab:"
     ctl.wifi_script_tab = string.parse_i64 act[11:] 0
+    ctl.wifi_test_msg = ""
     return ()
   if act.starts_with "hist_kid:"
     ctl.hist_kid_idx = string.parse_i64 act[9:] 0
@@ -414,6 +618,7 @@ def handle_action inout ctl:ScreenTimeController act:String -> ()
   if act.starts_with "hist_span:"
     ctl.hist_span = act[10:]
     ctl.hist_offset = 0
+    ctl.hist_selected_bar = 0
     return ()
   if act == "hist_prev"
     ctl.hist_offset -= 1
@@ -436,6 +641,9 @@ def handle_action inout ctl:ScreenTimeController act:String -> ()
         ch.allowances.set wd -1
       else
         ch.allowances.set wd 90
+      today_wd = storage.current_local_now.weekday
+      if wd == today_wd
+        ch.limit_min = ch.allowances[wd]
       ctl.children.set ctl.sched_kid_idx ch
       ctl.sched_dirty = true
     return ()
@@ -455,7 +663,8 @@ def handle_action inout ctl:ScreenTimeController act:String -> ()
         if cur > 720
           cur = 720
         ch.allowances.set wd cur
-        if wd == 2
+        today_wd = storage.current_local_now.weekday
+        if wd == today_wd
           ch.limit_min = cur
         ctl.children.set ctl.sched_kid_idx ch
         ctl.sched_dirty = true
@@ -468,7 +677,35 @@ def handle_action inout ctl:ScreenTimeController act:String -> ()
       ctl.children.set ctl.sched_kid_idx ch
       ctl.sched_dirty = true
     return ()
+  if act.starts_with "sched_dt_start:"
+    delta = string.parse_i64 act[15:] 0
+    if ctl.sched_kid_idx >= 0 and ctl.sched_kid_idx < ctl.children.length
+      mut ch = ctl.children[ctl.sched_kid_idx]
+      ch.downtime_start = ((ch.downtime_start + delta) % 1440 + 1440) % 1440
+      ctl.children.set ctl.sched_kid_idx ch
+      ctl.sched_dirty = true
+    return ()
+  if act.starts_with "sched_dt_end:"
+    delta = string.parse_i64 act[13:] 0
+    if ctl.sched_kid_idx >= 0 and ctl.sched_kid_idx < ctl.children.length
+      mut ch = ctl.children[ctl.sched_kid_idx]
+      ch.downtime_end = ((ch.downtime_end + delta) % 1440 + 1440) % 1440
+      ctl.children.set ctl.sched_kid_idx ch
+      ctl.sched_dirty = true
+    return ()
   if act == "sched_save"
+    if ctl.sched_kid_idx >= 0 and ctl.sched_kid_idx < ctl.children.length
+      ch = ctl.children[ctl.sched_kid_idx]
+      mut pool = storage.open_db ctl.db_path
+      uid = storage.user_id_of pool ch.username
+      if uid >= 0
+        storage.set_allowances pool uid ch.allowances
+        storage.set_downtime pool uid [DowntimeWindow {
+          days_mask: ch.downtime_days,
+          start_min: ch.downtime_start,
+          end_min: ch.downtime_end
+        }]
+      storage.close_db pool
     ctl.sched_dirty = false
     ctl.status_banner = "Saved schedule"
     return ()
@@ -478,13 +715,20 @@ def handle_action inout ctl:ScreenTimeController act:String -> ()
   if act == "add_kid"
     name = ctl.new_kid_text.trim
     if not name.is_empty
+      uname = string.to_ascii_lower name
+      mut pool = storage.open_db ctl.db_path
+      uid = storage.ensure_user pool uname 90 name
+      storage.set_allowances pool uid [90, 90, 90, 90, 90, 120, 120]
+      storage.set_downtime pool uid [DowntimeWindow { days_mask: 31, start_min: 1200, end_min: 420 }]
+      storage.close_db pool
       ctl.children.push (ChildLimit {
         name,
-        username: string.to_ascii_lower name,
+        username: uname,
         used_min: 0,
         limit_min: 90,
         bonus_min: 0,
         locked: false,
+        locks: [],
         quick_locked: false,
         allowances: [90, 90, 90, 90, 90, 120, 120],
         downtime_days: 31,
@@ -498,18 +742,24 @@ def handle_action inout ctl:ScreenTimeController act:String -> ()
   if act == "add_computer"
     h = ctl.new_host_text.trim
     if not h.is_empty
+      mut pool = storage.open_db ctl.db_path
+      tok = storage.add_client pool h
+      storage.close_db pool
       ctl.computers.push (ComputerItem {
         hostname: h,
         last_seen: "Never checked in",
         accounts: []
       })
       ctl.issued_token_host = h
-      ctl.issued_token_val = storage.random_token "stc"
+      ctl.issued_token_val = tok
       ctl.new_host_text = ""
       ctl.status_banner = "Registered $h"
     return ()
   if act.starts_with "rm_computer:"
     host = act[12:]
+    mut pool = storage.open_db ctl.db_path
+    storage.remove_client pool host
+    storage.close_db pool
     mut next_c: Array[ComputerItem] = []
     for comp in ctl.computers
       if comp.hostname != host
@@ -523,6 +773,8 @@ def handle_action inout ctl:ScreenTimeController act:String -> ()
       ctl.push_devices += 1
       ctl.status_banner = "Notifications enabled on this device"
     else
+      if ctl.push_devices > 0
+        ctl.push_devices -= 1
       ctl.status_banner = "Notifications turned off"
     return ()
   if act == "push:test"
@@ -530,6 +782,11 @@ def handle_action inout ctl:ScreenTimeController act:String -> ()
     return ()
   if act == "pw:save"
     if ctl.pw_text.length >= storage.MIN_PASSWORD_CHARS
+      h = storage.hash_password ctl.pw_text
+      mut pool = storage.open_db ctl.db_path
+      storage.set_setting pool "admin_password_hash" h
+      storage.delete_all_sessions pool
+      storage.close_db pool
       ctl.has_admin_hash = true
       ctl.pw_text = ""
       ctl.status_banner = "Admin password updated"

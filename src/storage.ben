@@ -43,6 +43,31 @@ struct RouterScriptsRow
   on_js: String
   off_js: String
 
+struct UserRow
+  id: i64
+  username: String
+  display_name: String
+  is_wifi: bool
+  locked: bool
+
+struct AccountRowDb
+  hostname: String
+  account: String
+  admin: bool
+  kid: String
+  is_new: bool
+
+struct SessionRowDb
+  day: String
+  host: String
+  started_at: String
+  ended_at: String
+  minutes: i64
+
+struct DayUsageRow
+  day: String
+  minutes: i64
+
 struct LocalNow
   date_str: String
   weekday: i64
@@ -127,6 +152,9 @@ def db_migrate pool:SqlitePool -> ()
   _ = sqlite.exec pool.db "CREATE TABLE IF NOT EXISTS push_subscriptions (id INTEGER PRIMARY KEY AUTOINCREMENT, endpoint TEXT UNIQUE NOT NULL, label TEXT NOT NULL DEFAULT '', raw_json TEXT NOT NULL);"
   _ = sqlite.exec pool.db "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);"
   _ = sqlite.exec pool.db "CREATE TABLE IF NOT EXISTS router_scripts (kind TEXT PRIMARY KEY, code TEXT NOT NULL);"
+  _ = sqlite.exec pool.db "CREATE TABLE IF NOT EXISTS locks (user_id INTEGER NOT NULL, host TEXT NOT NULL, PRIMARY KEY (user_id, host));"
+  _ = sqlite.exec pool.db "CREATE TABLE IF NOT EXISTS quick_locks (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, host TEXT NOT NULL, created_at TEXT NOT NULL, acked INTEGER NOT NULL DEFAULT 0);"
+  _ = sqlite.exec pool.db "CREATE TABLE IF NOT EXISTS play_sessions (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, day TEXT NOT NULL, host TEXT NOT NULL, started_at TEXT NOT NULL, ended_at TEXT NOT NULL, minutes INTEGER NOT NULL DEFAULT 0);"
   _ = sqlite.exec pool.db "INSERT OR IGNORE INTO users (username, display_name, is_wifi, locked) VALUES ('wifi', 'Wi-Fi', 1, 0);"
   _ = sqlite.exec pool.db "INSERT OR IGNORE INTO settings (key, value) VALUES ('wifi_enabled', '0');"
   _ = sqlite.exec pool.db "INSERT OR IGNORE INTO settings (key, value) VALUES ('wifi_url', 'http://192.168.1.1');"
@@ -233,7 +261,187 @@ def set_user_locked pool:SqlitePool uid:i64 locked:bool -> ()
   mut lv: i64 = 0
   if locked
     lv = 1
+    _ = sqlite.exec pool.db "INSERT OR IGNORE INTO locks (user_id, host) VALUES ($uid, '*');"
+  else
+    _ = sqlite.exec pool.db "DELETE FROM locks WHERE user_id = $uid AND host = '*';"
   _ = sqlite.exec pool.db "UPDATE users SET locked = $lv WHERE id = $uid;"
+
+def set_lock_host pool:SqlitePool uid:i64 host:String locked:bool -> ()
+  mut h = host
+  if h.is_empty
+    h = "*"
+  if locked
+    _ = sqlite.exec pool.db "INSERT OR IGNORE INTO locks (user_id, host) VALUES ($uid, ${sqlite.sql_quote h});"
+  else
+    _ = sqlite.exec pool.db "DELETE FROM locks WHERE user_id = $uid AND host = ${sqlite.sql_quote h};"
+  if h == "*"
+    mut lv: i64 = 0
+    if locked
+      lv = 1
+    _ = sqlite.exec pool.db "UPDATE users SET locked = $lv WHERE id = $uid;"
+
+def get_user_locks pool:SqlitePool uid:i64 -> Array[String]
+  mut out: Array[String] = []
+  rows = sqlite.query pool.db "SELECT host FROM locks WHERE user_id = $uid ORDER BY host;"
+  for row in rows
+    if row.length > 0 and not row[0].is_empty
+      out.push row[0]
+  if out.is_empty
+    urows = sqlite.query pool.db "SELECT locked FROM users WHERE id = $uid LIMIT 1;"
+    if urows.length > 0 and urows[0].length > 0 and (string.parse_i64 urows[0][0] 0) != 0
+      out.push "*"
+  out
+
+def is_user_locked pool:SqlitePool uid:i64 host:String="" -> bool
+  locks = get_user_locks pool uid
+  for l in locks
+    if l == "*"
+      return true
+    if (not host.is_empty) and l == host
+      return true
+  false
+
+def create_quick_lock pool:SqlitePool uid:i64 host:String="*" -> i64
+  mut h = host
+  if h.is_empty
+    h = "*"
+  now = current_local_now
+  _ = sqlite.exec pool.db "INSERT INTO quick_locks (user_id, host, created_at, acked) VALUES ($uid, ${sqlite.sql_quote h}, ${sqlite.sql_quote now.iso}, 0);"
+  rows = sqlite.query pool.db "SELECT last_insert_rowid();"
+  if rows.length > 0 and rows[0].length > 0
+    return string.parse_i64 rows[0][0] 0
+  0
+
+def ack_quick_lock pool:SqlitePool uid:i64 lock_id:i64 -> ()
+  _ = sqlite.exec pool.db "UPDATE quick_locks SET acked = 1 WHERE id = $lock_id AND user_id = $uid;"
+
+def latest_unacked_quick_lock pool:SqlitePool uid:i64 host:String="" -> i64
+  mut q = "SELECT COALESCE(MAX(id), 0) FROM quick_locks WHERE user_id = $uid AND acked = 0"
+  if not host.is_empty
+    q = "$q AND (host = '*' OR host = ${sqlite.sql_quote host})"
+  rows = sqlite.query pool.db "$q;"
+  if rows.length > 0 and rows[0].length > 0
+    return string.parse_i64 rows[0][0] 0
+  0
+
+def set_display_name pool:SqlitePool uid:i64 name:String -> ()
+  _ = sqlite.exec pool.db "UPDATE users SET display_name = ${sqlite.sql_quote name} WHERE id = $uid;"
+
+def list_users_full pool:SqlitePool include_wifi:bool=false -> Array[UserRow]
+  mut out: Array[UserRow] = []
+  mut q = "SELECT id, username, display_name, is_wifi, locked FROM users"
+  if not include_wifi
+    q = "$q WHERE is_wifi = 0"
+  q = "$q ORDER BY is_wifi ASC, id ASC;"
+  rows = sqlite.query pool.db q
+  for row in rows
+    if row.length >= 5
+      uid = string.parse_i64 row[0] -1
+      mut dn = row[2]
+      if dn.is_empty
+        dn = row[1]
+      out.push (UserRow {
+        id: uid,
+        username: row[1],
+        display_name: dn,
+        is_wifi: (string.parse_i64 row[3] 0) != 0,
+        locked: is_user_locked pool uid ""
+      })
+  out
+
+def upsert_client_account pool:SqlitePool hostname:String account:String admin:bool kid:String is_new:bool -> ()
+  mut av: i64 = 0
+  if admin
+    av = 1
+  mut nv: i64 = 0
+  if is_new
+    nv = 1
+  _ = sqlite.exec pool.db "INSERT INTO client_accounts (hostname, account, admin, kid, is_new) VALUES (${sqlite.sql_quote hostname}, ${sqlite.sql_quote account}, $av, ${sqlite.sql_quote kid}, $nv) ON CONFLICT(hostname, account) DO UPDATE SET admin = excluded.admin, kid = excluded.kid, is_new = excluded.is_new;"
+
+def set_client_account_kid pool:SqlitePool hostname:String account:String kid:String -> bool
+  rows = sqlite.query pool.db "SELECT 1 FROM client_accounts WHERE hostname = ${sqlite.sql_quote hostname} AND account = ${sqlite.sql_quote account} LIMIT 1;"
+  if rows.length == 0
+    return false
+  _ = sqlite.exec pool.db "UPDATE client_accounts SET kid = ${sqlite.sql_quote kid}, is_new = 0 WHERE hostname = ${sqlite.sql_quote hostname} AND account = ${sqlite.sql_quote account};"
+  true
+
+def list_client_accounts pool:SqlitePool hostname:String -> Array[AccountRowDb]
+  mut out: Array[AccountRowDb] = []
+  rows = sqlite.query pool.db "SELECT hostname, account, admin, kid, is_new FROM client_accounts WHERE hostname = ${sqlite.sql_quote hostname} ORDER BY admin DESC, account ASC;"
+  for row in rows
+    if row.length >= 5
+      out.push (AccountRowDb {
+        hostname: row[0],
+        account: row[1],
+        admin: (string.parse_i64 row[2] 0) != 0,
+        kid: row[3],
+        is_new: (string.parse_i64 row[4] 0) != 0
+      })
+  out
+
+def record_session pool:SqlitePool uid:i64 day_str:String host:String started_at:String ended_at:String minutes:i64 -> ()
+  _ = sqlite.exec pool.db "INSERT INTO play_sessions (user_id, day, host, started_at, ended_at, minutes) VALUES ($uid, ${sqlite.sql_quote day_str}, ${sqlite.sql_quote host}, ${sqlite.sql_quote started_at}, ${sqlite.sql_quote ended_at}, $minutes);"
+
+def list_sessions pool:SqlitePool uid:i64 limit_n:i64=20 -> Array[SessionRowDb]
+  mut out: Array[SessionRowDb] = []
+  rows = sqlite.query pool.db "SELECT day, host, started_at, ended_at, minutes FROM play_sessions WHERE user_id = $uid ORDER BY id DESC LIMIT $limit_n;"
+  for row in rows
+    if row.length >= 5
+      out.push (SessionRowDb {
+        day: row[0],
+        host: row[1],
+        started_at: row[2],
+        ended_at: row[3],
+        minutes: string.parse_i64 row[4] 0
+      })
+  out
+
+def list_usage_history pool:SqlitePool uid:i64 limit_days:i64=365 -> Array[DayUsageRow]
+  mut out: Array[DayUsageRow] = []
+  rows = sqlite.query pool.db "SELECT day, COALESCE(SUM(minutes), 0) FROM usage_daily WHERE user_id = $uid GROUP BY day ORDER BY day DESC LIMIT $limit_days;"
+  for row in rows
+    if row.length >= 2
+      out.push (DayUsageRow {
+        day: row[0],
+        minutes: string.parse_i64 row[1] 0
+      })
+  out
+
+def get_router_script pool:SqlitePool kind:String -> String
+  rows = sqlite.query pool.db "SELECT code FROM router_scripts WHERE kind = ${sqlite.sql_quote kind} LIMIT 1;"
+  if rows.length > 0 and rows[0].length > 0 and not rows[0][0].is_empty
+    return rows[0][0]
+  if kind == "on"
+    return DEFAULT_ON_SCRIPT
+  if kind == "off"
+    return DEFAULT_OFF_SCRIPT
+  DEFAULT_STATUS_SCRIPT
+
+def save_router_script pool:SqlitePool kind:String code:String -> ()
+  if code.trim.is_empty
+    _ = sqlite.exec pool.db "DELETE FROM router_scripts WHERE kind = ${sqlite.sql_quote kind};"
+  else
+    _ = sqlite.exec pool.db "INSERT INTO router_scripts (kind, code) VALUES (${sqlite.sql_quote kind}, ${sqlite.sql_quote code}) ON CONFLICT(kind) DO UPDATE SET code = excluded.code;"
+
+def push_subscription_count pool:SqlitePool -> i64
+  rows = sqlite.query pool.db "SELECT COUNT(*) FROM push_subscriptions;"
+  if rows.length > 0 and rows[0].length > 0
+    return string.parse_i64 rows[0][0] 0
+  0
+
+def create_session pool:SqlitePool -> String
+  tok = random_token "sess"
+  th = hash_token tok
+  now = current_local_now
+  _ = sqlite.exec pool.db "INSERT INTO sessions (token_hash, expires_at) VALUES (${sqlite.sql_quote th}, ${sqlite.sql_quote now.iso});"
+  tok
+
+def delete_session pool:SqlitePool tok:String -> ()
+  th = hash_token tok
+  _ = sqlite.exec pool.db "DELETE FROM sessions WHERE token_hash = ${sqlite.sql_quote th};"
+
+def delete_all_sessions pool:SqlitePool -> ()
+  _ = sqlite.exec pool.db "DELETE FROM sessions;"
 
 def record_usage pool:SqlitePool uid:i64 day_str:String host:String minutes:i64 -> ()
   _ = sqlite.exec pool.db "INSERT INTO usage_daily (user_id, day, host, minutes) VALUES ($uid, ${sqlite.sql_quote day_str}, ${sqlite.sql_quote host}, $minutes) ON CONFLICT(user_id, day, host) DO UPDATE SET minutes = excluded.minutes;"

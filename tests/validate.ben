@@ -221,7 +221,7 @@ def record_local suite:String name:String status:String msg:String ctr:TestCount
   TestCounters { passed: p, failed: f, skipped: s }
 
 def run_suite -> i64
-  proj = "/home/ben/src/screentime-ben"
+  proj = "/home/ben/src/screentime"
   ben_bin = "/home/ben/.local/bin/ben"
   app_bin = "$proj/out/screentime_ben"
   shot_ppm = "/tmp/screentime-ben_val_benui.ppm"

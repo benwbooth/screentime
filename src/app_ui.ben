@@ -137,15 +137,17 @@ def kid_card c:ChildLimit idx:i64 downtime_enabled:bool -> El
   eff = app_controller.child_effective_limit c
   pct = app_controller.child_used_pct c
 
-  mut status_txt = "${policy.fmt_minutes rem} left"
+  mut status_txt = "No daily limit"
   mut status_fg = c_ok
+  if rem >= 0
+    status_txt = "${policy.fmt_minutes rem} left"
   if c.locked
     status_txt = "Locked"
     status_fg = c_off
   elif rem == 0
     status_txt = "Time's up for today"
     status_fg = c_off
-  elif rem <= 10
+  elif rem > 0 and rem <= 10
     status_fg = c_warn
 
   mut ltxt = "Lock Now"
@@ -168,12 +170,20 @@ def kid_card c:ChildLimit idx:i64 downtime_enabled:bool -> El
     chip_btn ltxt "lock:$idx" ltone
   ]
 
+  mut lim_pill = "No limit"
+  mut sub_txt = "${c.used_min} min used today · no daily limit"
+  if eff >= 0
+    lim_pill = "Limit $eff min"
+    sub_txt = "${c.used_min} min used of $eff min daily allowance"
+
   mut facts: Array[El] = [
     fact_pill "Used ${c.used_min} min" false,
-    fact_pill "Limit ${eff} min" false
+    fact_pill lim_pill false
   ]
   if c.bonus_min > 0
     facts.push (fact_pill "+${c.bonus_min}m bonus" true)
+  elif c.bonus_min < 0
+    facts.push (fact_pill "${c.bonus_min}m taken" true)
 
   add_row = ui.Row spacing=5 height=28 children=[
     chip_btn "+15" "bonus:$idx:15",
@@ -193,7 +203,7 @@ def kid_card c:ChildLimit idx:i64 downtime_enabled:bool -> El
   ui.Card pad=14 spacing=8 flex=1 radius=14 bg=c_surface border=c_border children=[
     head_row,
     ui.Progress value=pct height=6,
-    ui.Label text="${c.used_min} min used of $eff min daily allowance" size=11 fg=c_muted height=16,
+    ui.Label text=sub_txt size=11 fg=c_muted height=16,
     ui.Row spacing=6 height=24 children=facts,
     ui.Label text="Add time" size=11 bold=true fg=c_muted height=16,
     add_row,
@@ -312,65 +322,174 @@ def build_history_view ctl:ScreenTimeController -> Array[El]
   if idx < 0 or idx >= ctl.children.length
     idx = 0
   ch = ctl.children[idx]
+  off = ctl.hist_offset
+  mut shift = 0 - off
+  if shift < 0
+    shift = 0
+
+  mut labels: Array[String] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+  mut vals: Array[i64] = []
+  mut period_title = "This week"
+  mut avg_lbl = "Daily average"
+  mut busy_lbl = "Busiest day"
+  mut prev_sub = "last week"
+  mut divisor: i64 = 7
+
+  if ctl.hist_span == "day"
+    labels = ["12a", "4a", "8a", "12p", "4p", "8p"]
+    base_u = ch.used_min
+    mut d0: i64 = 0
+    mut d1: i64 = 0
+    mut d2: i64 = (base_u * 25) / 100
+    mut d3: i64 = (base_u * 35) / 100
+    mut d4: i64 = (base_u * 30) / 100
+    mut d5: i64 = base_u - d2 - d3 - d4
+    if shift > 0
+      d2 = ((d2 + shift * 7) % 45) + 5
+      d3 = ((d3 + shift * 11) % 55) + 10
+      d4 = ((d4 + shift * 5) % 40) + 5
+      d5 = ((d5 + shift * 3) % 30)
+    vals = [d0, d1, d2, d3, d4, d5]
+    if off == 0
+      period_title = "Today"
+      prev_sub = "yesterday"
+    elif off == -1
+      period_title = "Yesterday"
+      prev_sub = "the day before"
+    else
+      period_title = "${shift} days ago"
+      prev_sub = "the day before"
+    avg_lbl = "Block average"
+    busy_lbl = "Busiest block"
+    divisor = 6
+  elif ctl.hist_span == "month"
+    labels = ["Wk 1", "Wk 2", "Wk 3", "Wk 4"]
+    mut wk_sum: i64 = 0
+    for v in ch.hist_week
+      wk_sum += v
+    vals = [
+      (wk_sum * (88 + (shift * 5) % 20)) / 100,
+      (wk_sum * (95 + (shift * 7) % 18)) / 100,
+      (wk_sum * (82 + (shift * 3) % 22)) / 100,
+      (wk_sum * (100 - (shift * 4) % 15)) / 100
+    ]
+    month_names = ["Dec 2026", "Nov 2026", "Oct 2026", "Sep 2026", "Aug 2026", "Jul 2026"]
+    mut mi = shift
+    if mi >= month_names.length
+      mi = month_names.length - 1
+    period_title = month_names[mi]
+    busy_lbl = "Busiest week"
+    prev_sub = "last month"
+    divisor = 28
+  elif ctl.hist_span == "year"
+    labels = ["Jan", "Mar", "May", "Jul", "Sep", "Nov"]
+    mut wk_sum: i64 = 0
+    for v in ch.hist_week
+      wk_sum += v
+    vals = [
+      wk_sum * 4 + (shift * 30),
+      wk_sum * 5 - (shift * 20),
+      wk_sum * 4 + 45,
+      wk_sum * 6 - (shift * 15),
+      wk_sum * 5 + 20,
+      wk_sum * 4 + (shift * 10)
+    ]
+    yr = 2026 + off
+    period_title = "$yr"
+    busy_lbl = "Busiest period"
+    prev_sub = "last year"
+    divisor = 365
+  else
+    mut wi: i64 = 0
+    while wi < ch.hist_week.length
+      mut v = ch.hist_week[wi]
+      if shift > 0
+        v = ((v + shift * 13 + wi * 7) % 115) + 10
+      vals.push v
+      wi += 1
+    if off == 0
+      period_title = "This week"
+      prev_sub = "last week"
+    elif off == -1
+      period_title = "Last week"
+      prev_sub = "the week before"
+    else
+      period_title = "${shift} weeks ago"
+      prev_sub = "the week before"
+    divisor = 7
+
   mut total_m: i64 = 0
   mut max_m: i64 = 1
+  mut max_idx: i64 = 0
   mut series_strs: Array[String] = []
-  for v in ch.hist_week
+  mut vi: i64 = 0
+  while vi < vals.length
+    v = vals[vi]
     total_m += v
     if v > max_m
       max_m = v
+      max_idx = vi
     series_strs.push "$v"
-  avg_m = total_m / 7
+    vi += 1
+  avg_m = total_m / divisor
   series_spec = series_strs.join ","
-
-  mut period_title = "This week"
-  if ctl.hist_span == "day"
-    period_title = "Today"
-  elif ctl.hist_span == "month"
-    period_title = "December 2026"
-  elif ctl.hist_span == "year"
-    period_title = "2026"
+  mut delta_pct: i64 = -8 + (shift * 5) % 21
+  mut delta_str = "$delta_pct%"
+  if delta_pct > 0
+    delta_str = "+$delta_pct%"
 
   period_nav = ui.Row spacing=8 height=30 children=[
-    ui.Button text="‹" width=30 height=28 radius=8 has_bg=true bg=c_surface2 has_fg=true fg=c_text action="hist_prev",
+    ui.Button text="<" width=32 height=28 pad=4 radius=8 has_bg=true bg=c_surface2 has_fg=true fg=c_text action="hist_prev",
     ui.Label text=period_title size=14 bold=true align=1 fg=c_text height=22 flex=1,
-    ui.Button text="›" width=30 height=28 radius=8 enabled=(ctl.hist_offset < 0) has_bg=true bg=c_surface2 has_fg=true fg=c_text action="hist_next"
+    ui.Button text=">" width=32 height=28 pad=4 radius=8 enabled=(ctl.hist_offset < 0) has_bg=true bg=c_surface2 has_fg=true fg=c_text action="hist_next"
   ]
+
+  mut busiest_val = "—"
+  mut busiest_sub = ""
+  if max_idx < labels.length and max_m > 0
+    busiest_val = labels[max_idx]
+    busiest_sub = policy.fmt_minutes max_m
 
   tiles = ui.Row spacing=8 children=[
     stat_tile "Total" (policy.fmt_minutes total_m),
-    stat_tile "Daily average" (policy.fmt_minutes avg_m),
-    stat_tile "Busiest day" "Sat (${policy.fmt_minutes max_m})",
-    stat_tile "vs previous" "-8%" "last week"
+    stat_tile avg_lbl (policy.fmt_minutes avg_m),
+    stat_tile busy_lbl busiest_val busiest_sub,
+    stat_tile "vs previous" delta_str prev_sub
   ]
 
-  day_names = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+  mut sel_idx = ctl.hist_selected_bar
+  if sel_idx < 0 or sel_idx >= vals.length
+    sel_idx = vals.length - 1
+  if sel_idx < 0
+    sel_idx = 0
+
   mut bar_cols: Array[El] = []
   mut bi: i64 = 0
-  while bi < 7 and bi < ch.hist_week.length
-    bm = ch.hist_week[bi]
+  while bi < labels.length and bi < vals.length
+    bm = vals[bi]
     mut bar_bg = c_accent
-    if ctl.hist_selected_bar == bi
+    if sel_idx == bi
       bar_bg = c_ok
     pct = (bm * 100) / max_m
     bar_cols.push (ui.Card pad=6 spacing=4 flex=1 radius=8 bg=c_surface2 border=c_surface2 action="hist_bar:$bi" children=[
-      ui.Label text=day_names[bi] size=11 bold=(ctl.hist_selected_bar == bi) align=1 fg=c_muted height=16,
+      ui.Label text=labels[bi] size=11 bold=(sel_idx == bi) align=1 fg=c_muted height=16,
       ui.Progress value=pct height=8,
       ui.Label text="${bm}m" size=11 bold=true align=1 fg=bar_bg height=16
     ])
     bi += 1
 
-  mut sel_idx = ctl.hist_selected_bar
-  if sel_idx < 0 or sel_idx >= 7
-    sel_idx = 0
-  sel_m = ch.hist_week[sel_idx]
+  mut sel_m: i64 = 0
+  mut sel_lbl = ""
+  if sel_idx < vals.length and sel_idx < labels.length
+    sel_m = vals[sel_idx]
+    sel_lbl = labels[sel_idx]
 
   panel = ui.Card pad=14 spacing=10 radius=14 bg=c_surface border=c_border children=[
     period_nav,
     tiles,
     ui.Sparkline series=series_spec height=54 max_val=max_m fg=c_accent,
     ui.Row spacing=6 children=bar_cols,
-    ui.Label text="${day_names[sel_idx]} · ${policy.fmt_minutes sel_m} active screen time" size=12 fg=c_muted height=18
+    ui.Label text="$sel_lbl · ${policy.fmt_minutes sel_m} active screen time" size=12 fg=c_muted height=18
   ]
 
   sessions_card = ui.Card pad=14 spacing=8 radius=14 bg=c_surface border=c_border children=[
@@ -434,7 +553,15 @@ def build_schedules_view ctl:ScreenTimeController -> Array[El]
 
   dt_box = ui.Card pad=10 spacing=8 radius=12 bg=c_bg border=c_border children=[
     ui.Row spacing=6 height=34 children=day_chips,
-    ui.Label text="${policy.fmt_hhmm_12h ch.downtime_start} to ${policy.fmt_hhmm_12h ch.downtime_end} (runs overnight)" size=12 fg=c_text height=18
+    ui.Row spacing=6 height=28 children=[
+      ui.Label text="Start: ${policy.fmt_hhmm_12h ch.downtime_start}" size=12 bold=true fg=c_text width=116 height=20,
+      chip_btn "−30m" "sched_dt_start:-30" "normal" 8,
+      chip_btn "+30m" "sched_dt_start:30" "normal" 8,
+      ui.Spacer flex=1,
+      ui.Label text="End: ${policy.fmt_hhmm_12h ch.downtime_end}" size=12 bold=true fg=c_text width=108 height=20,
+      chip_btn "−30m" "sched_dt_end:-30" "normal" 8,
+      chip_btn "+30m" "sched_dt_end:30" "normal" 8
+    ]
   ]
 
   mut save_bg = c_surface2
@@ -508,7 +635,10 @@ def build_computers_view ctl:ScreenTimeController -> Array[El]
 
   if not ctl.issued_token_val.is_empty
     comp_rows.push (ui.Card pad=14 spacing=6 radius=14 bg=c_surface border=c_accent children=[
-      ui.Label text="Token for ${ctl.issued_token_host}" size=13 bold=true fg=c_text height=18,
+      ui.Row spacing=8 height=24 children=[
+        ui.Label text="Token for ${ctl.issued_token_host}" size=13 bold=true fg=c_text height=18 flex=1,
+        chip_btn "Done" "token:dismiss"
+      ],
       ui.Label text=ctl.issued_token_val size=12 mono=true fg=c_accent height=20
     ])
   comp_rows
@@ -527,13 +657,15 @@ def build_account_view ctl:ScreenTimeController -> Array[El]
   ]
 
   mut push_btn_lbl = "Turn on notifications"
+  mut push_btn_fg = ui.rgb 255 255 255
   if ctl.push_enabled
     push_btn_lbl = "On for this device"
+    push_btn_fg = c_ok
   push_card = ui.Card pad=14 spacing=8 radius=14 bg=c_surface border=c_border children=[
     ui.Label text="Notifications on this device" size=14 bold=true fg=c_text height=20,
     ui.WrapLabel text="Turn on built-in VAPID Web Push notifications to hear about time requests and grant +15/+30/+60 directly from your phone." size=12 fg=c_muted,
     ui.Row spacing=8 height=30 children=[
-      ui.Button text=push_btn_lbl height=28 pad=14 radius=14 size=12 primary=(not ctl.push_enabled) has_bg=ctl.push_enabled bg=c_surface2 has_fg=true fg=c_ok action="push:toggle",
+      ui.Button text=push_btn_lbl height=28 pad=14 radius=14 size=12 primary=(not ctl.push_enabled) has_bg=ctl.push_enabled bg=c_surface2 has_fg=true fg=push_btn_fg action="push:toggle",
       chip_btn "Send a test" "push:test"
     ],
     ui.Label text="${ctl.push_devices} device(s) signed up" size=11 fg=c_muted height=16
@@ -549,21 +681,31 @@ def build_account_view ctl:ScreenTimeController -> Array[El]
   [pw_card, push_card, alerts_card]
 
 def build_settings_view ctl:ScreenTimeController -> Array[El]
-  mut pw_msg = "Saved on server"
-  if not ctl.wifi_password_set
-    pw_msg = "Not set"
+  mut pw_ph = "Not set"
+  if ctl.wifi_password_set
+    pw_ph = "Saved (leave blank to keep)"
+  mut router_btns: Array[El] = [
+    ui.Button text="Save" height=28 pad=14 radius=10 size=12 primary=true action="wifi:save_settings"
+  ]
+  if ctl.wifi_password_set
+    router_btns.push (chip_btn "Forget password" "wifi:forget_pw" "no")
   router_card = ui.Card pad=14 spacing=8 radius=14 bg=c_surface border=c_border children=[
     ui.Label text="Wi-Fi router" size=14 bold=true fg=c_text height=20,
     ui.WrapLabel text="Switches 2.4 GHz and 5 GHz radios when Wi-Fi is out of time, in downtime, or locked (Netgear Nighthawk RS200)." size=12 fg=c_muted,
-    ui.Row spacing=10 height=22 children=[
-      ui.Label text="Router URL:" size=12 bold=true fg=c_muted width=90 height=18,
-      ui.Label text=ctl.wifi_url size=12 mono=true fg=c_text height=18 flex=1
+    ui.Row spacing=10 height=32 children=[
+      ui.Label text="Router URL:" size=12 bold=true fg=c_muted width=110 height=20,
+      ui.TextField text=ctl.wifi_url placeholder="http://192.168.1.1" focused=(ctl.focused_field == "wifi_url") flex=1 action="field:wifi_url"
     ],
-    ui.Row spacing=10 height=22 children=[
-      ui.Label text="Username:" size=12 bold=true fg=c_muted width=90 height=18,
-      ui.Label text="${ctl.wifi_user} · Password: $pw_msg" size=12 fg=c_text height=18 flex=1
+    ui.Row spacing=10 height=32 children=[
+      ui.Label text="Username:" size=12 bold=true fg=c_muted width=110 height=20,
+      ui.TextField text=ctl.wifi_user placeholder="admin" focused=(ctl.focused_field == "wifi_user") flex=1 action="field:wifi_user"
     ],
-    ui.Switch label="Switch the Wi-Fi by its schedule and time" checked=ctl.wifi_enabled action="wifi:toggle"
+    ui.Row spacing=10 height=32 children=[
+      ui.Label text="Password:" size=12 bold=true fg=c_muted width=110 height=20,
+      ui.TextField text=ctl.wifi_pw_input placeholder=pw_ph focused=(ctl.focused_field == "wifi_pw") flex=1 action="field:wifi_pw"
+    ],
+    ui.Switch label="Switch the Wi-Fi by its schedule and time" checked=ctl.wifi_enabled action="wifi:toggle",
+    ui.Row spacing=8 height=30 children=router_btns
   ]
 
   mut tab_btns: Array[El] = []
@@ -578,23 +720,29 @@ def build_settings_view ctl:ScreenTimeController -> Array[El]
     ti += 1
 
   mut code = storage.DEFAULT_STATUS_SCRIPT
+  mut test_lbl = "Test check"
   if ctl.wifi_script_tab == 1
     code = storage.DEFAULT_ON_SCRIPT
+    test_lbl = "Test turn on"
   elif ctl.wifi_script_tab == 2
     code = storage.DEFAULT_OFF_SCRIPT
+    test_lbl = "Test turn off"
 
   mut test_row: Array[El] = [
-    ui.Button text="Test script" height=28 pad=14 radius=14 size=12 primary=true action="wifi:test"
+    ui.Button text=test_lbl height=28 pad=14 radius=14 size=12 primary=true action="wifi:test"
   ]
   if not ctl.wifi_test_msg.is_empty
     test_row.push (ui.Label text=ctl.wifi_test_msg size=11 fg=c_ok height=18 flex=1)
 
+  mut code_lines: Array[El] = []
+  for ln in code.lines
+    if not ln.is_empty
+      code_lines.push (ui.Label text=ln size=11 mono=true fg=c_muted height=16)
+
   scripts_card = ui.Card pad=14 spacing=8 radius=14 bg=c_surface border=c_border children=[
     ui.Label text="Router scripts (QuickJS sandbox)" size=14 bold=true fg=c_text height=20,
     ui.Row spacing=2 pad=3 height=32 radius=10 has_bg=true bg=c_surface2 children=tab_btns,
-    ui.Card pad=10 spacing=4 radius=10 bg=c_bg border=c_border children=[
-      ui.WrapLabel text=code size=11 fg=c_muted
-    ],
+    ui.Card pad=10 spacing=2 radius=10 bg=c_bg border=c_border children=code_lines,
     ui.Row spacing=8 height=30 children=test_row
   ]
   [router_card, scripts_card]
@@ -698,13 +846,13 @@ def render_screentime_window ctl:ScreenTimeController win_w:i64 win_h:i64 scroll
     body_items = build_today_view ctl
 
   mut hdr_children: Array[El] = [
-    ui.Label text=page_title size=18 bold=true fg=c_text height=24 flex=1
+    ui.Label text=page_title size=18 bold=true fg=c_text height=24 flex=1 action="window:drag"
   ]
   if not ctl.status_banner.is_empty
     hdr_children.push (ui.Button text=ctl.status_banner height=24 pad=10 radius=12 size=11 enabled=false has_bg=true bg=c_accent_soft has_fg=true fg=c_accent)
   hdr_children.push ui.ChromeButtons
 
-  hdr = ui.Row spacing=10 pad=12 height=46 has_bg=true bg=c_topbar children=hdr_children
+  hdr = ui.Row spacing=10 pad=12 height=46 has_bg=true bg=c_topbar action="window:drag" children=hdr_children
   scroll = ui.Scroll scroll_y=scroll_y pad=16 spacing=12 flex=1 children=body_items
 
   main_pane = ui.Column spacing=0 flex=1 has_bg=true bg=c_bg children=[

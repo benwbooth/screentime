@@ -163,9 +163,9 @@ def pam_sm_acct_mgmt pool:SqlitePool username:String managed_users:Array[String]
     daily_allowance_minutes: daily_lim,
     bonus_minutes: storage.get_bonus pool uid now.date_str,
     downtime: storage.get_downtime pool uid,
-    locked: false,
+    locked: storage.is_user_locked pool uid "",
     taken_minutes: 0,
-    quick_lock: 0
+    quick_lock: storage.latest_unacked_quick_lock pool uid ""
   }
   used = storage.get_used_today pool uid now.date_str
   dec = policy.evaluate true p now.date_str now.weekday now.minutes used
@@ -190,9 +190,9 @@ def handle_local_socket_op pool:SqlitePool req:SocketRequest -> SocketResponse
         daily_allowance_minutes: lim,
         bonus_minutes: storage.get_bonus pool uid now.date_str,
         downtime: storage.get_downtime pool uid,
-        locked: false,
+        locked: storage.is_user_locked pool uid "",
         taken_minutes: 0,
-        quick_lock: 0
+        quick_lock: storage.latest_unacked_quick_lock pool uid ""
       }
       used = storage.get_used_today pool uid now.date_str
       dec = policy.evaluate true p now.date_str now.weekday now.minutes used
@@ -230,9 +230,9 @@ def handle_local_socket_op pool:SqlitePool req:SocketRequest -> SocketResponse
       daily_allowance_minutes: lim,
       bonus_minutes: storage.get_bonus pool uid now.date_str,
       downtime: storage.get_downtime pool uid,
-      locked: false,
+      locked: storage.is_user_locked pool uid "",
       taken_minutes: 0,
-      quick_lock: 0
+      quick_lock: storage.latest_unacked_quick_lock pool uid ""
     }
     used = storage.get_used_today pool uid now.date_str
     dec = policy.evaluate true p now.date_str now.weekday now.minutes used

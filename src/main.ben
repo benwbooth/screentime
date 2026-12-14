@@ -139,10 +139,20 @@ def cli_parent args:Array[String] -> i64
   print "Added $mins minutes for $user (ParentGrant)."
   0
 
-def run_benui show_preview:bool show_greeter:bool lock_on_start:bool -> i64
+def find_scroll_node_id tree:UiTree -> i64
+  mut i: i64 = 0
+  while i < tree.nodes.length
+    if tree.nodes[i].kind == "scroll"
+      return i
+    i += 1
+  -1
+
+def run_benui show_preview:bool show_greeter:bool lock_on_start:bool init_tab:String="" -> i64
   mut ctl = app_controller.screentime_controller_new
   ctl.show_preview = show_preview
   ctl.show_greeter = show_greeter
+  if not init_tab.is_empty
+    ctl.active_tab = init_tab
   if lock_on_start
     mut i: i64 = 0
     while i < ctl.children.length
@@ -154,6 +164,9 @@ def run_benui show_preview:bool show_greeter:bool lock_on_start:bool -> i64
   mut win_h: i64 = 560
   mut scroll_y: i64 = 0
   mut hovered_act = ""
+  mut sb_grab_off: i64 = 0
+  mut sb_dragging = false
+  mut last_scale: i64 = ui.ui_window_scale
 
   if not (ui.ui_window_open_app "Screen Time" "screentime-ben" true)
     print "screentime-ben: ${ctl.children.length} profile(s) loaded"
@@ -165,30 +178,51 @@ def run_benui show_preview:bool show_greeter:bool lock_on_start:bool -> i64
     win_w = init_w
     win_h = init_h
   canvas = ui.ui_canvas_new win_w win_h
+  ui.ui_canvas_resize canvas win_w win_h
+  last_scale = ui.ui_window_scale
 
   while not ctl.should_quit
+    cur_sc = ui.ui_window_scale
+    if cur_sc != last_scale
+      last_scale = cur_sc
+      ui.ui_canvas_resize canvas win_w win_h
     tree = app_ui.render_screentime_window ctl win_w win_h scroll_y
     scroll_y = ui.ui_scroll_value tree
+    scroll_id = find_scroll_node_id tree
     ui.ui_render_tree_hovered canvas tree hovered_act
     _ = ui.ui_window_present canvas
     ev = ui.ui_window_wait_event
     if ev < 0
       ctl.should_quit = true
     elif ev == 1
-      act = ui.ui_hit_test tree ui.ui_mouse_x ui.ui_mouse_y
-      if act == "window:minimize"
-        ui.ui_window_minimize
-      elif act == "window:maximize"
-        ui.ui_window_toggle_maximize
+      mx = ui.ui_mouse_x
+      my = ui.ui_mouse_y
+      if scroll_id >= 0 and (ui.ui_scrollbar_hit tree scroll_id mx my)
+        sb_dragging = true
+        sb_grab_off = ui.ui_scrollbar_thumb_offset tree scroll_id my
+        ui.ui_set_scrollbar_dragging true
+        scroll_y = ui.ui_scrollbar_y_for_mouse tree scroll_id my sb_grab_off
       else
-        app_controller.handle_action ctl act
+        act = ui.ui_hit_test tree mx my
+        if act == "window:minimize"
+          ui.ui_window_minimize
+        elif act == "window:maximize"
+          ui.ui_window_toggle_maximize
+        elif act == "window:drag"
+          ui.ui_window_start_move
+        else
+          prev_tab = ctl.active_tab
+          app_controller.handle_action ctl act
+          if ctl.active_tab != prev_tab
+            scroll_y = 0
     elif ev == 2
       nw = ui.ui_window_width
       nh = ui.ui_window_height
       if nw >= 480 and nh >= 360
         win_w = nw
         win_h = nh
-        ui.ui_canvas_resize canvas win_w win_h
+      last_scale = ui.ui_window_scale
+      ui.ui_canvas_resize canvas win_w win_h
     elif ev == 3
       scroll_y = scroll_y + ui.ui_scroll_dy
       if scroll_y < 0
@@ -196,14 +230,77 @@ def run_benui show_preview:bool show_greeter:bool lock_on_start:bool -> i64
     elif ev == 4
       kc = ui.ui_key_code
       ch = ui.ui_key_char
-      if ctl.focused_field == "new_kid"
+      if kc == 1
+        ## Escape: dismiss overlay/popup/focus
+        if not ctl.popup_kind.is_empty
+          ctl.popup_kind = ""
+          ctl.popup_target = -1
+        elif ctl.show_preview
+          ctl.show_preview = false
+        elif ctl.show_greeter
+          ctl.show_greeter = false
+        else
+          ctl.focused_field = ""
+      elif kc == 28 and (not ctl.focused_field.is_empty)
+        ## Enter: submit active text field
+        app_controller.submit_focused_field ctl
+      elif ctl.focused_field == "new_kid"
         ctl.new_kid_text = ui.key_edit ctl.new_kid_text kc ch
       elif ctl.focused_field == "new_host"
         ctl.new_host_text = ui.key_edit ctl.new_host_text kc ch
       elif ctl.focused_field == "pw"
         ctl.pw_text = ui.key_edit ctl.pw_text kc ch
+      elif ctl.focused_field == "wifi_url"
+        ctl.wifi_url = ui.key_edit ctl.wifi_url kc ch
+      elif ctl.focused_field == "wifi_user"
+        ctl.wifi_user = ui.key_edit ctl.wifi_user kc ch
+      elif ctl.focused_field == "wifi_pw"
+        ctl.wifi_pw_input = ui.key_edit ctl.wifi_pw_input kc ch
+      else
+        ## Global navigation shortcuts when no text field is focused
+        if kc == 2
+          ctl.active_tab = "today"
+          scroll_y = 0
+        elif kc == 3
+          ctl.active_tab = "history"
+          scroll_y = 0
+        elif kc == 4
+          ctl.active_tab = "schedules"
+          scroll_y = 0
+        elif kc == 5
+          ctl.active_tab = "computers"
+          scroll_y = 0
+        elif kc == 6
+          ctl.active_tab = "account"
+          scroll_y = 0
+        elif kc == 7
+          ctl.active_tab = "settings"
+          scroll_y = 0
+        elif kc == 103
+          scroll_y -= 48
+          if scroll_y < 0
+            scroll_y = 0
+        elif kc == 108
+          scroll_y += 48
+        elif kc == 104
+          scroll_y -= 240
+          if scroll_y < 0
+            scroll_y = 0
+        elif kc == 109
+          scroll_y += 240
+        elif ch == "q"
+          ctl.should_quit = true
     elif ev == 5
-      hovered_act = ui.ui_hit_test tree ui.ui_mouse_x ui.ui_mouse_y
+      mx = ui.ui_mouse_x
+      my = ui.ui_mouse_y
+      if sb_dragging and scroll_id >= 0
+        scroll_y = ui.ui_scrollbar_y_for_mouse tree scroll_id my sb_grab_off
+      else
+        hovered_act = ui.ui_hit_test tree mx my
+    elif ev == 6
+      if sb_dragging
+        sb_dragging = false
+        ui.ui_set_scrollbar_dragging false
   0
 
 ## Platform & surface dispatch entrypoints referenced across screentime modules
@@ -338,6 +435,7 @@ def run_main args:Array[String] -> i64
   show_preview = cli.cli_has_flag args "--preview"
   show_greeter = cli.cli_has_flag args "--greeter"
   lock_flag = cli.cli_has_flag args "--lock"
+  init_tab = cli.cli_flag_value args "--tab" ""
   if lock_flag
     sessions = daemon.logind_list_sessions
     for s in sessions
@@ -347,6 +445,6 @@ def run_main args:Array[String] -> i64
       return 0
 
   _ = screentime_surface_check
-  run_benui show_preview show_greeter lock_flag
+  run_benui show_preview show_greeter lock_flag init_tab
 
 exit (run_main cli_args)

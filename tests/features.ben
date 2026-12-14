@@ -486,7 +486,7 @@ def build_feature_list _unused:i64 -> Array[FeatureTest]
   ]
 
 def run_features -> i64
-  proj = "/home/ben/src/screentime-ben"
+  proj = "/home/ben/src/screentime"
   ben_bin = "/home/ben/.local/bin/ben"
   app_bin = "$proj/out/screentime_ben"
   pdb = "/home/ben/src/benos/out/progress_db"
