@@ -47,8 +47,6 @@ def cli_status user:String -> i64
     print sock_reply
     return 0
   mut pool = storage.open_db storage.default_db_path
-  _ = storage.ensure_user pool "kids-desktop" 90 "Kids Desktop"
-  _ = storage.ensure_user pool "living-room" 60 "Living Room"
   resp = daemon.handle_local_socket_op pool req
   if resp.reply == "unmanaged"
     print "That account ($user) has no screen time limits."
@@ -71,8 +69,6 @@ def cli_users -> i64
     print sock_reply
     return 0
   mut pool = storage.open_db storage.default_db_path
-  _ = storage.ensure_user pool "kids-desktop" 90 "Kids Desktop"
-  _ = storage.ensure_user pool "living-room" 60 "Living Room"
   resp = daemon.handle_local_socket_op pool req
   if resp.users.is_empty
     print "No limited accounts configured."
@@ -133,6 +129,15 @@ def cli_parent args:Array[String] -> i64
     print sock_reply
     return 0
   mut pool = storage.open_db storage.default_db_path
+  stored_hash = storage.get_admin_hash pool
+  if stored_hash.is_empty
+    storage.close_db pool
+    print "error: no admin password configured (set via hash-password or Account tab)"
+    return 1
+  if pw.is_empty or (not (storage.verify_password stored_hash pw))
+    storage.close_db pool
+    print "error: parent password verification failed"
+    return 1
   _ = storage.ensure_user pool user 90 user
   storage.add_bonus pool (storage.user_id_of pool user) storage.current_local_now.date_str mins "parent"
   storage.close_db pool
@@ -154,12 +159,18 @@ def run_benui show_preview:bool show_greeter:bool lock_on_start:bool init_tab:St
   if not init_tab.is_empty
     ctl.active_tab = init_tab
   if lock_on_start
+    mut pool_lk = storage.open_db ctl.db_path
     mut i: i64 = 0
     while i < ctl.children.length
       mut ch = ctl.children[i]
       ch.locked = true
+      uid = storage.user_id_of pool_lk ch.username
+      if uid >= 0
+        storage.set_user_locked pool_lk uid true
+        ch.locks = storage.get_user_locks pool_lk uid
       ctl.children.set i ch
       i += 1
+    storage.close_db pool_lk
   mut win_w: i64 = 780
   mut win_h: i64 = 560
   mut scroll_y: i64 = 0
@@ -256,6 +267,10 @@ def run_benui show_preview:bool show_greeter:bool lock_on_start:bool init_tab:St
         ctl.wifi_user = ui.key_edit ctl.wifi_user kc ch
       elif ctl.focused_field == "wifi_pw"
         ctl.wifi_pw_input = ui.key_edit ctl.wifi_pw_input kc ch
+      elif ctl.focused_field == "greeter_pw"
+        ctl.greeter_pw_text = ui.key_edit ctl.greeter_pw_text kc ch
+      elif ctl.focused_field == "wifi_script"
+        ctl.wifi_script_edit_line = ui.key_edit ctl.wifi_script_edit_line kc ch
       else
         ## Global navigation shortcuts when no text field is focused
         if kc == 2

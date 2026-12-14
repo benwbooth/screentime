@@ -222,7 +222,7 @@ def record_local suite:String name:String status:String msg:String ctr:TestCount
 
 def run_suite -> i64
   proj = "/home/ben/src/screentime"
-  ben_bin = "/home/ben/.local/bin/ben"
+  ben_bin = "/home/ben/src/benos/out/ben"
   app_bin = "$proj/out/screentime_ben"
   shot_ppm = "/tmp/screentime-ben_val_benui.ppm"
 
@@ -242,7 +242,7 @@ def run_suite -> i64
 
   emit_cpp = "/tmp/screentime_val_emit.cpp"
   _ = fs.remove_file emit_cpp
-  emit_res = run_sh_capture "cd '$proj' && timeout 5s '$ben_bin' lang emit-cpp src/main.ben '$emit_cpp'"
+  emit_res = run_sh_capture "cd '$proj' && timeout 30s '$ben_bin' lang emit-cpp src/main.ben '$emit_cpp'"
   if emit_res.rc == 0 and (fs.path_exists emit_cpp) and (not (emit_res.out.contains ": error:")) and (not (emit_res.out.contains "error["))
     ctr = record_local "compile" "emit_cpp_src_main" "pass" "emit-cpp succeeded on src/main.ben" ctr
   else

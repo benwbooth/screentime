@@ -436,12 +436,173 @@ def create_session pool:SqlitePool -> String
   _ = sqlite.exec pool.db "INSERT INTO sessions (token_hash, expires_at) VALUES (${sqlite.sql_quote th}, ${sqlite.sql_quote now.iso});"
   tok
 
+def validate_session pool:SqlitePool tok:String -> bool
+  if tok.is_empty
+    return false
+  th = hash_token tok
+  rows = sqlite.query pool.db "SELECT 1 FROM sessions WHERE token_hash = ${sqlite.sql_quote th} LIMIT 1;"
+  rows.length > 0
+
 def delete_session pool:SqlitePool tok:String -> ()
   th = hash_token tok
   _ = sqlite.exec pool.db "DELETE FROM sessions WHERE token_hash = ${sqlite.sql_quote th};"
 
 def delete_all_sessions pool:SqlitePool -> ()
   _ = sqlite.exec pool.db "DELETE FROM sessions;"
+
+def verify_client_token pool:SqlitePool tok:String -> String
+  if tok.is_empty
+    return ""
+  th = hash_token tok
+  rows = sqlite.query pool.db "SELECT hostname FROM clients WHERE token_hash = ${sqlite.sql_quote th} LIMIT 1;"
+  if rows.length > 0 and rows[0].length > 0
+    host = rows[0][0]
+    now = current_local_now
+    _ = sqlite.exec pool.db "UPDATE clients SET last_seen = ${sqlite.sql_quote now.iso} WHERE hostname = ${sqlite.sql_quote host};"
+    return host
+  ""
+
+def get_admin_hash pool:SqlitePool -> String
+  db_h = (get_setting pool "admin_password_hash" "").trim
+  if not db_h.is_empty
+    return db_h
+  env_h = (env.get "SCREENTIME_ADMIN_PASSWORD_HASH" ?? "").trim
+  if not env_h.is_empty
+    return env_h
+  home = env.get "HOME" ?? ""
+  if not home.is_empty
+    p = "$home/.config/screentime/admin.hash"
+    if fs.path_exists p
+      fh = ((fs.read_text p) ?? "").trim
+      if not fh.is_empty
+        return fh
+  ""
+
+def is_downtime_enabled pool:SqlitePool -> bool
+  (get_setting pool "downtime_enabled" "1") != "0"
+
+def get_request_by_id_token pool:SqlitePool req_id:i64 tok:String -> RequestRow
+  if req_id <= 0 or tok.is_empty
+    return RequestRow { id: -1, username: "", host: "", requested_minutes: 0, reason: "", status: "", created_at: "", token: "" }
+  rows = sqlite.query pool.db "SELECT id, username, host, requested_minutes, reason, status, created_at, token FROM requests WHERE id = $req_id AND token = ${sqlite.sql_quote tok} LIMIT 1;"
+  if rows.length > 0 and rows[0].length >= 8
+    r = rows[0]
+    return RequestRow {
+      id: string.parse_i64 r[0] -1,
+      username: r[1],
+      host: r[2],
+      requested_minutes: string.parse_i64 r[3] 15,
+      reason: r[4],
+      status: r[5],
+      created_at: r[6],
+      token: r[7]
+    }
+  RequestRow { id: -1, username: "", host: "", requested_minutes: 0, reason: "", status: "", created_at: "", token: "" }
+
+def resolve_request_by_token pool:SqlitePool req_id:i64 tok:String minutes:i64 -> bool
+  if req_id <= 0 or tok.is_empty
+    return false
+  rows = sqlite.query pool.db "SELECT username FROM requests WHERE id = $req_id AND token = ${sqlite.sql_quote tok} AND status = 'pending' LIMIT 1;"
+  if rows.length == 0
+    return false
+  uname = rows[0][0]
+  mut st = "denied"
+  if minutes > 0
+    st = "granted"
+    uid = user_id_of pool uname
+    if uid >= 0
+      add_bonus pool uid current_local_now.date_str minutes "request"
+  _ = sqlite.exec pool.db "UPDATE requests SET status = ${sqlite.sql_quote st} WHERE id = $req_id AND token = ${sqlite.sql_quote tok};"
+  true
+
+def list_push_endpoints pool:SqlitePool -> Array[String]
+  mut out: Array[String] = []
+  rows = sqlite.query pool.db "SELECT endpoint FROM push_subscriptions ORDER BY id;"
+  for r in rows
+    if r.length > 0 and not r[0].is_empty
+      out.push r[0]
+  out
+
+def has_push_endpoint pool:SqlitePool ep:String -> bool
+  rows = sqlite.query pool.db "SELECT 1 FROM push_subscriptions WHERE endpoint = ${sqlite.sql_quote ep} LIMIT 1;"
+  rows.length > 0
+
+def upsert_push_subscription pool:SqlitePool ep:String lbl:String raw_json:String -> ()
+  _ = sqlite.exec pool.db "INSERT INTO push_subscriptions (endpoint, label, raw_json) VALUES (${sqlite.sql_quote ep}, ${sqlite.sql_quote lbl}, ${sqlite.sql_quote raw_json}) ON CONFLICT(endpoint) DO UPDATE SET label = excluded.label, raw_json = excluded.raw_json;"
+
+def delete_push_subscription pool:SqlitePool ep:String -> ()
+  _ = sqlite.exec pool.db "DELETE FROM push_subscriptions WHERE endpoint = ${sqlite.sql_quote ep};"
+
+## Pure Gregorian calendar helpers (Howard Hinnant civil-from-days / days-from-civil)
+def ymd_to_days y:i64 m:i64 d:i64 -> i64
+  mut yr = y
+  if m <= 2
+    yr -= 1
+  mut era = yr / 400
+  if yr < 0
+    era = (yr - 399) / 400
+  yoe = yr - era * 400
+  mut mp = m - 3
+  if m <= 2
+    mp = m + 9
+  doy = (153 * mp + 2) / 5 + d - 1
+  doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+  era * 146097 + doe - 719468
+
+def pad2 n:i64 -> String
+  if n < 10
+    return "0$n"
+  "$n"
+
+def days_to_ymd z_in:i64 -> String
+  z = z_in + 719468
+  mut era = z / 146097
+  if z < 0
+    era = (z - 146096) / 146097
+  doe = z - era * 146097
+  yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+  mut y = yoe + era * 400
+  doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+  mp = (5 * doy + 2) / 153
+  d = doy - (153 * mp + 2) / 5 + 1
+  mut m = mp + 3
+  if mp >= 10
+    m = mp - 9
+  if m <= 2
+    y += 1
+  "$y-${pad2 m}-${pad2 d}"
+
+def date_add_days ymd:String delta:i64 -> String
+  parts = ymd.split "-"
+  if parts.length < 3
+    return ymd
+  y = string.parse_i64 parts[0] 2026
+  m = string.parse_i64 parts[1] 1
+  d = string.parse_i64 parts[2] 1
+  days_to_ymd ((ymd_to_days y m d) + delta)
+
+def date_weekday_sun0 ymd:String -> i64
+  ## 0=Sun, 1=Mon, ..., 6=Sat (1970-01-01 was Thu=4)
+  parts = ymd.split "-"
+  if parts.length < 3
+    return 0
+  y = string.parse_i64 parts[0] 2026
+  m = string.parse_i64 parts[1] 1
+  d = string.parse_i64 parts[2] 1
+  days = ymd_to_days y m d
+  ((days + 4) % 7 + 7) % 7
+
+def month_name_short m:i64 -> String
+  names = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+  if m >= 1 and m <= 12
+    return names[m - 1]
+  "Jan"
+
+def month_name_full m:i64 -> String
+  names = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+  if m >= 1 and m <= 12
+    return names[m - 1]
+  "January"
 
 def record_usage pool:SqlitePool uid:i64 day_str:String host:String minutes:i64 -> ()
   _ = sqlite.exec pool.db "INSERT INTO usage_daily (user_id, day, host, minutes) VALUES ($uid, ${sqlite.sql_quote day_str}, ${sqlite.sql_quote host}, $minutes) ON CONFLICT(user_id, day, host) DO UPDATE SET minutes = excluded.minutes;"

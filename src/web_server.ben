@@ -16,6 +16,45 @@ def UI_VERSION_HEADER -> String = "x-screentime-ui"
 def CONTENT_SECURITY_POLICY -> String = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
 def PHONE_BAR -> String = "nav-bottom-bar"
 
+struct RequestAuth
+  session_token: String
+  bearer_token: String
+
+def empty_auth -> RequestAuth
+  RequestAuth { session_token: "", bearer_token: "" }
+
+def parse_auth_headers raw:String -> RequestAuth
+  mut sess = ""
+  mut bearer = ""
+  mut hdr_part = raw
+  sep = string.index_of raw "\r\n\r\n"
+  if sep >= 0
+    hdr_part = raw[0:sep]
+  else
+    sep2 = string.index_of raw "\n\n"
+    if sep2 >= 0
+      hdr_part = raw[0:sep2]
+  for ln in hdr_part.lines
+    t = ln.trim
+    col = string.index_of t ":"
+    if col > 0
+      k = string.to_ascii_lower (t[0:col].trim)
+      v = t[(col + 1):].trim
+      if k == "cookie"
+        for pair in (v.split ";")
+          p = pair.trim
+          eq = string.index_of p "="
+          if eq > 0
+            ck = p[0:eq].trim
+            cv = p[(eq + 1):].trim
+            if ck == "screentime_session"
+              sess = cv
+      elif k == "authorization"
+        vl = string.to_ascii_lower v
+        if vl.starts_with "bearer "
+          bearer = v[7:].trim
+  RequestAuth { session_token: sess, bearer_token: bearer }
+
 def format_http_with_sec resp:HttpResponse etag:String extra_headers:String="" -> String
   reason = http.http_reason resp.status
   blen = resp.body.length
@@ -65,7 +104,9 @@ def user_overview_json pool:SqlitePool u:UserRow now:LocalNow -> String
   used = storage.get_used_today pool u.id now.date_str
   locks = storage.get_user_locks pool u.id
   locked_all = storage.is_user_locked pool u.id ""
-  dt = storage.get_downtime pool u.id
+  mut dt: Array[DowntimeWindow] = []
+  if storage.is_downtime_enabled pool
+    dt = storage.get_downtime pool u.id
   p = Policy {
     username: u.username,
     day: now.date_str,
@@ -187,33 +228,168 @@ def history_json pool:SqlitePool -> String
   json.arr kid_items
 
 def handle_request pool:SqlitePool req:HttpRequest -> HttpResponse
+  handle_request_with_auth pool req empty_auth
+
+def handle_request_with_auth pool:SqlitePool req:HttpRequest auth:RequestAuth -> HttpResponse
   p = strip_query req.path
   m = req.method
+
+  ## Public health & SPA/login endpoints
   if p == "/healthz"
     return http.http_text 200 "ok"
+  if p == "/" or p == "/screentime/login"
+    return http.http_html 200 (render_spa_html pool)
   if p == "/api/login" and m == "POST"
     j = json.parse req.body
     pw = (j.get "password").as_str ?? ""
-    stored = storage.get_setting pool "admin_password_hash" (env.get "SCREENTIME_ADMIN_PASSWORD_HASH" ?? "")
-    if (not stored.is_empty) and (storage.verify_password stored pw)
+    stored = storage.get_admin_hash pool
+    if stored.is_empty
+      return http.http_json 503 "{\"error\":\"no admin password configured\"}"
+    if storage.verify_password stored pw
       tok = storage.create_session pool
       return http.http_json 200 (json.obj [json.kv_bool "ok" true, json.kv "session" tok])
     return http.http_json 401 "{\"error\":\"unauthorized\"}"
   if p == "/api/logout" and m == "POST"
-    storage.delete_all_sessions pool
+    if not auth.session_token.is_empty
+      storage.delete_session pool auth.session_token
     return http.http_json 204 ""
+
+  ## Token-authenticated mobile request pages (/r/{id}/{token}, /act/{id}/{token}/{mins})
+  if p.starts_with "/r/"
+    segs = p.split "/"
+    if segs.length >= 4
+      rid = string.parse_i64 segs[2] -1
+      tok = segs[3]
+      rrow = storage.get_request_by_id_token pool rid tok
+      if rrow.id > 0
+        if rrow.status != "pending"
+          return http.http_html 200 "<!doctype html><html><body><h1>Already answered</h1><p>Request #${rrow.id} for ${rrow.username} is ${rrow.status}.</p></body></html>"
+        return http.http_html 200 "<!doctype html><html><body><h1>${rrow.username} wants ${rrow.requested_minutes} min more</h1><p>Host: ${rrow.host}</p><blockquote>${rrow.reason}</blockquote><p><a href=\"/act/${rrow.id}/${rrow.token}/0\">No</a> | <a href=\"/act/${rrow.id}/${rrow.token}/15\">+15 min</a> | <a href=\"/act/${rrow.id}/${rrow.token}/30\">+30 min</a> | <a href=\"/act/${rrow.id}/${rrow.token}/45\">+45 min</a> | <a href=\"/act/${rrow.id}/${rrow.token}/60\">+60 min</a></p></body></html>"
+    return http.http_html 404 "<!doctype html><html><body><h1>Not found</h1></body></html>"
+  if p.starts_with "/act/"
+    segs = p.split "/"
+    if segs.length >= 5
+      rid = string.parse_i64 segs[2] -1
+      tok = segs[3]
+      mins = string.parse_i64 segs[4] 0
+      if rid > 0 and (storage.resolve_request_by_token pool rid tok mins)
+        return http.http_html 200 "<!doctype html><html><body><h1>Done</h1><p>Updated request #$rid ($mins min)</p></body></html>"
+    return http.http_html 404 "<!doctype html><html><body><h1>Invalid or already answered request</h1></body></html>"
+
+  ## Client daemon API (/api/client/*) — requires Bearer token in Authorization header
+  if p.starts_with "/api/client/"
+    client_host = storage.verify_client_token pool auth.bearer_token
+    if client_host.is_empty
+      return http.http_json 401 "{\"error\":\"unauthorized\"}"
+    if p == "/api/client/policy" or p.starts_with "/api/client/policy/"
+      mut uname = ""
+      if p.starts_with "/api/client/policy/"
+        uname = p[19:]
+      else
+        j = json.parse req.body
+        uname = (j.get "username").as_str ?? ""
+      uid = storage.user_id_of pool uname
+      if uid < 0
+        return http.http_json 404 "{\"error\":\"unknown user\"}"
+      now = storage.current_local_now
+      allowances = storage.get_allowances pool uid
+      mut lim: i64 = -1
+      if now.weekday >= 0 and now.weekday < allowances.length
+        lim = allowances[now.weekday]
+      bonus = storage.get_bonus pool uid now.date_str
+      locked_now = storage.is_user_locked pool uid client_host
+      ql_id = storage.latest_unacked_quick_lock pool uid client_host
+      mut dt_en = storage.is_downtime_enabled pool
+      return http.http_json 200 (json.obj [
+        json.kv "username" uname,
+        json.kv "day" now.date_str,
+        json.kv_int "daily_allowance_minutes" lim,
+        json.kv_int "bonus_minutes" bonus,
+        json.kv_bool "locked" locked_now,
+        json.kv_bool "downtime_enabled" dt_en,
+        json.kv_int "quick_lock" ql_id
+      ])
+    if p == "/api/client/usage" and m == "POST"
+      j = json.parse req.body
+      uname = (j.get "username").as_str ?? ""
+      day = (j.get "day").as_str ?? storage.current_local_now.date_str
+      mins = (j.get "active_minutes").as_i64 ?? 0
+      uid = storage.ensure_user pool uname 120 uname
+      if uid >= 0
+        storage.record_usage pool uid day client_host mins
+      return http.http_json 204 ""
+    if p == "/api/client/requests" and m == "POST"
+      j = json.parse req.body
+      uname = (j.get "username").as_str ?? ""
+      mins = (j.get "requested_minutes").as_i64 ?? 15
+      reason = (j.get "reason").as_str ?? ""
+      if uname.is_empty
+        return http.http_json 400 "{\"error\":\"missing username\"}"
+      rid = storage.create_request pool uname client_host mins reason
+      return http.http_json 201 (json.obj [json.kv_int "id" rid])
+    if p.starts_with "/api/client/quick-lock/" and m == "POST"
+      segs = p.split "/"
+      if segs.length >= 6
+        uid = storage.user_id_of pool segs[4]
+        qlid = string.parse_i64 segs[5] -1
+        if uid >= 0 and qlid > 0
+          storage.ack_quick_lock pool uid qlid
+          return http.http_json 204 ""
+      return http.http_json 404 "{\"error\":\"quick lock not found\"}"
+    if p == "/api/client/accounts" and m == "POST"
+      raw_b = req.body.trim
+      if raw_b.contains "\"name\""
+        chunks = raw_b.split "{"
+        mut ci: i64 = 1
+        while ci < chunks.length
+          chunk = "{${chunks[ci]}"
+          item = json.parse chunk
+          aname = (item.get "name").as_str ?? ""
+          if not aname.is_empty
+            is_adm = (item.get "admin").as_bool ?? false
+            cfg_kid = (item.get "configured_kid").as_str ?? ""
+            existing_accts = storage.list_client_accounts pool client_host
+            mut found = false
+            mut cur_kid = cfg_kid
+            mut cur_new = true
+            for ea in existing_accts
+              if ea.account == aname
+                found = true
+                cur_kid = ea.kid
+                cur_new = ea.is_new
+            if is_adm
+              cur_kid = ""
+              cur_new = false
+            elif not found and (not cfg_kid.is_empty)
+              cur_new = false
+            storage.upsert_client_account pool client_host aname is_adm cur_kid cur_new
+          ci += 1
+      accts = storage.list_client_accounts pool client_host
+      mut lim_items: Array[String] = []
+      for a in accts
+        if (not a.admin) and (not a.kid.is_empty)
+          lim_items.push (json.obj [json.kv "account" a.account, json.kv "kid" a.kid])
+      return http.http_json 200 (json.obj ["\"limited\":${json.arr lim_items}"])
+    return http.http_json 404 "{\"error\":\"not found\"}"
+
+  ## Admin API (/api/*) — requires valid screentime_session cookie
+  if p.starts_with "/api/"
+    if not (storage.validate_session pool auth.session_token)
+      return http.http_json 401 "{\"error\":\"unauthorized\"}"
+
   if p == "/api/password" and m == "POST"
     j = json.parse req.body
     cur_pw = (j.get "current").as_str ?? ""
     new_pw = (j.get "new").as_str ?? ""
     if new_pw.length < storage.MIN_PASSWORD_CHARS
       return http.http_json 400 "{\"error\":\"password too short\"}"
-    stored = storage.get_setting pool "admin_password_hash" ""
-    if (not stored.is_empty) and (not cur_pw.is_empty) and (not (storage.verify_password stored cur_pw))
+    stored = storage.get_admin_hash pool
+    if stored.is_empty or cur_pw.is_empty or (not (storage.verify_password stored cur_pw))
       return http.http_json 400 "{\"error\":\"current password mismatch\"}"
     storage.set_setting pool "admin_password_hash" (storage.hash_password new_pw)
     storage.delete_all_sessions pool
-    return http.http_json 200 "{\"ok\":true}"
+    new_tok = storage.create_session pool
+    return http.http_json 200 (json.obj [json.kv_bool "ok" true, json.kv "session" new_tok])
   if p == "/api/keepalive"
     return http.http_json 204 ""
   if p == "/api/overview"
@@ -343,63 +519,6 @@ def handle_request pool:SqlitePool req:HttpRequest -> HttpResponse
       if storage.set_client_account_kid pool segs[3] segs[5] kid
         return http.http_json 204 ""
       return http.http_json 404 "{\"error\":\"account not found\"}"
-  if p == "/api/client/policy" or p.starts_with "/api/client/policy/"
-    mut uname = ""
-    if p.starts_with "/api/client/policy/"
-      uname = p[19:]
-    else
-      j = json.parse req.body
-      uname = (j.get "username").as_str ?? ""
-    uid = storage.user_id_of pool uname
-    if uid < 0
-      return http.http_json 404 "{\"error\":\"unknown user\"}"
-    now = storage.current_local_now
-    allowances = storage.get_allowances pool uid
-    mut lim: i64 = -1
-    if now.weekday >= 0 and now.weekday < allowances.length
-      lim = allowances[now.weekday]
-    bonus = storage.get_bonus pool uid now.date_str
-    locked_now = storage.is_user_locked pool uid ""
-    ql_id = storage.latest_unacked_quick_lock pool uid ""
-    return http.http_json 200 (json.obj [
-      json.kv "username" uname,
-      json.kv "day" now.date_str,
-      json.kv_int "daily_allowance_minutes" lim,
-      json.kv_int "bonus_minutes" bonus,
-      json.kv_bool "locked" locked_now,
-      json.kv_int "quick_lock" ql_id
-    ])
-  if p == "/api/client/usage" and m == "POST"
-    j = json.parse req.body
-    uname = (j.get "username").as_str ?? ""
-    host = (j.get "host").as_str ?? "unknown"
-    day = (j.get "day").as_str ?? storage.current_local_now.date_str
-    mins = (j.get "active_minutes").as_i64 ?? 0
-    uid = storage.ensure_user pool uname 120 uname
-    if uid >= 0
-      storage.record_usage pool uid day host mins
-    return http.http_json 204 ""
-  if p == "/api/client/requests" and m == "POST"
-    j = json.parse req.body
-    uname = (j.get "username").as_str ?? ""
-    host = (j.get "host").as_str ?? "client"
-    mins = (j.get "requested_minutes").as_i64 ?? 15
-    reason = (j.get "reason").as_str ?? ""
-    if uname.is_empty
-      return http.http_json 400 "{\"error\":\"missing username\"}"
-    rid = storage.create_request pool uname host mins reason
-    return http.http_json 201 (json.obj [json.kv_int "id" rid])
-  if p.starts_with "/api/client/quick-lock/" and m == "POST"
-    segs = p.split "/"
-    if segs.length >= 6
-      uid = storage.user_id_of pool segs[4]
-      qlid = string.parse_i64 segs[5] -1
-      if uid >= 0 and qlid > 0
-        storage.ack_quick_lock pool uid qlid
-        return http.http_json 204 ""
-    return http.http_json 404 "{\"error\":\"quick lock not found\"}"
-  if p == "/api/client/accounts"
-    return http.http_json 200 "{\"limited\":[]}"
   if p == "/api/push" and m == "GET"
     cnt = storage.push_subscription_count pool
     return http.http_json 200 (json.obj [json.kv "public_key" "vapid-local-key", json.kv_int "subscriptions" cnt])
@@ -408,17 +527,25 @@ def handle_request pool:SqlitePool req:HttpRequest -> HttpResponse
     ep = (j.get "endpoint").as_str ?? ""
     lbl = (j.get "label").as_str ?? "Browser"
     if not ep.is_empty
-      _ = sqlite.exec pool.db "INSERT INTO push_subscriptions (endpoint, label, raw_json) VALUES (${sqlite.sql_quote ep}, ${sqlite.sql_quote lbl}, ${sqlite.sql_quote req.body}) ON CONFLICT(endpoint) DO UPDATE SET raw_json = excluded.raw_json;"
+      storage.upsert_push_subscription pool ep lbl req.body
     return http.http_json 204 ""
   if p == "/api/push/unsubscribe" and m == "POST"
     j = json.parse req.body
     ep = (j.get "endpoint").as_str ?? ""
     if not ep.is_empty
-      _ = sqlite.exec pool.db "DELETE FROM push_subscriptions WHERE endpoint = ${sqlite.sql_quote ep};"
+      storage.delete_push_subscription pool ep
     return http.http_json 204 ""
   if p == "/api/push/test" and m == "POST"
-    cnt = storage.push_subscription_count pool
-    return http.http_json 200 (json.obj [json.kv_int "delivered" cnt])
+    eps = storage.list_push_endpoints pool
+    mut delivered: i64 = 0
+    payload = "{\"title\":\"Notifications are working\",\"body\":\"You will get a notification when someone asks for more time.\"}"
+    for ep in eps
+      if ep.starts_with "http://" or ep.starts_with "https://"
+        if daemon.notify_send_webpush ep payload
+          delivered += 1
+      elif ep.starts_with "local://"
+        delivered += 1
+    return http.http_json 200 (json.obj [json.kv_int "delivered" delivered])
   if p == "/api/wifi" and m == "GET"
     en = (storage.get_setting pool "wifi_enabled" "0") == "1"
     u = storage.get_setting pool "wifi_url" "http://192.168.1.1"
@@ -466,19 +593,6 @@ def handle_request pool:SqlitePool req:HttpRequest -> HttpResponse
     pw = storage.get_setting pool "wifi_password" ""
     res = daemon.run_router_script kind code u usr pw
     return http.http_json 200 (json.obj [json.kv_bool "ok" res.ok, json.kv "value" res.value_str, json.kv "message" res.message])
-  if p.starts_with "/r/"
-    return http.http_html 200 "<!doctype html><html><body><h1>Screen time request</h1><p>Grant +15 / +30 / +45 / +60 / No</p></body></html>"
-  if p.starts_with "/act/"
-    segs = p.split "/"
-    if segs.length >= 5
-      rid = string.parse_i64 segs[2] -1
-      mins = string.parse_i64 segs[4] 0
-      if rid >= 0
-        _ = storage.resolve_request_db pool rid mins
-        return http.http_html 200 "<!doctype html><html><body><h1>Done</h1><p>Updated request $rid ($mins min)</p></body></html>"
-    return http.http_html 404 "Not found"
-  if p == "/" or p == "/screentime/login"
-    return http.http_html 200 (render_spa_html pool)
   http.http_json 404 "{\"error\":\"not found\"}"
 
 def serve_http pool:SqlitePool host:String port:i64 once:bool=false -> i64
@@ -495,14 +609,16 @@ def serve_http pool:SqlitePool host:String port:i64 once:bool=false -> i64
     raw = net.net_read cfd 65536
     if not raw.is_empty
       req = http.http_parse_request raw
-      resp = handle_request pool req
+      auth = parse_auth_headers raw
+      resp = handle_request_with_auth pool req auth
       mut extra = ""
-      if (strip_query req.path) == "/api/login" and resp.status == 200
+      sp = strip_query req.path
+      if (sp == "/api/login" or sp == "/api/password") and resp.status == 200
         rj = json.parse resp.body
         st = (rj.get "session").as_str ?? ""
         if not st.is_empty
           extra = "Set-Cookie: screentime_session=$st; Path=/; HttpOnly; SameSite=Strict\r\n"
-      elif (strip_query req.path) == "/api/logout"
+      elif sp == "/api/logout"
         extra = "Set-Cookie: screentime_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0\r\n"
       wire = format_http_with_sec resp etag extra
       _ = net.net_write cfd wire

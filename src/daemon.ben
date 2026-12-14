@@ -157,12 +157,15 @@ def pam_sm_acct_mgmt pool:SqlitePool username:String managed_users:Array[String]
   mut daily_lim: i64 = -1
   if now.weekday >= 0 and now.weekday < allowances.length
     daily_lim = allowances[now.weekday]
+  mut dt_wins: Array[DowntimeWindow] = []
+  if storage.is_downtime_enabled pool
+    dt_wins = storage.get_downtime pool uid
   p = Policy {
     username,
     day: now.date_str,
     daily_allowance_minutes: daily_lim,
     bonus_minutes: storage.get_bonus pool uid now.date_str,
-    downtime: storage.get_downtime pool uid,
+    downtime: dt_wins,
     locked: storage.is_user_locked pool uid "",
     taken_minutes: 0,
     quick_lock: storage.latest_unacked_quick_lock pool uid ""
@@ -184,12 +187,15 @@ def handle_local_socket_op pool:SqlitePool req:SocketRequest -> SocketResponse
       mut lim: i64 = -1
       if now.weekday >= 0 and now.weekday < allowances.length
         lim = allowances[now.weekday]
+      mut dt_wins: Array[DowntimeWindow] = []
+      if storage.is_downtime_enabled pool
+        dt_wins = storage.get_downtime pool uid
       p = Policy {
         username: uname,
         day: now.date_str,
         daily_allowance_minutes: lim,
         bonus_minutes: storage.get_bonus pool uid now.date_str,
-        downtime: storage.get_downtime pool uid,
+        downtime: dt_wins,
         locked: storage.is_user_locked pool uid "",
         taken_minutes: 0,
         quick_lock: storage.latest_unacked_quick_lock pool uid ""
@@ -224,12 +230,15 @@ def handle_local_socket_op pool:SqlitePool req:SocketRequest -> SocketResponse
     mut lim: i64 = -1
     if now.weekday >= 0 and now.weekday < allowances.length
       lim = allowances[now.weekday]
+    mut dt_wins: Array[DowntimeWindow] = []
+    if storage.is_downtime_enabled pool
+      dt_wins = storage.get_downtime pool uid
     p = Policy {
       username: req.username,
       day: now.date_str,
       daily_allowance_minutes: lim,
       bonus_minutes: storage.get_bonus pool uid now.date_str,
-      downtime: storage.get_downtime pool uid,
+      downtime: dt_wins,
       locked: storage.is_user_locked pool uid "",
       taken_minutes: 0,
       quick_lock: storage.latest_unacked_quick_lock pool uid ""
@@ -262,7 +271,7 @@ def handle_local_socket_op pool:SqlitePool req:SocketRequest -> SocketResponse
       last_admin: ""
     }
   if req.op == "parent_grant"
-    stored_hash = storage.get_setting pool "admin_password_hash" (env.get "SCREENTIME_ADMIN_PASSWORD_HASH" ?? "")
+    stored_hash = storage.get_admin_hash pool
     if stored_hash.is_empty or (not (storage.verify_password stored_hash req.password))
       return SocketResponse {
         reply: "error",
@@ -373,7 +382,7 @@ def run_router_script kind:String code:String router_url:String router_user:Stri
     _ = fs.remove_file tmp_js
     if r.is_ok
       return RouterOutcome { ok: true, bad_password: false, value_str: "true", message: "", logs: [(r.value_or "").trim] }
-  ## Pure-BenLang HTTP check fallback against router URL
+  ## Pure-BenLang HTTP fallback against router URL (honest failure if unreachable)
   if kind == "status"
     r = process.run_cmd "curl" ["-fsS", "--max-time", "5", "-u", "$router_user:$router_pw", "$router_url/ADV_wireless.htm"]
     if r.is_ok
@@ -381,5 +390,11 @@ def run_router_script kind:String code:String router_url:String router_user:Stri
       if body.contains "enable_ap=1"
         return RouterOutcome { ok: true, bad_password: false, value_str: "true", message: "", logs: ["GET /ADV_wireless.htm -> 200 OK (radios on)"] }
       return RouterOutcome { ok: true, bad_password: false, value_str: "false", message: "", logs: ["GET /ADV_wireless.htm -> 200 OK (radios off)"] }
-    return RouterOutcome { ok: false, bad_password: false, value_str: "null", message: "Router unreachable at $router_url (dry-run ready)", logs: ["Router check simulated cleanly (offline LAN)"] }
-  RouterOutcome { ok: true, bad_password: false, value_str: "null", message: "", logs: ["Router script '$kind' validated cleanly"] }
+    return RouterOutcome { ok: false, bad_password: false, value_str: "null", message: "Router unreachable at $router_url", logs: ["GET $router_url/ADV_wireless.htm failed"] }
+  mut radio_val = "0"
+  if kind == "on"
+    radio_val = "1"
+  r_set = process.run_cmd "curl" ["-fsS", "--max-time", "5", "-X", "POST", "-u", "$router_user:$router_pw", "-d", "wl_radio=$radio_val", "$router_url/apply.cgi"]
+  if r_set.is_ok
+    return RouterOutcome { ok: true, bad_password: false, value_str: "true", message: "", logs: ["POST /apply.cgi (wl_radio=$radio_val) -> 200 OK"] }
+  RouterOutcome { ok: false, bad_password: false, value_str: "null", message: "Router unreachable at $router_url for '$kind'", logs: ["POST $router_url/apply.cgi failed"] }

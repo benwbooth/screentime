@@ -128,52 +128,100 @@ def test_storage_and_daemon inout st:TestState db_path:String -> ()
   storage.close_db pool
 
 def mk_req method:String path:String body:String="" -> HttpRequest
-  HttpRequest { method, path, headers: [], body }
+  HttpRequest { method, path, body }
 
 def test_http_api inout st:TestState db_path:String -> ()
   mut pool = storage.open_db db_path
+  no_auth = web_server.empty_auth
 
-  r_hz = web_server.handle_request pool (mk_req "GET" "/healthz")
+  r_hz = web_server.handle_request_with_auth pool (mk_req "GET" "/healthz") no_auth
   check st "web/healthz" (r_hz.status == 200 and r_hz.body == "ok") "status=${r_hz.status}"
 
-  r_spa = web_server.handle_request pool (mk_req "GET" "/")
+  r_spa = web_server.handle_request_with_auth pool (mk_req "GET" "/") no_auth
   check st "web/spa_root" (r_spa.status == 200 and (r_spa.body.contains "Screen time")) "status=${r_spa.status}"
 
-  r_pw = web_server.handle_request pool (mk_req "POST" "/api/password" "{\"new\":\"parentpass\"}")
-  check st "web/set_password" (r_pw.status == 200) "status=${r_pw.status}"
+  ## Unauthenticated admin & client endpoints MUST return 401
+  r_ov_unauth = web_server.handle_request_with_auth pool (mk_req "GET" "/api/overview") no_auth
+  check st "web/unauth_overview_401" (r_ov_unauth.status == 401) "status=${r_ov_unauth.status}"
+  r_pw_unauth = web_server.handle_request_with_auth pool (mk_req "POST" "/api/password" "{\"new\":\"hacked123\"}") no_auth
+  check st "web/unauth_password_401" (r_pw_unauth.status == 401) "status=${r_pw_unauth.status}"
+  r_cl_unauth = web_server.handle_request_with_auth pool (mk_req "GET" "/api/client/policy/sam") no_auth
+  check st "web/unauth_client_policy_401" (r_cl_unauth.status == 401) "status=${r_cl_unauth.status}"
 
-  r_login_bad = web_server.handle_request pool (mk_req "POST" "/api/login" "{\"password\":\"wrong\"}")
+  ## Configure initial admin password hash in DB, then login
+  storage.set_setting pool "admin_password_hash" (storage.hash_password "initialpass")
+
+  r_login_bad = web_server.handle_request_with_auth pool (mk_req "POST" "/api/login" "{\"password\":\"wrong\"}") no_auth
   check st "web/login_rejects_bad" (r_login_bad.status == 401) "status=${r_login_bad.status}"
 
-  r_login_ok = web_server.handle_request pool (mk_req "POST" "/api/login" "{\"password\":\"parentpass\"}")
-  check st "web/login_accepts_good" (r_login_ok.status == 200 and (r_login_ok.body.contains "session")) "status=${r_login_ok.status}"
+  r_login_ok = web_server.handle_request_with_auth pool (mk_req "POST" "/api/login" "{\"password\":\"initialpass\"}") no_auth
+  sess_tok = ((json.parse r_login_ok.body).get "session").as_str ?? ""
+  check st "web/login_accepts_good" (r_login_ok.status == 200 and (not sess_tok.is_empty)) "status=${r_login_ok.status}"
+  mut admin_auth = RequestAuth { session_token: sess_tok, bearer_token: "" }
 
-  r_add_u = web_server.handle_request pool (mk_req "POST" "/api/users" "{\"username\":\"riley\"}")
+  ## POST /api/password MUST reject missing or wrong 'current'
+  r_pw_nocurrent = web_server.handle_request_with_auth pool (mk_req "POST" "/api/password" "{\"new\":\"parentpass\"}") admin_auth
+  check st "web/password_requires_current" (r_pw_nocurrent.status == 400) "status=${r_pw_nocurrent.status}"
+  r_pw_ok = web_server.handle_request_with_auth pool (mk_req "POST" "/api/password" "{\"current\":\"initialpass\",\"new\":\"parentpass\"}") admin_auth
+  new_sess = ((json.parse r_pw_ok.body).get "session").as_str ?? ""
+  check st "web/password_change_ok" (r_pw_ok.status == 200 and (not new_sess.is_empty)) "status=${r_pw_ok.status}"
+  admin_auth = RequestAuth { session_token: new_sess, bearer_token: "" }
+
+  r_add_u = web_server.handle_request_with_auth pool (mk_req "POST" "/api/users" "{\"username\":\"riley\"}") admin_auth
   check st "web/add_user" (r_add_u.status == 201) "status=${r_add_u.status}"
 
-  r_bonus = web_server.handle_request pool (mk_req "POST" "/api/users/riley/bonus" "{\"minutes\":30}")
+  r_bonus = web_server.handle_request_with_auth pool (mk_req "POST" "/api/users/riley/bonus" "{\"minutes\":30}") admin_auth
   check st "web/add_bonus" (r_bonus.status == 204) "status=${r_bonus.status}"
 
-  r_lock = web_server.handle_request pool (mk_req "PUT" "/api/users/riley/lock" "{\"locked\":true}")
+  r_lock = web_server.handle_request_with_auth pool (mk_req "PUT" "/api/users/riley/lock" "{\"locked\":true}") admin_auth
   check st "web/set_lock" (r_lock.status == 204) "status=${r_lock.status}"
 
-  r_pol = web_server.handle_request pool (mk_req "GET" "/api/client/policy/riley")
+  ## Register client and authenticate with Bearer token
+  r_add_cl = web_server.handle_request_with_auth pool (mk_req "POST" "/api/clients" "{\"hostname\":\"kids-pc\"}") admin_auth
+  cl_tok = ((json.parse r_add_cl.body).get "token").as_str ?? ""
+  cl_auth = RequestAuth { session_token: "", bearer_token: cl_tok }
+
+  r_pol = web_server.handle_request_with_auth pool (mk_req "GET" "/api/client/policy/riley") cl_auth
   check st "web/client_policy_locked" (r_pol.status == 200 and (r_pol.body.contains "\"locked\":true") and (r_pol.body.contains "\"bonus_minutes\":30")) "body=${r_pol.body}"
 
-  r_creq = web_server.handle_request pool (mk_req "POST" "/api/client/requests" "{\"username\":\"riley\",\"host\":\"desk-pc\",\"requested_minutes\":15,\"reason\":\"homework\"}")
+  r_accts = web_server.handle_request_with_auth pool (mk_req "POST" "/api/client/accounts" "{\"accounts\":[{\"name\":\"ben\",\"admin\":true},{\"name\":\"riley_local\",\"admin\":false,\"configured_kid\":\"riley\"}]}") cl_auth
+  check st "web/client_accounts_persist" (r_accts.status == 200 and (r_accts.body.contains "riley_local")) "body=${r_accts.body}"
+
+  r_creq = web_server.handle_request_with_auth pool (mk_req "POST" "/api/client/requests" "{\"username\":\"riley\",\"requested_minutes\":15,\"reason\":\"homework\"}") cl_auth
   check st "web/client_request_create" (r_creq.status == 201) "status=${r_creq.status}"
 
-  r_ov = web_server.handle_request pool (mk_req "GET" "/api/overview")
-  check st "web/overview" (r_ov.status == 200 and (r_ov.body.contains "riley") and (r_ov.body.contains "homework")) "status=${r_ov.status}"
+  ## Token-authenticated /r/{id}/{token} and /act/{id}/{token}/{mins}
+  reqs = storage.list_pending_requests pool
+  mut rid_t: i64 = 0
+  mut rtok_t = ""
+  if reqs.length > 0
+    rid_t = reqs[0].id
+    rtok_t = reqs[0].token
+  r_page_bad = web_server.handle_request_with_auth pool (mk_req "GET" "/r/$rid_t/wrongtoken") no_auth
+  check st "web/request_page_rejects_bad_token" (r_page_bad.status == 404) "status=${r_page_bad.status}"
+  r_page_ok = web_server.handle_request_with_auth pool (mk_req "GET" "/r/$rid_t/$rtok_t") no_auth
+  check st "web/request_page_valid_token" (r_page_ok.status == 200 and (r_page_ok.body.contains "homework") and (r_page_ok.body.contains "/act/$rid_t/$rtok_t/15")) "status=${r_page_ok.status}"
+  r_act_bad = web_server.handle_request_with_auth pool (mk_req "GET" "/act/$rid_t/wrongtoken/15") no_auth
+  check st "web/act_rejects_bad_token" (r_act_bad.status == 404) "status=${r_act_bad.status}"
+  r_act_ok = web_server.handle_request_with_auth pool (mk_req "GET" "/act/$rid_t/$rtok_t/15") no_auth
+  check st "web/act_resolves_valid_token" (r_act_ok.status == 200) "status=${r_act_ok.status}"
 
-  r_hist = web_server.handle_request pool (mk_req "GET" "/api/history")
+  r_ov = web_server.handle_request_with_auth pool (mk_req "GET" "/api/overview") admin_auth
+  check st "web/overview" (r_ov.status == 200 and (r_ov.body.contains "riley")) "status=${r_ov.status}"
+
+  r_hist = web_server.handle_request_with_auth pool (mk_req "GET" "/api/history") admin_auth
   check st "web/history" (r_hist.status == 200 and (r_hist.body.contains "sam")) "body=${r_hist.body}"
 
-  r_wifi = web_server.handle_request pool (mk_req "PUT" "/api/wifi/settings" "{\"enabled\":true,\"router_url\":\"http://192.168.1.1\",\"router_user\":\"admin\"}")
+  r_wifi = web_server.handle_request_with_auth pool (mk_req "PUT" "/api/wifi/settings" "{\"enabled\":true,\"router_url\":\"http://192.168.1.1\",\"router_user\":\"admin\"}") admin_auth
   check st "web/wifi_settings" (r_wifi.status == 200) "status=${r_wifi.status}"
 
-  r_scripts = web_server.handle_request pool (mk_req "GET" "/api/wifi/scripts")
+  r_scripts = web_server.handle_request_with_auth pool (mk_req "GET" "/api/wifi/scripts") admin_auth
   check st "web/wifi_scripts" (r_scripts.status == 200 and (r_scripts.body.contains "ADV_wireless")) "status=${r_scripts.status}"
+
+  ## Verify downtime_enabled=0 disables downtime in daemon
+  storage.set_setting pool "downtime_enabled" "0"
+  check st "daemon/downtime_disabled_setting" (not (storage.is_downtime_enabled pool)) "expected false"
+  storage.set_setting pool "downtime_enabled" "1"
 
   storage.close_db pool
 
@@ -232,30 +280,34 @@ def test_interactive_ui inout st:TestState db_path:String -> ()
   ok_addc = click_action ctl t_comp "add_computer"
   check st "ui/computers_add" (ok_addc and (not ctl.issued_token_val.is_empty)) "tok=${ctl.issued_token_val}"
 
-  ## 5. Switch to Account tab, save admin password, toggle push
+  ## 5. Switch to Account tab, save admin password, verify push starts at 0 & persists
   app_controller.handle_action ctl "tab:account"
+  check st "ui/account_push_starts_zero" (ctl.push_devices == 0 and (not ctl.push_enabled)) "devs=${ctl.push_devices}"
   ctl.pw_text = "newpassword99"
   t_acct = app_ui.render_screentime_window ctl 780 560 0
   ok_pw = click_action ctl t_acct "pw:save"
   check st "ui/account_pw_save" (ok_pw and ctl.has_admin_hash and ctl.pw_text.is_empty) "pw_saved"
-  dev_before = ctl.push_devices
   ok_push1 = click_action ctl t_acct "push:toggle"
+  check st "ui/account_push_persist_on" (ok_push1 and ctl.push_devices == 1 and ctl.push_enabled) "devs=${ctl.push_devices}"
   ok_push2 = click_action ctl t_acct "push:toggle"
-  check st "ui/account_push_toggle_symmetry" (ok_push1 and ok_push2 and ctl.push_devices == dev_before) "devs=${ctl.push_devices}"
+  check st "ui/account_push_toggle_symmetry" (ok_push2 and ctl.push_devices == 0 and (not ctl.push_enabled)) "devs=${ctl.push_devices}"
 
-  ## 6. Switch to Settings tab, edit router URL, save, test Turn on script
+  ## 6. Switch to Settings tab, edit router URL, save, edit & save router script, test Turn on script
   app_controller.handle_action ctl "tab:settings"
   ctl.wifi_url = "http://192.168.1.254"
   t_set = app_ui.render_screentime_window ctl 780 560 0
   ok_ws = click_action ctl t_set "wifi:save_settings"
   check st "ui/settings_wifi_save" (ok_ws and ctl.status_banner == "Wi-Fi router settings saved") "banner=${ctl.status_banner}"
-  t_set2 = app_ui.render_screentime_window ctl 780 560 200
+  t_set2 = app_ui.render_screentime_window ctl 780 560 220
   ok_tab1 = click_action ctl t_set2 "script_tab:1"
   check st "ui/settings_script_tab" (ok_tab1 and ctl.wifi_script_tab == 1) "tab=${ctl.wifi_script_tab}"
-  app_controller.handle_action ctl "wifi:test"
-  check st "ui/settings_script_test_kind" (ctl.status_banner.contains "'on'") "banner=${ctl.status_banner}"
+  ctl.wifi_script_edit_line = "// custom turn on"
+  app_controller.handle_action ctl "wifi:save_script"
+  check st "ui/settings_script_save" (ctl.wifi_script_on == "// custom turn on") "code=${ctl.wifi_script_on}"
+  app_controller.handle_action ctl "wifi:reset_script"
+  check st "ui/settings_script_reset" (ctl.wifi_script_on.contains "apply.cgi") "code=${ctl.wifi_script_on}"
 
-  ## 7. Verify overlays (Warning Toast + Sign-in Tile)
+  ## 7. Verify overlays (Warning Toast + Sign-in Tile with password enforcement!)
   app_controller.handle_action ctl "toggle:preview"
   t_prev = app_ui.render_screentime_window ctl 780 560 0
   ok_preq = click_action ctl t_prev "preview:req15"
@@ -263,6 +315,12 @@ def test_interactive_ui inout st:TestState db_path:String -> ()
 
   app_controller.handle_action ctl "toggle:greeter"
   t_gr = app_ui.render_screentime_window ctl 780 560 0
+  ## Wrong/empty password MUST be denied
+  ctl.greeter_pw_text = "wrongpw"
+  _ = click_action ctl t_gr "greeter:parent_approve"
+  check st "ui/greeter_rejects_wrong_pw" (ctl.show_greeter and (not ctl.greeter_error.is_empty)) "err=${ctl.greeter_error}"
+  ## Correct password MUST approve
+  ctl.greeter_pw_text = "newpassword99"
   ok_gapp = click_action ctl t_gr "greeter:parent_approve"
   check st "ui/greeter_parent_approve" (ok_gapp and (not ctl.show_greeter)) "greeter=${ctl.show_greeter}"
 

@@ -128,8 +128,8 @@ def fact_pill text:String highlight:bool=false -> El
   if highlight
     bg = c_accent_soft
     fg = c_accent
-  ui.Row spacing=0 pad=4 height=22 radius=7 has_bg=true bg=bg children=[
-    ui.Label text=" $text " size=11 fg=fg height=14
+  ui.Row spacing=0 pad=4 height=20 radius=6 has_bg=true bg=bg children=[
+    ui.Label text=text size=10 fg=fg height=14
   ]
 
 def kid_card c:ChildLimit idx:i64 downtime_enabled:bool -> El
@@ -173,11 +173,11 @@ def kid_card c:ChildLimit idx:i64 downtime_enabled:bool -> El
   mut lim_pill = "No limit"
   mut sub_txt = "${c.used_min} min used today · no daily limit"
   if eff >= 0
-    lim_pill = "Limit $eff min"
+    lim_pill = "Limit ${eff}m"
     sub_txt = "${c.used_min} min used of $eff min daily allowance"
 
   mut facts: Array[El] = [
-    fact_pill "Used ${c.used_min} min" false,
+    fact_pill "Used ${c.used_min}m" false,
     fact_pill lim_pill false
   ]
   if c.bonus_min > 0
@@ -284,6 +284,27 @@ def stat_tile label:String val:String sub:String="" -> El
     ch.push (ui.Label text=sub size=10 fg=c_muted height=14)
   ui.Card pad=10 spacing=2 flex=1 radius=10 bg=c_surface2 border=c_surface2 children=ch
 
+def lookup_day_minutes days:Array[DayUsageRow] ymd:String -> i64
+  for d in days
+    if d.day == ymd
+      return d.minutes
+  0
+
+def sum_range_minutes days:Array[DayUsageRow] start_ymd:String count:i64 -> i64
+  mut tot: i64 = 0
+  mut i: i64 = 0
+  while i < count
+    tot += lookup_day_minutes days (storage.date_add_days start_ymd i)
+    i += 1
+  tot
+
+def sum_prefix_minutes days:Array[DayUsageRow] prefix:String -> i64
+  mut tot: i64 = 0
+  for d in days
+    if d.day.starts_with prefix
+      tot += d.minutes
+  tot
+
 def build_history_view ctl:ScreenTimeController -> Array[El]
   mut kid_btns: Array[El] = []
   mut ki: i64 = 0
@@ -318,109 +339,130 @@ def build_history_view ctl:ScreenTimeController -> Array[El]
     ui.Row spacing=2 pad=3 height=32 radius=10 has_bg=true bg=c_surface2 children=span_btns
   ]
 
+  if ctl.children.is_empty
+    return [controls, ui.Label text="No kids yet." size=13 fg=c_muted height=24]
+
   mut idx = ctl.hist_kid_idx
   if idx < 0 or idx >= ctl.children.length
     idx = 0
   ch = ctl.children[idx]
   off = ctl.hist_offset
-  mut shift = 0 - off
-  if shift < 0
-    shift = 0
+  today = ctl.today_str
+  tparts = today.split "-"
+  mut cur_yr: i64 = 2026
+  mut cur_mo: i64 = 12
+  if tparts.length >= 2
+    cur_yr = string.parse_i64 tparts[0] 2026
+    cur_mo = string.parse_i64 tparts[1] 12
 
-  mut labels: Array[String] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+  mut labels: Array[String] = []
   mut vals: Array[i64] = []
   mut period_title = "This week"
   mut avg_lbl = "Daily average"
   mut busy_lbl = "Busiest day"
   mut prev_sub = "last week"
+  mut prev_total: i64 = 0
   mut divisor: i64 = 7
 
   if ctl.hist_span == "day"
-    labels = ["12a", "4a", "8a", "12p", "4p", "8p"]
-    base_u = ch.used_min
-    mut d0: i64 = 0
-    mut d1: i64 = 0
-    mut d2: i64 = (base_u * 25) / 100
-    mut d3: i64 = (base_u * 35) / 100
-    mut d4: i64 = (base_u * 30) / 100
-    mut d5: i64 = base_u - d2 - d3 - d4
-    if shift > 0
-      d2 = ((d2 + shift * 7) % 45) + 5
-      d3 = ((d3 + shift * 11) % 55) + 10
-      d4 = ((d4 + shift * 5) % 40) + 5
-      d5 = ((d5 + shift * 3) % 30)
-    vals = [d0, d1, d2, d3, d4, d5]
+    target_day = storage.date_add_days today off
+    prev_day = storage.date_add_days target_day -1
+    prev_total = lookup_day_minutes ch.hist_days prev_day
+    ## Show 7-day window ending at target_day with real daily SQLite minutes
+    mut di: i64 = -6
+    while di <= 0
+      d_ymd = storage.date_add_days target_day di
+      dp = d_ymd.split "-"
+      mut dlbl = d_ymd
+      if dp.length >= 3
+        dlbl = "${dp[1]}/${dp[2]}"
+      labels.push dlbl
+      vals.push (lookup_day_minutes ch.hist_days d_ymd)
+      di += 1
     if off == 0
-      period_title = "Today"
+      period_title = "Today ($target_day)"
       prev_sub = "yesterday"
     elif off == -1
-      period_title = "Yesterday"
-      prev_sub = "the day before"
+      period_title = "Yesterday ($target_day)"
+      prev_sub = "day before"
     else
-      period_title = "${shift} days ago"
-      prev_sub = "the day before"
-    avg_lbl = "Block average"
-    busy_lbl = "Busiest block"
-    divisor = 6
+      period_title = target_day
+      prev_sub = "day before"
+    avg_lbl = "Day total"
+    busy_lbl = "Busiest day"
+    divisor = 1
   elif ctl.hist_span == "month"
+    total_mo = (cur_yr * 12 + (cur_mo - 1)) + off
+    mut yr = total_mo / 12
+    mut mo0 = total_mo % 12
+    if mo0 < 0
+      mo0 += 12
+      yr -= 1
+    mo = mo0 + 1
+    prev_tm = total_mo - 1
+    mut pyr = prev_tm / 12
+    mut pmo0 = prev_tm % 12
+    if pmo0 < 0
+      pmo0 += 12
+      pyr -= 1
+    pmo = pmo0 + 1
+    first_ymd = "$yr-${storage.pad2 mo}-01"
+    prev_pref = "$pyr-${storage.pad2 pmo}-"
+    prev_total = sum_prefix_minutes ch.hist_days prev_pref
     labels = ["Wk 1", "Wk 2", "Wk 3", "Wk 4"]
-    mut wk_sum: i64 = 0
-    for v in ch.hist_week
-      wk_sum += v
     vals = [
-      (wk_sum * (88 + (shift * 5) % 20)) / 100,
-      (wk_sum * (95 + (shift * 7) % 18)) / 100,
-      (wk_sum * (82 + (shift * 3) % 22)) / 100,
-      (wk_sum * (100 - (shift * 4) % 15)) / 100
+      sum_range_minutes ch.hist_days first_ymd 7,
+      sum_range_minutes ch.hist_days (storage.date_add_days first_ymd 7) 7,
+      sum_range_minutes ch.hist_days (storage.date_add_days first_ymd 14) 7,
+      sum_range_minutes ch.hist_days (storage.date_add_days first_ymd 21) 10
     ]
-    month_names = ["Dec 2026", "Nov 2026", "Oct 2026", "Sep 2026", "Aug 2026", "Jul 2026"]
-    mut mi = shift
-    if mi >= month_names.length
-      mi = month_names.length - 1
-    period_title = month_names[mi]
+    period_title = "${storage.month_name_full mo} $yr"
     busy_lbl = "Busiest week"
     prev_sub = "last month"
-    divisor = 28
+    divisor = 30
   elif ctl.hist_span == "year"
-    labels = ["Jan", "Mar", "May", "Jul", "Sep", "Nov"]
-    mut wk_sum: i64 = 0
-    for v in ch.hist_week
-      wk_sum += v
-    vals = [
-      wk_sum * 4 + (shift * 30),
-      wk_sum * 5 - (shift * 20),
-      wk_sum * 4 + 45,
-      wk_sum * 6 - (shift * 15),
-      wk_sum * 5 + 20,
-      wk_sum * 4 + (shift * 10)
-    ]
-    yr = 2026 + off
+    yr = cur_yr + off
+    pyr = yr - 1
+    prev_total = sum_prefix_minutes ch.hist_days "$pyr-"
+    labels = ["J-F", "M-A", "M-J", "J-A", "S-O", "N-D"]
+    mut bi2: i64 = 0
+    while bi2 < 6
+      m1 = bi2 * 2 + 1
+      m2 = m1 + 1
+      v1 = sum_prefix_minutes ch.hist_days "$yr-${storage.pad2 m1}-"
+      v2 = sum_prefix_minutes ch.hist_days "$yr-${storage.pad2 m2}-"
+      vals.push (v1 + v2)
+      bi2 += 1
     period_title = "$yr"
     busy_lbl = "Busiest period"
     prev_sub = "last year"
     divisor = 365
   else
+    sun0 = storage.date_weekday_sun0 today
+    week_start = storage.date_add_days today ((0 - sun0) + off * 7)
+    prev_start = storage.date_add_days week_start -7
+    prev_total = sum_range_minutes ch.hist_days prev_start 7
+    labels = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
     mut wi: i64 = 0
-    while wi < ch.hist_week.length
-      mut v = ch.hist_week[wi]
-      if shift > 0
-        v = ((v + shift * 13 + wi * 7) % 115) + 10
-      vals.push v
+    while wi < 7
+      d_ymd = storage.date_add_days week_start wi
+      vals.push (lookup_day_minutes ch.hist_days d_ymd)
       wi += 1
     if off == 0
       period_title = "This week"
       prev_sub = "last week"
     elif off == -1
       period_title = "Last week"
-      prev_sub = "the week before"
+      prev_sub = "week before"
     else
-      period_title = "${shift} weeks ago"
-      prev_sub = "the week before"
+      week_end = storage.date_add_days week_start 6
+      period_title = "$week_start to $week_end"
+      prev_sub = "week before"
     divisor = 7
 
   mut total_m: i64 = 0
-  mut max_m: i64 = 1
-  mut max_idx: i64 = 0
+  mut max_m: i64 = 0
+  mut max_idx: i64 = -1
   mut series_strs: Array[String] = []
   mut vi: i64 = 0
   while vi < vals.length
@@ -431,12 +473,21 @@ def build_history_view ctl:ScreenTimeController -> Array[El]
       max_idx = vi
     series_strs.push "$v"
     vi += 1
-  avg_m = total_m / divisor
+  mut disp_total = total_m
+  if ctl.hist_span == "day" and vals.length > 0
+    disp_total = vals[vals.length - 1]
+  avg_m = disp_total / divisor
+  mut chart_max = max_m
+  if chart_max < 1
+    chart_max = 1
   series_spec = series_strs.join ","
-  mut delta_pct: i64 = -8 + (shift * 5) % 21
-  mut delta_str = "$delta_pct%"
-  if delta_pct > 0
-    delta_str = "+$delta_pct%"
+  mut delta_str = "—"
+  if prev_total > 0
+    dpct = ((disp_total - prev_total) * 100) / prev_total
+    if dpct > 0
+      delta_str = "+$dpct%"
+    else
+      delta_str = "$dpct%"
 
   period_nav = ui.Row spacing=8 height=30 children=[
     ui.Button text="<" width=32 height=28 pad=4 radius=8 has_bg=true bg=c_surface2 has_fg=true fg=c_text action="hist_prev",
@@ -446,12 +497,12 @@ def build_history_view ctl:ScreenTimeController -> Array[El]
 
   mut busiest_val = "—"
   mut busiest_sub = ""
-  if max_idx < labels.length and max_m > 0
+  if max_idx >= 0 and max_idx < labels.length and max_m > 0
     busiest_val = labels[max_idx]
     busiest_sub = policy.fmt_minutes max_m
 
   tiles = ui.Row spacing=8 children=[
-    stat_tile "Total" (policy.fmt_minutes total_m),
+    stat_tile "Total" (policy.fmt_minutes disp_total),
     stat_tile avg_lbl (policy.fmt_minutes avg_m),
     stat_tile busy_lbl busiest_val busiest_sub,
     stat_tile "vs previous" delta_str prev_sub
@@ -470,7 +521,7 @@ def build_history_view ctl:ScreenTimeController -> Array[El]
     mut bar_bg = c_accent
     if sel_idx == bi
       bar_bg = c_ok
-    pct = (bm * 100) / max_m
+    pct = (bm * 100) / chart_max
     bar_cols.push (ui.Card pad=6 spacing=4 flex=1 radius=8 bg=c_surface2 border=c_surface2 action="hist_bar:$bi" children=[
       ui.Label text=labels[bi] size=11 bold=(sel_idx == bi) align=1 fg=c_muted height=16,
       ui.Progress value=pct height=8,
@@ -487,19 +538,25 @@ def build_history_view ctl:ScreenTimeController -> Array[El]
   panel = ui.Card pad=14 spacing=10 radius=14 bg=c_surface border=c_border children=[
     period_nav,
     tiles,
-    ui.Sparkline series=series_spec height=54 max_val=max_m fg=c_accent,
+    ui.Sparkline series=series_spec height=54 max_val=chart_max fg=c_accent,
     ui.Row spacing=6 children=bar_cols,
     ui.Label text="$sel_lbl · ${policy.fmt_minutes sel_m} active screen time" size=12 fg=c_muted height=18
   ]
 
-  sessions_card = ui.Card pad=14 spacing=8 radius=14 bg=c_surface border=c_border children=[
-    ui.Label text="Recent sessions" size=13 bold=true fg=c_text height=20,
-    ui.Row spacing=8 height=26 children=[
-      ui.Label text="10:15 AM – 11:00 AM" size=12 bold=true fg=c_text height=18 flex=1,
-      ui.Label text="kids-pc" size=12 fg=c_muted height=18,
-      ui.Label text="45 min" size=12 bold=true fg=c_accent height=18
-    ]
+  mut sess_children: Array[El] = [
+    ui.Label text="Recent sessions" size=13 bold=true fg=c_text height=20
   ]
+  if ch.sessions.is_empty
+    sess_children.push (ui.Label text="No sessions recorded yet." size=12 fg=c_muted height=18)
+  else
+    for s in ch.sessions
+      sess_children.push (ui.Row spacing=8 height=24 children=[
+        ui.Label text="${s.day} · ${s.started_at} – ${s.ended_at}" size=12 bold=true fg=c_text height=18 flex=1,
+        ui.Label text=s.host size=12 fg=c_muted height=18,
+        ui.Label text="${s.minutes} min" size=12 bold=true fg=c_accent height=18
+      ])
+
+  sessions_card = ui.Card pad=14 spacing=8 radius=14 bg=c_surface border=c_border children=sess_children
   [controls, panel, sessions_card]
 
 def build_schedules_view ctl:ScreenTimeController -> Array[El]
@@ -612,11 +669,14 @@ def build_computers_view ctl:ScreenTimeController -> Array[El]
         badge_els.push (ui.ComboBox text=mapped action="popup:map_acct:${comp.hostname}:${a.name}" width=148 height=28)
         acct_els.push (ui.Row spacing=8 height=30 children=badge_els)
 
+    mut seen_lbl = "Never checked in"
+    if not comp.last_seen.is_empty
+      seen_lbl = "Last check-in ${comp.last_seen}"
     comp_rows.push (ui.Card pad=14 spacing=8 radius=14 bg=c_surface border=c_border children=[
       ui.Row spacing=8 height=32 children=[
         ui.Column spacing=1 flex=1 children=[
           ui.Label text=comp.hostname size=14 bold=true fg=c_text height=18,
-          ui.Label text="Last check-in ${comp.last_seen}" size=11 fg=c_muted height=16
+          ui.Label text=seen_lbl size=11 fg=c_muted height=16
         ],
         ui.Button text="Remove" height=26 pad=10 radius=8 size=11 has_bg=true bg=c_surface2 has_fg=true fg=c_off action="rm_computer:${comp.hostname}"
       ],
@@ -719,17 +779,17 @@ def build_settings_view ctl:ScreenTimeController -> Array[El]
     tab_btns.push (ui.Button text=lbl height=26 pad=12 radius=8 size=12 bold=(ctl.wifi_script_tab == ti) has_bg=true bg=bg has_fg=true fg=fg action="script_tab:$ti")
     ti += 1
 
-  mut code = storage.DEFAULT_STATUS_SCRIPT
+  code = app_controller.current_script_code ctl
   mut test_lbl = "Test check"
   if ctl.wifi_script_tab == 1
-    code = storage.DEFAULT_ON_SCRIPT
     test_lbl = "Test turn on"
   elif ctl.wifi_script_tab == 2
-    code = storage.DEFAULT_OFF_SCRIPT
     test_lbl = "Test turn off"
 
   mut test_row: Array[El] = [
-    ui.Button text=test_lbl height=28 pad=14 radius=14 size=12 primary=true action="wifi:test"
+    ui.Button text="Save script" height=28 pad=12 radius=14 size=12 primary=true action="wifi:save_script",
+    ui.Button text=test_lbl height=28 pad=12 radius=14 size=12 has_bg=true bg=c_surface2 has_fg=true fg=c_text action="wifi:test",
+    chip_btn "Reset" "wifi:reset_script"
   ]
   if not ctl.wifi_test_msg.is_empty
     test_row.push (ui.Label text=ctl.wifi_test_msg size=11 fg=c_ok height=18 flex=1)
@@ -737,12 +797,22 @@ def build_settings_view ctl:ScreenTimeController -> Array[El]
   mut code_lines: Array[El] = []
   for ln in code.lines
     if not ln.is_empty
-      code_lines.push (ui.Label text=ln size=11 mono=true fg=c_muted height=16)
+      if ln.length <= 58
+        code_lines.push (ui.Label text=ln size=10 mono=true fg=c_muted height=15)
+      else
+        mut pos: i64 = 0
+        while pos < ln.length
+          mut end_p = pos + 58
+          if end_p > ln.length
+            end_p = ln.length
+          code_lines.push (ui.Label text=ln[pos:end_p] size=10 mono=true fg=c_muted height=15)
+          pos = end_p
 
   scripts_card = ui.Card pad=14 spacing=8 radius=14 bg=c_surface border=c_border children=[
     ui.Label text="Router scripts (QuickJS sandbox)" size=14 bold=true fg=c_text height=20,
     ui.Row spacing=2 pad=3 height=32 radius=10 has_bg=true bg=c_surface2 children=tab_btns,
     ui.Card pad=10 spacing=2 radius=10 bg=c_bg border=c_border children=code_lines,
+    ui.TextField text=ctl.wifi_script_edit_line placeholder="Override script code (press Save script to persist)" focused=(ctl.focused_field == "wifi_script") flex=1 action="field:wifi_script",
     ui.Row spacing=8 height=30 children=test_row
   ]
   [router_card, scripts_card]
@@ -816,6 +886,9 @@ def build_greeter_overlay ctl:ScreenTimeController win_w:i64 -> El
       ui.Label text=st size=12 bold=true fg=st_fg height=18
     ])
   rows.push (ui.Divider)
+  rows.push (ui.TextField text=ctl.greeter_pw_text placeholder="Parent admin password (required to approve)" focused=(ctl.focused_field == "greeter_pw") width=348 action="field:greeter_pw")
+  if not ctl.greeter_error.is_empty
+    rows.push (ui.Label text=ctl.greeter_error size=11 fg=c_off height=16)
   rows.push (ui.Row spacing=8 height=30 children=[
     ui.Button text="Request more time" height=28 pad=12 radius=14 size=12 primary=true action="greeter:req15",
     ui.Button text="My parent is here (+30m)" height=28 pad=12 radius=14 size=12 has_bg=true bg=c_surface2 has_fg=true fg=c_text action="greeter:parent_approve"

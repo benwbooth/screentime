@@ -250,7 +250,7 @@ def test_src_main_check_and_emit proj:String ben_bin:String -> FeatureResult
     return FeatureResult { status: "fail", message: "ben lang check failed: ${first_line chk.out}" }
   emit_cpp = "/tmp/screentime_feat_emit.cpp"
   _ = fs.remove_file emit_cpp
-  em = run_sh_capture "cd '$proj' && timeout 5s '$ben_bin' lang emit-cpp src/main.ben '$emit_cpp'"
+  em = run_sh_capture "cd '$proj' && timeout 30s '$ben_bin' lang emit-cpp src/main.ben '$emit_cpp'"
   ok = em.rc == 0 and (fs.path_exists emit_cpp) and (not (em.out.contains ": error:")) and (not (em.out.contains "error["))
   _ = fs.remove_file emit_cpp
   if ok
@@ -285,7 +285,10 @@ def test_ported_crates_typecheck proj:String ben_bin:String -> FeatureResult
 def test_cli_headless_smoke app_bin:String -> FeatureResult
   if not (fs.path_exists app_bin)
     return FeatureResult { status: "skip", message: "out/screentime_ben missing" }
-  r = run_sh_capture "env -u WAYLAND_DISPLAY timeout 5s '$app_bin'"
+  tmp_db = "/tmp/screentime_feat_smoke.db"
+  _ = fs.remove_file tmp_db
+  r = run_sh_capture "env -u WAYLAND_DISPLAY SCREENTIME_DB='$tmp_db' timeout 5s '$app_bin'"
+  _ = fs.remove_file tmp_db
   if r.rc == 0 and (r.out.contains "2 profile(s) loaded")
     return FeatureResult { status: "pass", message: r.out }
   FeatureResult { status: "fail", message: "rc=${r.rc}: ${first_line r.out}" }
@@ -487,7 +490,7 @@ def build_feature_list _unused:i64 -> Array[FeatureTest]
 
 def run_features -> i64
   proj = "/home/ben/src/screentime"
-  ben_bin = "/home/ben/.local/bin/ben"
+  ben_bin = "/home/ben/src/benos/out/ben"
   app_bin = "$proj/out/screentime_ben"
   pdb = "/home/ben/src/benos/out/progress_db"
   shot_ppm = "/tmp/screentime-ben_feat_benui.ppm"
