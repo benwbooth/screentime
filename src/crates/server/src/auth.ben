@@ -79,6 +79,13 @@ def test_password_round_trip -> ()
   assert (verify_password h "hunter2")
   assert (not (verify_password h "hunter3"))
   assert (not (verify_password "not a hash" "hunter2"))
+  ## RFC 9106 / libargon2 reference vectors (m=19456, p=1, t=1 and t=2)
+  ref_t1 = "\$argon2id\$v=19\$m=19456,t=1,p=1\$MDEyMzQ1Njc4OWFiY2RlZg\$RcbQ6QrFQQh387GyHLTUwU9Q0h3duz6+qu3mUQ/mnTU"
+  ref_t2 = "\$argon2id\$v=19\$m=19456,t=2,p=1\$MDEyMzQ1Njc4OWFiY2RlZg\$nUxirfVK2I/vOT6f2ly2wSgjwZ1oqwTLCmrcpDyjicA"
+  assert (verify_password ref_t1 "hunter2")
+  assert (not (verify_password ref_t1 "hunter3"))
+  assert (verify_password ref_t2 "hunter2")
+  assert (not (verify_password ref_t2 "hunter3"))
 
 test "password_round_trip"
   test_password_round_trip
