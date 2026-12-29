@@ -1,6 +1,7 @@
 ## Auto-ported from client_api.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
 import string
 import datetime
+import json
 import log
 import axum
 import db
@@ -16,6 +17,7 @@ from screentime_common import Policy
 from screentime_common import TimeRequest
 from screentime_common import UsageReport
 from axum import AxumPath
+from axum import Response
 from axum import State
 from axum import StatusCode
 from axum import get
@@ -64,13 +66,19 @@ def check_username name:String -> AppResult[()]
   else
     Err (AppError.BadRequest "invalid username")
 
-def policy _arg0:State[AppState] client:Client _arg2:axum.AxumPath[String] -> AppResult[axum.Json[Policy]]
+def _json_response body:String -> Response
+  mut resp = axum.response_text body StatusCode.OK.code
+  resp.headers.insert "content-type" (axum.HeaderValue.from_static "application/json; charset=utf-8")
+  resp
+
+def policy _arg0:State[AppState] client:Client _arg2:axum.AxumPath[String] -> AppResult[Response]
   mut s = _arg0.inner
   mut username = _arg2.inner
   (check_username username)?
   user = (db.ensure_user s.db username s.config.default_allowance_minutes)?
   today = datetime.Local.now.date_naive
-  Ok (axum.Json ((db.policy_for s.db user username client.hostname today)?))
+  p = (db.policy_for s.db user username client.hostname today)?
+  Ok (_json_response p.to_json)
 
 ## The computer has locked the kid's sessions for a quick lock (or found none to lock).
 def ack_quick_lock _arg0:State[AppState] client:Client _arg2:axum.AxumPath[(String, i64)] -> AppResult[StatusCode]
@@ -84,9 +92,33 @@ def ack_quick_lock _arg0:State[AppState] client:Client _arg2:axum.AxumPath[(Stri
   log.info ("user=$username host=${client.hostname} id=$id " + "quick lock done")
   Ok StatusCode.NO_CONTENT
 
-def usage _arg0:State[AppState] client:Client _arg2:axum.Json[UsageReport] -> AppResult[StatusCode]
+def _parse_usage_json raw_body:String -> AppResult[UsageReport]
+  parsed = match json.try_parse raw_body
+    Ok(v) -> v
+    Err(_) -> return Err (AppError.BadRequest "invalid usage json")
+  username = match parsed["username"].as_str
+    Some(sv) -> sv
+    None -> return Err (AppError.BadRequest "missing username")
+  host = parsed["host"].as_str ?? ""
+  day_s = match parsed["day"].as_str
+    Some(sv) -> sv
+    None -> return Err (AppError.BadRequest "missing day")
+  day = match datetime.serde_naive_date_from_str day_s
+    Ok(dv) -> dv
+    Err(_) -> return Err (AppError.BadRequest "invalid day")
+  active_i = match parsed["active_minutes"].as_i64
+    Some(iv) -> iv
+    None -> return Err (AppError.BadRequest "missing active_minutes")
+  if active_i < 0
+    return Err (AppError.BadRequest "negative active_minutes")
+  bonus_i = parsed["local_bonus_minutes"].as_i64 ?? 0
+  if bonus_i < 0
+    return Err (AppError.BadRequest "negative local_bonus_minutes")
+  Ok (UsageReport { username: username, host: host, day: day, active_minutes: trunc_u32 active_i, local_bonus_minutes: trunc_u32 bonus_i })
+
+def usage _arg0:State[AppState] client:Client raw_body:String -> AppResult[StatusCode]
   mut s = _arg0.inner
-  mut report = _arg2.inner
+  mut report = (_parse_usage_json raw_body)?
   (check_username report.username)?
   if report.active_minutes > (24 * 60)
     return Err (AppError.BadRequest "more minutes than a day has")
@@ -130,7 +162,7 @@ def request_time _arg0:State[AppState] client:Client _arg2:axum.Json[TimeRequest
   Ok StatusCode.CREATED
 
 ## The computer reports its local accounts; the reply says which are limited and as which kid.
-def accounts _arg0:State[AppState] client:Client _arg2:axum.Json[AccountsReport] -> AppResult[axum.Json[AccountsReply]]
+def accounts _arg0:State[AppState] client:Client _arg2:axum.Json[AccountsReport] -> AppResult[Response]
   mut s = _arg0.inner
   mut report = _arg2.inner
   if report.accounts.length > 500
@@ -142,7 +174,9 @@ def accounts _arg0:State[AppState] client:Client _arg2:axum.Json[AccountsReport]
       kid = _ifb8
       (check_username kid)?
   limited = (db.report_accounts s.db client.id report.accounts s.config.default_allowance_minutes)?
-  Ok (axum.Json (AccountsReply { limited: limited, parent_pin_hash: ((db.admin_password_hash s.db)?).or_else (fn () = s.config.admin_password_hash) }))
+  pin_hash = ((db.admin_password_hash s.db)?).or_else (fn () = s.config.admin_password_hash)
+  reply = AccountsReply { limited: limited, parent_pin_hash: pin_hash }
+  Ok (_json_response reply.to_json)
 
 @test
 def test_usernames -> ()

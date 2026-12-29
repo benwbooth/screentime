@@ -42,6 +42,7 @@ impl BonusIncrement
 pub struct DowntimeWindow
   days: Array[Weekday]
   start: NaiveTime
+  @serde(rename = "end")
   r_end: NaiveTime
 
 impl DowntimeWindow

@@ -1,15 +1,19 @@
 ## End-to-end TLS (HTTPS) + HTTP/1.1 server tests for screentime-server.
 import axum
+import datetime
 import ffi
 import fs
 import http
 import http_client
+import json
 import libc
 import screentime_server.auth as auth
 import screentime_server.certs as certs
 import screentime_server.tls as tls
 import string
 import sync
+from screentime_common import DowntimeWindow
+from screentime_common import Weekday
 from screentime_server import AppState
 from screentime_server import open_db
 from screentime_server import router
@@ -148,6 +152,11 @@ test "tls_https_serving_methods_chunked_concurrency_and_http_fallback"
   assert_eq r_put.error ""
   assert_eq r_put.status 204
 
+  dt_arr = [DowntimeWindow { days: [Weekday.Mon, Weekday.Tue, Weekday.Wed, Weekday.Thu, Weekday.Fri], start: (datetime.NaiveTime.from_hms_opt 21 0 0).unwrap, r_end: (datetime.NaiveTime.from_hms_opt 7 0 0).unwrap }]
+  r_dt = http_client.request_bytes "PUT" "$base/api/users/alice/downtime" (libc.string_to_bytes dt_arr.to_json) ["Content-Type: application/json", "Cookie: $cookie"] opts
+  assert_eq r_dt.error ""
+  assert_eq r_dt.status 204
+
   r_user = http_client.request_bytes "GET" "$base/api/users/alice" [] ["Cookie: $cookie"] opts
   assert_eq r_user.error ""
   assert_eq r_user.status 200
@@ -157,6 +166,100 @@ test "tls_https_serving_methods_chunked_concurrency_and_http_fallback"
   r_add_c = http_client.request_bytes "POST" "$base/api/clients" (libc.string_to_bytes "{\"hostname\":\"kid-pc\"}") ["Content-Type: application/json", "Cookie: $cookie"] opts
   assert_eq r_add_c.error ""
   assert_eq r_add_c.status 200
+  c_json = json.parse r_add_c.body
+  client_token = c_json["token"].as_str.unwrap
+  assert (not client_token.is_empty)
+  auth_hdr = "Authorization: Bearer $client_token"
+
+  # 10b. Client API over HTTPS: accounts (non-empty limited + parent_pin_hash), policy (non-empty downtime), usage, requests, quick-lock ack
+  accts_body = "{\"accounts\":[{\"name\":\"Admin\",\"admin\":true},{\"name\":\"AliceWin\",\"admin\":false,\"configured_kid\":\"alice\"}]}"
+  r_accts = http_client.request_bytes "POST" "$base/api/client/accounts" (libc.string_to_bytes accts_body) ["Content-Type: application/json", auth_hdr] opts
+  assert_eq r_accts.error ""
+  assert_eq r_accts.status 200
+  assert (r_accts.body.contains "\"limited\"")
+  assert (r_accts.body.contains "\"AliceWin\"")
+  assert (r_accts.body.contains "\"alice\"")
+  assert (r_accts.body.contains "\"parent_pin_hash\"")
+
+  r_pol = http_client.request_bytes "GET" "$base/api/client/policy/alice" [] [auth_hdr] opts
+  assert_eq r_pol.error ""
+  assert_eq r_pol.status 200
+  assert (r_pol.body.contains "\"username\":\"alice\"")
+  assert (r_pol.body.contains "\"downtime\"")
+  assert (r_pol.body.contains "21:00")
+  assert (r_pol.body.contains "\"end\":\"07:00")
+
+  today_str = datetime.Local.now.date_naive.to_json
+  usage_body = "{\"username\":\"alice\",\"host\":\"kid-pc\",\"day\":$today_str,\"active_minutes\":12,\"local_bonus_minutes\":0}"
+  r_usage = http_client.request_bytes "POST" "$base/api/client/usage" (libc.string_to_bytes usage_body) ["Content-Type: application/json", auth_hdr] opts
+  assert_eq r_usage.error ""
+  assert_eq r_usage.status 204
+
+  req_body = "{\"username\":\"alice\",\"host\":\"kid-pc\",\"requested_minutes\":15,\"reason\":\"homework\"}"
+  r_req = http_client.request_bytes "POST" "$base/api/client/requests" (libc.string_to_bytes req_body) ["Content-Type: application/json", auth_hdr] opts
+  assert_eq r_req.error ""
+  assert_eq r_req.status 201
+
+  # 10c. Admin JSON endpoints over HTTPS: requests, resolve_request, clients, history, push, wifi, wifi/scripts, wifi/settings, quick-lock + client ack
+  r_reqs = http_client.request_bytes "GET" "$base/api/requests" [] ["Cookie: $cookie"] opts
+  assert_eq r_reqs.error ""
+  assert_eq r_reqs.status 200
+  assert (r_reqs.body.contains "\"alice\"")
+  assert (r_reqs.body.contains "\"homework\"")
+  reqs_j = json.parse r_reqs.body
+  req_id = (reqs_j.as_array.unwrap[0])["id"].as_i64.unwrap
+  assert (req_id > 0)
+
+  r_res = http_client.request_bytes "POST" "$base/api/requests/$req_id/resolve" (libc.string_to_bytes "{\"minutes\":15}") ["Content-Type: application/json", "Cookie: $cookie"] opts
+  assert_eq r_res.error ""
+  assert_eq r_res.status 200
+  assert (r_res.body.contains "\"granted\"")
+
+  r_ql = http_client.request_bytes "POST" "$base/api/users/alice/quick-lock" (libc.string_to_bytes "{\"computer\":\"kid-pc\"}") ["Content-Type: application/json", "Cookie: $cookie"] opts
+  assert_eq r_ql.error ""
+  assert_eq r_ql.status 204
+
+  r_pol2 = http_client.request_bytes "GET" "$base/api/client/policy/alice" [] [auth_hdr] opts
+  assert_eq r_pol2.error ""
+  assert_eq r_pol2.status 200
+  pol2_j = json.parse r_pol2.body
+  ql_id = pol2_j["quick_lock"].as_i64.unwrap
+  assert (ql_id > 0)
+
+  r_ack = http_client.request_bytes "POST" "$base/api/client/quick-lock/alice/$ql_id" [] [auth_hdr] opts
+  assert_eq r_ack.error ""
+  assert_eq r_ack.status 204
+
+  r_cls = http_client.request_bytes "GET" "$base/api/clients" [] ["Cookie: $cookie"] opts
+  assert_eq r_cls.error ""
+  assert_eq r_cls.status 200
+  assert (r_cls.body.contains "\"kid-pc\"")
+  assert (r_cls.body.contains "\"AliceWin\"")
+
+  r_hist = http_client.request_bytes "GET" "$base/api/history?days=7" [] ["Cookie: $cookie"] opts
+  assert_eq r_hist.error ""
+  assert_eq r_hist.status 200
+  assert (r_hist.body.contains "\"alice\"")
+
+  r_push = http_client.request_bytes "GET" "$base/api/push" [] ["Cookie: $cookie"] opts
+  assert_eq r_push.error ""
+  assert_eq r_push.status 200
+  assert (r_push.body.contains "\"public_key\"")
+
+  r_wifi = http_client.request_bytes "GET" "$base/api/wifi" [] ["Cookie: $cookie"] opts
+  assert_eq r_wifi.error ""
+  assert_eq r_wifi.status 200
+  assert (r_wifi.body.contains "\"router_url\"")
+
+  r_wsc = http_client.request_bytes "GET" "$base/api/wifi/scripts" [] ["Cookie: $cookie"] opts
+  assert_eq r_wsc.error ""
+  assert_eq r_wsc.status 200
+  assert (r_wsc.body.contains "\"default_on\"")
+
+  r_wset = http_client.request_bytes "PUT" "$base/api/wifi/settings" (libc.string_to_bytes "{\"router_url\":\"http://192.168.1.1\"}") ["Content-Type: application/json", "Cookie: $cookie"] opts
+  assert_eq r_wset.error ""
+  assert_eq r_wset.status 200
+  assert (r_wset.body.contains "192.168.1.1")
 
   r_del_c = http_client.request_bytes "DELETE" "$base/api/clients/kid-pc" [] ["Cookie: $cookie"] opts
   assert_eq r_del_c.error ""
