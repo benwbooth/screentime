@@ -83,8 +83,8 @@ pub def set_allowances db:SqlitePool user:i64 allowances:Allowances -> Result[()
     mut weekday = _for4.0
     mut minutes = _for4.1
     if let Some(_ifb5) = minutes
-      minutes = _ifb5
-      (((((sqlx.query "INSERT INTO daily_allowances (user_id, weekday, minutes) VALUES (?, ?, ?)").bind user).bind (trunc_i64 weekday)).bind minutes).execute tx)?
+      mins = _ifb5
+      (((((sqlx.query "INSERT INTO daily_allowances (user_id, weekday, minutes) VALUES (?, ?, ?)").bind user).bind (trunc_i64 weekday)).bind mins).execute tx)?
   tx.commit?
   Ok ()
 
@@ -428,7 +428,7 @@ pub def remove_client db:SqlitePool hostname:String -> Result[bool, String]
 pub def create_session db:SqlitePool idle:TimeDelta -> Result[String, String]
   token = new_token
   created = datetime.Utc.now
-  (((((sqlx.query "INSERT INTO sessions (token_hash, created_at, expires_at) VALUES (?, ?, ?)").bind (hash_token token)).bind created.to_rfc3339).bind (created + idle).to_rfc3339).execute db)?
+  (((((sqlx.query "INSERT INTO sessions (token_hash, created_at, expires_at) VALUES (?, ?, ?)").bind (hash_token token)).bind created.to_rfc3339).bind (created.add_duration idle).to_rfc3339).execute db)?
   (((sqlx.query "DELETE FROM sessions WHERE expires_at <= ?").bind created.to_rfc3339).execute db)?
   Ok token
 

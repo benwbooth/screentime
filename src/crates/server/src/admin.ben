@@ -89,7 +89,7 @@ def check_password s:AppState password:String -> AppResult[bool]
 
 def session_cookie s:AppState token:String -> String
   secure = if (s.config.public_url.starts_with "https://") == true then "; Secure" else ""
-  "$SESSION_COOKIE=$token; Path=/; HttpOnly; SameSite=Strict$secure"
+  "${auth.SESSION_COOKIE}=$token; Path=/; HttpOnly; SameSite=Strict$secure"
 
 def login _arg0:State[AppState] _arg1:axum.Json[LoginBody] -> AppResult[Response]
   mut s = _arg0.inner
@@ -98,7 +98,7 @@ def login _arg0:State[AppState] _arg1:axum.Json[LoginBody] -> AppResult[Response
     return Ok (axum.response_text "no admin password has been set" StatusCode.SERVICE_UNAVAILABLE.code)
   if not ((check_password s body.password)?)
     return Err AppError.Unauthorized
-  token = (db.create_session s.db SESSION_IDLE)?
+  token = (db.create_session s.db auth.SESSION_IDLE)?
   mut resp = axum.response_text "" StatusCode.NO_CONTENT.code
   resp.headers.insert "set-cookie" (axum.HeaderValue.from_static (session_cookie s token))
   Ok resp
@@ -120,7 +120,7 @@ def change_password _arg0:State[AppState] _unused1:Admin _arg2:axum.Json[Passwor
   hash = ((Ok ((spawn (fn () = auth.hash_password new_pw)).join))?)?
   (db.set_admin_password_hash s.db hash)?
   (db.delete_all_sessions s.db)?
-  token = (db.create_session s.db SESSION_IDLE)?
+  token = (db.create_session s.db auth.SESSION_IDLE)?
   log.info "admin password changed; other sessions signed out"
   mut resp = axum.response_text "" StatusCode.NO_CONTENT.code
   resp.headers.insert "set-cookie" (axum.HeaderValue.from_static (session_cookie s token))
@@ -133,11 +133,11 @@ def logout _arg0:State[AppState] headers:HeaderMap -> AppResult[Response]
     _dlm2 = "="
     _soi3 = str_index_of _so1 _dlm2
     if _soi3 >= 0 then Some (_so1[0:_soi3], _so1[(_soi3 + _dlm2.length):]) else None
-  token = (_call4.find (fn (_cp0) = _cp0.0 == SESSION_COOKIE)).map (fn (_cp0) = _cp0.1)
+  token = (_call4.find (fn (_cp0) = _cp0.0 == auth.SESSION_COOKIE)).map (fn (_cp0) = _cp0.1)
   if let Some(_ifb5) = token
     mut token = _ifb5
     (db.delete_session s.db token)?
-  clear = "$SESSION_COOKIE=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"
+  clear = "${auth.SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"
   mut resp = axum.response_text "" StatusCode.NO_CONTENT.code
   resp.headers.insert "set-cookie" (axum.HeaderValue.from_static clear)
   Ok resp
@@ -181,7 +181,7 @@ struct Overview
   clients: Array[ClientRow]
   wifi: wifi.Overview
 
-def overview _arg0:State[AppState] _unused1:Admin -> AppResult[axum.Json[Overview]]
+def overview _arg0:State[AppState] _unused1:Admin -> AppResult[Response]
   mut s = _arg0.inner
   today = datetime.Local.now.date_naive
   mut users: Array[UserOverview] = []
@@ -189,18 +189,27 @@ def overview _arg0:State[AppState] _unused1:Admin -> AppResult[axum.Json[Overvie
     mut id = _for9.0
     mut name = _for9.1
     users.push ((user_overview s id name today)?)
-  Ok (axum.Json (Overview { today: today, users: users, pending_requests: (db.list_requests s.db true 50)?, clients: (db.list_clients s.db)?, wifi: (wifi.overview s)? }))
+  pending_requests = (db.list_requests s.db true 50)?
+  clients = (db.list_clients s.db)?
+  wifi_ov = (wifi.overview s)?
+  ov = Overview { today: today, users: users, pending_requests: pending_requests, clients: clients, wifi: wifi_ov }
+  mut resp = axum.response_text ov.to_json StatusCode.OK.code
+  resp.headers.insert "content-type" (axum.HeaderValue.from_static "application/json; charset=utf-8")
+  Ok resp
 
 def find_user s:AppState username:String -> AppResult[i64]
   _opt10 = (db.user_id s.db username)?
   _tv11 = if (_opt10.is_some) == true then Ok (_opt10.unwrap) else Err AppError.NotFound
   _tv11
 
-def user _arg0:State[AppState] _unused1:Admin _arg2:axum.AxumPath[String] -> AppResult[axum.Json[UserOverview]]
+def user _arg0:State[AppState] _unused1:Admin _arg2:axum.AxumPath[String] -> AppResult[Response]
   mut s = _arg0.inner
   mut username = _arg2.inner
   id = (find_user s username)?
-  Ok (axum.Json ((user_overview s id username datetime.Local.now.date_naive)?))
+  u = (user_overview s id username datetime.Local.now.date_naive)?
+  mut resp = axum.response_text u.to_json StatusCode.OK.code
+  resp.headers.insert "content-type" (axum.HeaderValue.from_static "application/json; charset=utf-8")
+  Ok resp
 
 @derive(FromJson)
 struct NewUser
@@ -530,17 +539,17 @@ def history _arg0:State[AppState] _unused1:Admin _arg2:Query[HistoryQuery] -> Ap
     out.push (KidHistory { wifi: username == wifi.USER, name: _opt38 ?? username, days: (db.history s.db id today days)?, username: username })
   Ok (axum.Json out)
 
-def wifi _arg0:State[AppState] _unused1:Admin -> AppResult[axum.Json[Overview]]
+def wifi _arg0:State[AppState] _unused1:Admin -> AppResult[axum.Json[wifi.Overview]]
   mut s = _arg0.inner
   Ok (axum.Json ((wifi.overview s)?))
 
-def wifi_settings _arg0:State[AppState] _unused1:Admin _arg2:axum.Json[SettingsChange] -> AppResult[axum.Json[Overview]]
+def wifi_settings _arg0:State[AppState] _unused1:Admin _arg2:axum.Json[SettingsChange] -> AppResult[axum.Json[wifi.Overview]]
   mut s = _arg0.inner
   mut body = _arg2.inner
   _mv44 = do
     _ms39 = wifi.change_settings s body
     mut _mf40 = false
-    mut _mres41: Option[AppResult[axum.Json[Overview]]] = None
+    mut _mres41: Option[AppResult[axum.Json[wifi.Overview]]] = None
     if not _mf40
       if ((_ms39.is_ok) and ((_ms39.unwrap) == ()))
         _mf40 = true

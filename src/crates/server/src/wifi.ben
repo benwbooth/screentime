@@ -109,11 +109,11 @@ pub def run_script state:AppState row:Row which:Script code:Option[String] -> sc
   outcome
 
 pub def load db:SqlitePool -> Result[Row, String]
-  Ok (((sqlx.query_as "SELECT enabled, router_url, router_user, router_password, script_on, script_off, script_status FROM wifi WHERE id = 1").fetch_one db)?)
+  Ok (((sqlx.query_as "SELECT enabled, router_url, router_user, router_password, script_on, script_off, script_status FROM wifi WHERE id = 1").fetch_one_as db Row.from_row)?)
 
 pub def user_id db:SqlitePool -> Result[i64, String]
   _ctx3 = ((db.user_id db USER)?)
-  _tv4 = if (_ctx3.is_ok) == true then Ok (_ctx3.unwrap) else Err "the built-in Wi-Fi user is missing"
+  _tv4 = if (_ctx3.is_some) == true then Ok (_ctx3.unwrap) else Err "the built-in Wi-Fi user is missing"
   _tv4
 
 ## Whether the Wi-Fi may be on right now, by its schedule, time and lock.
