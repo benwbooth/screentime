@@ -38,6 +38,18 @@ public final class ScreenTimeModel {
     var messageIsError = false
 
     init() {
+        #if DEBUG
+        // Simulator tests (scripts/sim): `-screentimeTestServer URL -screentimeTestPassword P`
+        // point at a scratch server without signing in. Debug builds only.
+        if let s = UserDefaults.standard.string(forKey: "screentimeTestServer"),
+           let p = UserDefaults.standard.string(forKey: "screentimeTestPassword") {
+            client = ScreentimeClient(server: s, password: p)
+            signedIn = true
+            savedLogin = false
+            Self.live = self
+            return
+        }
+        #endif
         let server = UserDefaults.standard.string(forKey: Self.serverKey) ?? ""
         let old = Keychain.get(Self.oldPasswordKey) ?? ""
         client = ScreentimeClient(server: server, password: old)
