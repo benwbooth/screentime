@@ -1,0 +1,1087 @@
+## Pure BenLang OpenSSL TLS 1.2/1.3 + HTTP/1.1 Server (`tls.ben`)
+## Serves `axum.Router` over HTTPS (OpenSSL `SSL_CTX` + `SSL_accept`/`SSL_read`/`SSL_write`)
+## or plain HTTP/1.1, with full Content-Length & chunked framing, HEAD/OPTIONS handling,
+## binary-safe response streaming, concurrent per-connection workers, and clean SIGTERM shutdown.
+import axum
+import ffi
+import fs
+import http
+import libc
+import log
+import net
+import string
+import sync
+import url
+
+const SSL_FILETYPE_PEM: i64 = 1
+const SSL_CTRL_SET_MIN_PROTO_VERSION: i64 = 123
+const TLS1_2_VERSION: i64 = 771
+const SSL_OP_IGNORE_UNEXPECTED_EOF: i64 = 128
+const SSL_OP_NO_COMPRESSION: i64 = 131072
+const SSL_ERROR_WANT_READ: i64 = 2
+const SSL_ERROR_WANT_WRITE: i64 = 3
+const SSL_ERROR_ZERO_RETURN: i64 = 6
+
+const SOL_SOCKET: i64 = 1
+const SO_REUSEADDR: i64 = 2
+const SO_RCVTIMEO: i64 = 20
+const SO_SNDTIMEO: i64 = 21
+const IPPROTO_TCP: i64 = 6
+const TCP_NODELAY: i64 = 1
+const IPPROTO_IPV6: i64 = 41
+const IPV6_V6ONLY: i64 = 26
+const SIGPIPE: i64 = 13
+const SIG_IGN: i64 = 1
+
+const MAX_HEADER_BYTES: i64 = 65536
+const MAX_BODY_BYTES: i64 = 16777216
+const IO_TIMEOUT_SECS: i64 = 30
+const READ_CHUNK_BYTES: i64 = 16384
+
+## ── Clean SIGTERM / SIGINT Async-Signal-Safe Shutdown Flag ──────────────────
+
+static mut _tls_term_page: i64 = 0
+
+pub def install_signal_handlers -> ()
+  ## Ignore SIGPIPE so closed client sockets return EPIPE instead of killing the server.
+  _ = libc.signal SIGPIPE SIG_IGN
+  if _tls_term_page != 0
+    return ()
+  page = libc.mmap 0 4096 (libc.PROT_READ | libc.PROT_WRITE) (libc.MAP_PRIVATE | libc.MAP_ANONYMOUS) -1 0
+  if page <= 0 or page == -1
+    return ()
+  ## x86_64: [page+0] = u64 shutdown flag; handler at page+16: mov qword ptr [rip - 27], 1; ret
+  code = [72, 199, 5, 229, 255, 255, 255, 1, 0, 0, 0, 195]
+  unsafe
+    ffi.write_i64 page 0 0
+    mut i: i64 = 0
+    while i < code.length
+      ffi.write_u8 (page + 16) i code[i]
+      i += 1
+  if (libc.mprotect page 4096 (libc.PROT_READ | libc.PROT_WRITE | libc.PROT_EXEC)) == 0
+    _ = libc.signal libc.SIGTERM (page + 16)
+    _ = libc.signal libc.SIGINT (page + 16)
+    _tls_term_page = page
+  else
+    _ = libc.munmap page 4096
+
+pub def term_requested -> bool
+  if _tls_term_page == 0
+    return false
+  mut v: i64 = 0
+  unsafe
+    v = ffi.read_i64 _tls_term_page 0
+  v != 0
+
+def _should_stop stop_flag:i64 -> bool
+  if term_requested
+    return true
+  if stop_flag != 0
+    mut v: i64 = 0
+    unsafe
+      v = ffi.read_i64 stop_flag 0
+    if v != 0
+      return true
+  false
+
+## ── OpenSSL Function Table ──────────────────────────────────────────────────
+
+struct SslFns
+  tls_server_method: i64 = 0
+  ctx_new: i64 = 0
+  ctx_free: i64 = 0
+  ctx_use_cert_chain: i64 = 0
+  ctx_use_priv_key: i64 = 0
+  ctx_check_priv_key: i64 = 0
+  ctx_ctrl: i64 = 0
+  ctx_set_options: i64 = 0
+  ssl_new: i64 = 0
+  ssl_free: i64 = 0
+  ssl_set_fd: i64 = 0
+  ssl_accept: i64 = 0
+  ssl_read: i64 = 0
+  ssl_write: i64 = 0
+  ssl_shutdown: i64 = 0
+  ssl_get_error: i64 = 0
+  err_clear: i64 = 0
+  err_get: i64 = 0
+  err_str_n: i64 = 0
+
+def _open_libssl -> i64
+  unsafe
+    mut h = ffi.dlopen ""
+    if h != 0 and (ffi.dlsym h "TLS_server_method") != 0
+      return h
+    h = ffi.dlopen "libssl.so.4"
+    if h != 0
+      return h
+    h = ffi.dlopen "libssl.so.3"
+    if h != 0
+      return h
+    ffi.dlopen "libssl.so"
+
+def _open_libcrypto -> i64
+  unsafe
+    mut h = ffi.dlopen ""
+    if h != 0 and (ffi.dlsym h "ERR_get_error") != 0
+      return h
+    h = ffi.dlopen "libcrypto.so.4"
+    if h != 0
+      return h
+    h = ffi.dlopen "libcrypto.so.3"
+    if h != 0
+      return h
+    ffi.dlopen "libcrypto.so"
+
+def _open_libc -> i64
+  unsafe
+    mut h = ffi.dlopen ""
+    if h != 0 and (ffi.dlsym h "socket") != 0
+      return h
+    ffi.dlopen "libc.so.6"
+
+def _load_ssl_fns -> Result[SslFns, String]
+  hs = _open_libssl
+  if hs == 0
+    return Err "OpenSSL libssl unavailable (linked libssl.so.4 / libssl.so.3 not found)"
+  hc = _open_libcrypto
+  mut fns = SslFns {}
+  unsafe
+    fns.tls_server_method = ffi.dlsym hs "TLS_server_method"
+    fns.ctx_new = ffi.dlsym hs "SSL_CTX_new"
+    fns.ctx_free = ffi.dlsym hs "SSL_CTX_free"
+    fns.ctx_use_cert_chain = ffi.dlsym hs "SSL_CTX_use_certificate_chain_file"
+    fns.ctx_use_priv_key = ffi.dlsym hs "SSL_CTX_use_PrivateKey_file"
+    fns.ctx_check_priv_key = ffi.dlsym hs "SSL_CTX_check_private_key"
+    fns.ctx_ctrl = ffi.dlsym hs "SSL_CTX_ctrl"
+    fns.ctx_set_options = ffi.dlsym hs "SSL_CTX_set_options"
+    fns.ssl_new = ffi.dlsym hs "SSL_new"
+    fns.ssl_free = ffi.dlsym hs "SSL_free"
+    fns.ssl_set_fd = ffi.dlsym hs "SSL_set_fd"
+    fns.ssl_accept = ffi.dlsym hs "SSL_accept"
+    fns.ssl_read = ffi.dlsym hs "SSL_read"
+    fns.ssl_write = ffi.dlsym hs "SSL_write"
+    fns.ssl_shutdown = ffi.dlsym hs "SSL_shutdown"
+    fns.ssl_get_error = ffi.dlsym hs "SSL_get_error"
+    if hc != 0
+      fns.err_clear = ffi.dlsym hc "ERR_clear_error"
+      fns.err_get = ffi.dlsym hc "ERR_get_error"
+      fns.err_str_n = ffi.dlsym hc "ERR_error_string_n"
+  if fns.tls_server_method == 0 or fns.ctx_new == 0 or fns.ctx_free == 0 or fns.ctx_use_cert_chain == 0 or fns.ctx_use_priv_key == 0 or fns.ctx_check_priv_key == 0 or fns.ssl_new == 0 or fns.ssl_free == 0 or fns.ssl_set_fd == 0 or fns.ssl_accept == 0 or fns.ssl_read == 0 or fns.ssl_write == 0 or fns.ssl_shutdown == 0 or fns.ssl_get_error == 0
+    return Err "OpenSSL libssl missing required TLS server symbols"
+  Ok fns
+
+def _openssl_errors fns:SslFns -> String
+  if fns.err_get == 0 or fns.err_str_n == 0
+    return "unknown OpenSSL error"
+  mut parts: Array[String] = []
+  unsafe
+    buf = ffi.alloc 256
+    if buf != 0
+      mut count: i64 = 0
+      while count < 8
+        code = ffi.call0 fns.err_get
+        if code == 0
+          break
+        ffi.memset buf 0 256
+        _ = ffi.call3 fns.err_str_n code buf 256
+        parts.push (ffi.read_cstr buf)
+        count += 1
+      ffi.free buf
+  if parts.is_empty
+    return "unknown OpenSSL error"
+  parts.join "; "
+
+def _create_ssl_ctx fns:SslFns cert_path:String key_path:String -> Result[i64, String]
+  if not (fs.path_exists cert_path)
+    return Err "TLS certificate file not found: $cert_path"
+  if not (fs.path_exists key_path)
+    return Err "TLS private key file not found: $key_path"
+  mut ctx: i64 = 0
+  mut err_msg = ""
+  unsafe
+    if fns.err_clear != 0
+      _ = ffi.call0 fns.err_clear
+    method = ffi.call0 fns.tls_server_method
+    if method == 0
+      err_msg = "TLS_server_method() returned null: ${_openssl_errors fns}"
+    else
+      ctx = ffi.call1 fns.ctx_new method
+      if ctx == 0
+        err_msg = "SSL_CTX_new() failed: ${_openssl_errors fns}"
+  if not err_msg.is_empty
+    return Err err_msg
+
+  ## Require TLS 1.2+ (enables TLS 1.2 and TLS 1.3; disables SSLv3/TLS 1.0/TLS 1.1).
+  unsafe
+    if fns.ctx_ctrl != 0
+      _ = ffi.call4 fns.ctx_ctrl ctx SSL_CTRL_SET_MIN_PROTO_VERSION TLS1_2_VERSION 0
+    if fns.ctx_set_options != 0
+      _ = ffi.call2 fns.ctx_set_options ctx (SSL_OP_IGNORE_UNEXPECTED_EOF | SSL_OP_NO_COMPRESSION)
+
+  ## Load fullchain certificate PEM.
+  mut cert_rc: i64 = 0
+  unsafe
+    cp = ffi.cstr cert_path
+    if cp != 0
+      cert_rc = libc.c_i32 (ffi.call2 fns.ctx_use_cert_chain ctx cp)
+      ffi.free cp
+  if cert_rc != 1
+    e = _openssl_errors fns
+    unsafe
+      _ = ffi.call1 fns.ctx_free ctx
+    return Err "failed loading TLS certificate chain '$cert_path': $e"
+
+  ## Load private key PEM.
+  mut key_rc: i64 = 0
+  unsafe
+    kp = ffi.cstr key_path
+    if kp != 0
+      key_rc = libc.c_i32 (ffi.call3 fns.ctx_use_priv_key ctx kp SSL_FILETYPE_PEM)
+      ffi.free kp
+  if key_rc != 1
+    e = _openssl_errors fns
+    unsafe
+      _ = ffi.call1 fns.ctx_free ctx
+    return Err "failed loading TLS private key '$key_path': $e"
+
+  ## Verify private key matches certificate.
+  mut chk_rc: i64 = 0
+  unsafe
+    chk_rc = libc.c_i32 (ffi.call1 fns.ctx_check_priv_key ctx)
+  if chk_rc != 1
+    e = _openssl_errors fns
+    unsafe
+      _ = ffi.call1 fns.ctx_free ctx
+    return Err "TLS private key '$key_path' does not match certificate '$cert_path': $e"
+
+  Ok ctx
+
+## ── TCP Socket Bind & Client Tuning (IPv4 + IPv6) ───────────────────────────
+
+def _parse_listen_addr addr:String -> Result[(String, i64, bool), String]
+  t = addr.trim
+  if t.starts_with "["
+    rb = str_index_of t "]:"
+    if rb < 0
+      return Err "invalid IPv6 listen address: $addr"
+    host = t[1:rb]
+    p_opt = t[(rb + 2):].trim.parse[i64]
+    if p_opt.is_none
+      return Err "invalid port in listen address: $addr"
+    return Ok (host, p_opt.unwrap, true)
+  col = str_rfind t ":"
+  if col < 0
+    return Err "invalid listen address (expected host:port): $addr"
+  mut host = t[0:col].trim
+  if host.is_empty
+    host = "0.0.0.0"
+  p_opt = t[(col + 1):].trim.parse[i64]
+  if p_opt.is_none
+    return Err "invalid port in listen address: $addr"
+  Ok (host, p_opt.unwrap, false)
+
+def _tcp_listen addr:String -> Result[(i64, i64), String]
+  (host, port, is_v6) = (_parse_listen_addr addr)?
+  if port < 0 or port > 65535
+    return Err "port out of range: $port"
+  lc = _open_libc
+  if lc == 0
+    return Err "libc unavailable"
+  mut lfd: i64 = -1
+  mut bound_port: i64 = port
+  mut err_msg = ""
+  unsafe
+    fn_socket = ffi.dlsym lc "socket"
+    fn_setsockopt = ffi.dlsym lc "setsockopt"
+    fn_inet_pton = ffi.dlsym lc "inet_pton"
+    fn_bind = ffi.dlsym lc "bind"
+    fn_listen = ffi.dlsym lc "listen"
+    fn_getsockname = ffi.dlsym lc "getsockname"
+    fn_close = ffi.dlsym lc "close"
+    if fn_socket == 0 or fn_setsockopt == 0 or fn_inet_pton == 0 or fn_bind == 0 or fn_listen == 0 or fn_close == 0
+      return Err "libc socket symbols unavailable"
+    fam = if is_v6 then libc.AF_INET6 else libc.AF_INET
+    ## SOCK_STREAM | SOCK_CLOEXEC
+    fd = libc.c_i32 (ffi.call3 fn_socket fam (libc.SOCK_STREAM | libc.O_CLOEXEC) 0)
+    if fd < 0
+      err_msg = "socket() failed: ${libc.strerror libc.errno}"
+    else
+      opt = ffi.alloc 8
+      if opt != 0
+        ffi.write_i32 opt 0 1
+        _ = ffi.call5 fn_setsockopt fd SOL_SOCKET SO_REUSEADDR opt 4
+        if is_v6 and (host == "::" or host.is_empty)
+          ffi.write_i32 opt 0 0
+          _ = ffi.call5 fn_setsockopt fd IPPROTO_IPV6 IPV6_V6ONLY opt 4
+        ffi.free opt
+
+      if is_v6
+        sa6 = ffi.alloc 28
+        ffi.memset sa6 0 28
+        ffi.write_u8 sa6 0 (libc.AF_INET6 & 255)
+        ffi.write_u8 sa6 1 ((libc.AF_INET6 >> 8) & 255)
+        ffi.write_u8 sa6 2 ((port >> 8) & 255)
+        ffi.write_u8 sa6 3 (port & 255)
+        mut pton_ok = true
+        if not host.is_empty and host != "::"
+          hptr = ffi.cstr host
+          if hptr != 0
+            rc = libc.c_i32 (ffi.call3 fn_inet_pton libc.AF_INET6 hptr (sa6 + 8))
+            ffi.free hptr
+            if rc != 1
+              pton_ok = false
+        if not pton_ok
+          ffi.free sa6
+          _ = ffi.call1 fn_close fd
+          err_msg = "invalid IPv6 address: $host"
+        else
+          br = libc.c_i32 (ffi.call3 fn_bind fd sa6 28)
+          ffi.free sa6
+          if br < 0
+            e = libc.strerror libc.errno
+            _ = ffi.call1 fn_close fd
+            err_msg = "bind($addr) failed: $e"
+          else
+            lfd = fd
+      else
+        sa4 = ffi.alloc 16
+        ffi.memset sa4 0 16
+        ffi.write_u8 sa4 0 (libc.AF_INET & 255)
+        ffi.write_u8 sa4 1 0
+        ffi.write_u8 sa4 2 ((port >> 8) & 255)
+        ffi.write_u8 sa4 3 (port & 255)
+        mut pton_ok = true
+        if not host.is_empty and host != "0.0.0.0"
+          hptr = ffi.cstr host
+          if hptr != 0
+            rc = libc.c_i32 (ffi.call3 fn_inet_pton libc.AF_INET hptr (sa4 + 4))
+            ffi.free hptr
+            if rc != 1
+              pton_ok = false
+        if not pton_ok
+          ffi.free sa4
+          _ = ffi.call1 fn_close fd
+          err_msg = "invalid IPv4 address: $host"
+        else
+          br = libc.c_i32 (ffi.call3 fn_bind fd sa4 16)
+          ffi.free sa4
+          if br < 0
+            e = libc.strerror libc.errno
+            _ = ffi.call1 fn_close fd
+            err_msg = "bind($addr) failed: $e"
+          else
+            lfd = fd
+
+      if lfd >= 0
+        lr = libc.c_i32 (ffi.call2 fn_listen lfd 128)
+        if lr < 0
+          e = libc.strerror libc.errno
+          _ = ffi.call1 fn_close lfd
+          lfd = -1
+          err_msg = "listen($addr) failed: $e"
+        elif fn_getsockname != 0
+          sbuf = ffi.alloc 32
+          slen = ffi.alloc 8
+          if sbuf != 0 and slen != 0
+            ffi.memset sbuf 0 32
+            ffi.write_i32 slen 0 32
+            if (libc.c_i32 (ffi.call3 fn_getsockname lfd sbuf slen)) == 0
+              p_hi = ffi.read_u8 sbuf 2
+              p_lo = ffi.read_u8 sbuf 3
+              bound_port = (p_hi << 8) | p_lo
+          if slen != 0
+            ffi.free slen
+          if sbuf != 0
+            ffi.free sbuf
+  if not err_msg.is_empty or lfd < 0
+    return Err (if err_msg.is_empty then "failed to listen on $addr" else err_msg)
+  Ok (lfd, bound_port)
+
+def _tune_client_socket cfd:i64 -> ()
+  lc = _open_libc
+  if lc == 0 or cfd < 0
+    return ()
+  unsafe
+    fn_setsockopt = ffi.dlsym lc "setsockopt"
+    if fn_setsockopt != 0
+      tv = ffi.alloc 16
+      if tv != 0
+        ffi.write_i64 tv 0 IO_TIMEOUT_SECS
+        ffi.write_i64 tv 8 0
+        _ = ffi.call5 fn_setsockopt cfd SOL_SOCKET SO_RCVTIMEO tv 16
+        _ = ffi.call5 fn_setsockopt cfd SOL_SOCKET SO_SNDTIMEO tv 16
+        ffi.free tv
+      one = ffi.alloc 8
+      if one != 0
+        ffi.write_i32 one 0 1
+        _ = ffi.call5 fn_setsockopt cfd IPPROTO_TCP TCP_NODELAY one 4
+        ffi.free one
+
+## ── Unified TLS / Plain TCP Connection I/O ──────────────────────────────────
+
+struct Conn
+  fd: i64
+  ssl: i64
+  fns: SslFns
+
+def _conn_read_some conn:Conn buf:i64 max_len:i64 -> i64
+  if conn.ssl != 0
+    mut tries: i64 = 0
+    while tries < 16
+      mut n: i64 = 0
+      mut ssl_err: i64 = 0
+      unsafe
+        n = libc.c_i32 (ffi.call3 conn.fns.ssl_read conn.ssl buf max_len)
+        if n <= 0
+          ssl_err = libc.c_i32 (ffi.call2 conn.fns.ssl_get_error conn.ssl n)
+      if n > 0
+        return n
+      if ssl_err == SSL_ERROR_WANT_READ or ssl_err == SSL_ERROR_WANT_WRITE
+        tries += 1
+        continue
+      if ssl_err == SSL_ERROR_ZERO_RETURN
+        return 0
+      return -1
+    return -1
+  mut tries: i64 = 0
+  while tries < 8
+    n = libc.read conn.fd buf max_len
+    if n >= 0
+      return n
+    if libc.errno == libc.EINTR
+      tries += 1
+      continue
+    return -1
+  -1
+
+def _conn_write_ptr conn:Conn ptr:i64 len:i64 -> bool
+  if len <= 0
+    return true
+  mut off: i64 = 0
+  mut retry_count: i64 = 0
+  while off < len
+    rem = len - off
+    if conn.ssl != 0
+      mut w: i64 = 0
+      mut ssl_err: i64 = 0
+      unsafe
+        w = libc.c_i32 (ffi.call3 conn.fns.ssl_write conn.ssl (ptr + off) rem)
+        if w <= 0
+          ssl_err = libc.c_i32 (ffi.call2 conn.fns.ssl_get_error conn.ssl w)
+      if w > 0
+        off += w
+        retry_count = 0
+      elif (ssl_err == SSL_ERROR_WANT_READ or ssl_err == SSL_ERROR_WANT_WRITE) and retry_count < 16
+        retry_count += 1
+      else
+        return false
+    else
+      w = libc.write conn.fd (ptr + off) rem
+      if w > 0
+        off += w
+        retry_count = 0
+      elif w < 0 and libc.errno == libc.EINTR and retry_count < 8
+        retry_count += 1
+      else
+        return false
+  true
+
+def _conn_write_str conn:Conn s:String -> bool
+  if s.is_empty
+    return true
+  mut ok = false
+  unsafe
+    p = libc.bytes_to_ptr (libc.string_to_bytes s)
+    if p != 0
+      ok = _conn_write_ptr conn p s.length
+      ffi.free p
+  ok
+
+def _conn_write_bytes conn:Conn bs:Array[u8] -> bool
+  if bs.is_empty
+    return true
+  mut ok = false
+  unsafe
+    p = libc.bytes_to_ptr bs
+    if p != 0
+      ok = _conn_write_ptr conn p bs.length
+      ffi.free p
+  ok
+
+def _conn_close conn:Conn -> ()
+  if conn.ssl != 0
+    unsafe
+      _ = ffi.call1 conn.fns.ssl_shutdown conn.ssl
+      _ = ffi.call1 conn.fns.ssl_free conn.ssl
+  net.net_close conn.fd
+
+## ── Byte-Safe HTTP/1.1 Request Framing & Parsing ────────────────────────────
+
+def _find_header_end raw:Array[u8] -> (i64, i64)
+  n = raw.length
+  mut i: i64 = 0
+  while i < n
+    b0 = (raw[i] as i64) & 255
+    if b0 == 13 and (i + 3) < n
+      if ((raw[i + 1] as i64) & 255) == 10 and ((raw[i + 2] as i64) & 255) == 13 and ((raw[i + 3] as i64) & 255) == 10
+        return (i, 4)
+    if b0 == 10 and (i + 1) < n
+      if ((raw[i + 1] as i64) & 255) == 10
+        return (i, 2)
+    i += 1
+  (-1, 0)
+
+def _parse_hex_bytes raw:Array[u8] start:i64 end_pos:i64 -> i64
+  ## Trim leading/trailing ASCII whitespace and strip optional `;ext=val` chunk extensions.
+  mut lo = start
+  mut hi = end_pos
+  mut scan = start
+  while scan < end_pos
+    if ((raw[scan] as i64) & 255) == 59
+      hi = scan
+      break
+    scan += 1
+  while lo < hi
+    b = (raw[lo] as i64) & 255
+    if b == 32 or b == 9
+      lo += 1
+    else
+      break
+  while hi > lo
+    b = (raw[hi - 1] as i64) & 255
+    if b == 32 or b == 9
+      hi -= 1
+    else
+      break
+  if lo >= hi
+    return -1
+  mut acc: i64 = 0
+  mut i = lo
+  while i < hi
+    b = (raw[i] as i64) & 255
+    mut d: i64 = -1
+    if b >= 48 and b <= 57
+      d = b - 48
+    elif b >= 65 and b <= 70
+      d = b - 55
+    elif b >= 97 and b <= 102
+      d = b - 87
+    if d < 0
+      return -1
+    if acc > 1048576
+      return -1
+    acc = (acc << 4) | d
+    i += 1
+  acc
+
+## Incremental RFC 9112 chunked decoder on raw bytes starting at `body_start`.
+## Returns `(status, decoded)` where status: `1` = complete, `0` = need more bytes, `-1` = malformed.
+def _try_decode_chunked_bytes raw:Array[u8] body_start:i64 -> (i64, Array[u8])
+  mut out: Array[u8] = []
+  n = raw.length
+  mut pos = body_start
+  while true
+    if pos >= n
+      return (0, out)
+    ## Find line ending for chunk size line (`\r\n` or `\n`).
+    mut eol: i64 = -1
+    mut nl_len: i64 = 2
+    mut s = pos
+    while s < n
+      b = (raw[s] as i64) & 255
+      if b == 13
+        if (s + 1) < n and ((raw[s + 1] as i64) & 255) == 10
+          eol = s
+          nl_len = 2
+          break
+        if (s + 1) == n
+          return (0, out)
+        return (-1, out)
+      if b == 10
+        eol = s
+        nl_len = 1
+        break
+      s += 1
+    if eol < 0
+      return (0, out)
+    sz = _parse_hex_bytes raw pos eol
+    if sz < 0
+      return (-1, out)
+    data_start = eol + nl_len
+    if sz == 0
+      ## Terminating 0-length chunk: consume optional trailers + final empty line.
+      mut tpos = data_start
+      while true
+        if tpos >= n
+          return (0, out)
+        tb = (raw[tpos] as i64) & 255
+        if tb == 13
+          if (tpos + 1) >= n
+            return (0, out)
+          if ((raw[tpos + 1] as i64) & 255) == 10
+            return (1, out)
+          return (-1, out)
+        if tb == 10
+          return (1, out)
+        ## Skip trailer line until CRLF/LF.
+        mut teol: i64 = -1
+        mut tnl: i64 = 2
+        mut ts = tpos
+        while ts < n
+          c = (raw[ts] as i64) & 255
+          if c == 13
+            if (ts + 1) < n and ((raw[ts + 1] as i64) & 255) == 10
+              teol = ts
+              tnl = 2
+              break
+            if (ts + 1) == n
+              return (0, out)
+            return (-1, out)
+          if c == 10
+            teol = ts
+            tnl = 1
+            break
+          ts += 1
+        if teol < 0
+          return (0, out)
+        tpos = teol + tnl
+    if (out.length + sz) > MAX_BODY_BYTES
+      return (-1, out)
+    data_end = data_start + sz
+    if data_end >= n
+      return (0, out)
+    mut di = data_start
+    while di < data_end
+      out.push raw[di]
+      di += 1
+    ## Consume trailing CRLF (or LF) after chunk data.
+    b_end = (raw[data_end] as i64) & 255
+    if b_end == 13
+      if (data_end + 1) >= n
+        return (0, out)
+      if ((raw[data_end + 1] as i64) & 255) != 10
+        return (-1, out)
+      pos = data_end + 2
+    elif b_end == 10
+      pos = data_end + 1
+    else
+      return (-1, out)
+  (0, out)
+
+def _parse_content_length s:String -> i64
+  t = s.trim
+  if t.is_empty
+    return -1
+  mut acc: i64 = 0
+  mut i: i64 = 0
+  while i < t.length
+    b = str_byte_at t i
+    if b < 48 or b > 57
+      return -1
+    if acc > 100000000
+      return -1
+    acc = acc * 10 + (b - 48)
+    i += 1
+  acc
+
+def _parse_query_dict q:String -> Dict[String, String]
+  mut out: Dict[String, String] = Dict {}
+  if q.is_empty
+    return out
+  for kv in (q.split "&")
+    if kv.is_empty
+      continue
+    eq = str_index_of kv "="
+    if eq >= 0
+      k = url.form_decode kv[0:eq]
+      v = url.form_decode kv[(eq + 1):]
+      out[k] = v
+    else
+      out[url.form_decode kv] = ""
+  out
+
+def _route_path_matches pat:String req_path:String -> bool
+  p_segs = pat.split "/"
+  r_segs = req_path.split "/"
+  mut pi: i64 = 0
+  mut ri: i64 = 0
+  while pi < p_segs.length
+    ps = p_segs[pi]
+    if ps.starts_with "{*" or ps.starts_with "*"
+      return true
+    if ri >= r_segs.length
+      return false
+    rs = r_segs[ri]
+    if (ps.starts_with "{" and ps.ends_with "}") or (ps.starts_with ":")
+      pi += 1
+      ri += 1
+      continue
+    if ps != rs
+      return false
+    pi += 1
+    ri += 1
+  ri == r_segs.length
+
+def _options_response[S] router:axum.Router[S] req_path:String -> Option[axum.Response]
+  mut methods: Array[String] = []
+  mut has_get = false
+  mut has_head = false
+  for r in router.routes
+    if _route_path_matches r.pattern req_path
+      if r.method == "*" or r.method == "OPTIONS"
+        return None
+      mut dup = false
+      for m in methods
+        if m == r.method
+          dup = true
+          break
+      if not dup
+        methods.push r.method
+      if r.method == "GET"
+        has_get = true
+      if r.method == "HEAD"
+        has_head = true
+  if methods.is_empty
+    if router.fallback_fn.is_some
+      methods.push "GET"
+      methods.push "HEAD"
+    else
+      return None
+  elif has_get and (not has_head)
+    methods.push "HEAD"
+  methods.push "OPTIONS"
+  mut resp = axum.Response
+    status: axum.StatusCode.NO_CONTENT
+    headers: axum.HeaderMap.new
+    body: []
+  resp.headers.insert "allow" (axum.HeaderValue.from_static (methods.join ", "))
+  for rh in router.resp_headers
+    if rh.override_existing
+      resp.headers.insert rh.name (axum.HeaderValue { raw: rh.value })
+    elif (resp.headers.get rh.name).is_none
+      resp.headers.insert rh.name (axum.HeaderValue { raw: rh.value })
+  Some resp
+
+def _send_simple_error conn:Conn status:i64 msg:String -> ()
+  reason = http.http_reason status
+  body = "$msg\n"
+  head = "HTTP/1.1 $status $reason\r\ncontent-type: text/plain; charset=utf-8\r\ncontent-length: ${body.length}\r\nconnection: close\r\n\r\n$body"
+  _ = _conn_write_str conn head
+
+def _send_axum_response conn:Conn resp:axum.Response is_head:bool -> ()
+  st_num = resp.status.code
+  reason = http.http_reason st_num
+  mut head = "HTTP/1.1 $st_num $reason\r\n"
+  mut has_len = false
+  mut has_conn = false
+  for h in resp.headers.items
+    low = h.name.to_ascii_lower
+    if low == "content-length"
+      has_len = true
+    elif low == "connection"
+      has_conn = true
+    head += "${h.name}: ${h.value}\r\n"
+  if (not has_len) and st_num != 101 and st_num != 204 and st_num != 304
+    head += "content-length: ${resp.body.length}\r\n"
+  if not has_conn
+    head += "connection: close\r\n"
+  head += "\r\n"
+  if not (_conn_write_str conn head)
+    return ()
+  if (not is_head) and st_num != 204 and st_num != 304 and (not resp.body.is_empty)
+    _ = _conn_write_bytes conn resp.body
+
+def _append_read_chunk conn:Conn buf:i64 inout raw:Array[u8] -> i64
+  n = _conn_read_some conn buf READ_CHUNK_BYTES
+  if n > 0
+    unsafe
+      mut i: i64 = 0
+      while i < n
+        raw.push (trunc_u8 (ffi.read_u8 buf i))
+        i += 1
+  n
+
+def _to_ascii_upper s:String -> String
+  mut out = ""
+  n = s.length
+  mut i: i64 = 0
+  while i < n
+    b = str_byte_at s i
+    if b >= 97 and b <= 122
+      out += str_from_byte (b - 32)
+    else
+      out += str_from_byte b
+    i += 1
+  out
+
+def _handle_http_conn[S] conn:Conn router:axum.Router[S] -> ()
+  mut buf: i64 = 0
+  unsafe
+    buf = ffi.alloc READ_CHUNK_BYTES
+  if buf == 0
+    return ()
+
+  mut raw: Array[u8] = []
+  mut sep_idx: i64 = -1
+  mut sep_len: i64 = 0
+
+  ## Phase 1: Read until end of HTTP/1.1 headers (`\r\n\r\n` or `\n\n`).
+  while sep_idx < 0
+    n = _append_read_chunk conn buf raw
+    if n <= 0
+      unsafe
+        ffi.free buf
+      if not raw.is_empty
+        _send_simple_error conn 400 "incomplete HTTP request"
+      return ()
+    (si, sl) = _find_header_end raw
+    if si >= 0
+      sep_idx = si
+      sep_len = sl
+      break
+    if raw.length > MAX_HEADER_BYTES
+      unsafe
+        ffi.free buf
+      _send_simple_error conn 431 "request header fields too large"
+      return ()
+
+  head_str = libc.bytes_to_string raw[0:sep_idx]
+  norm_head = head_str.replace "\r\n" "\n"
+  lines = norm_head.string.split "\n"
+  if lines.is_empty or lines[0].trim.is_empty
+    unsafe
+      ffi.free buf
+    _send_simple_error conn 400 "empty HTTP request line"
+    return ()
+
+  words = lines[0].trim.string.split " "
+  if words.length < 2 or words[0].is_empty or words[1].is_empty
+    unsafe
+      ffi.free buf
+    _send_simple_error conn 400 "malformed HTTP request line"
+    return ()
+
+  method = _to_ascii_upper words[0]
+  raw_target = words[1]
+  mut req_path = raw_target
+  mut req_query = ""
+  qidx = str_index_of raw_target "?"
+  if qidx >= 0
+    req_path = raw_target[0:qidx]
+    req_query = raw_target[(qidx + 1):]
+
+  hdrs = http.parse_header_lines lines 1
+
+  ## Handle HTTP/1.1 `Expect: 100-continue` before reading body.
+  if http.header_has_token hdrs "expect" "100-continue"
+    if not (_conn_write_str conn "HTTP/1.1 100 Continue\r\n\r\n")
+      unsafe
+        ffi.free buf
+      return ()
+
+  ## Phase 2: Read request body according to Transfer-Encoding / Content-Length.
+  body_start = sep_idx + sep_len
+  is_chunked = http.header_has_token hdrs "transfer-encoding" "chunked"
+  clen_opt = http.header_get hdrs "content-length"
+  mut body_bytes: Array[u8] = []
+
+  if is_chunked
+    mut done_chunked = false
+    while not done_chunked
+      (st, decoded) = _try_decode_chunked_bytes raw body_start
+      if st == 1
+        body_bytes = decoded
+        done_chunked = true
+      elif st < 0
+        unsafe
+          ffi.free buf
+        _send_simple_error conn 400 "malformed chunked request body"
+        return ()
+      else
+        if (raw.length - body_start) > MAX_BODY_BYTES
+          unsafe
+            ffi.free buf
+          _send_simple_error conn 413 "request body too large"
+          return ()
+        n = _append_read_chunk conn buf raw
+        if n <= 0
+          unsafe
+            ffi.free buf
+          _send_simple_error conn 400 "truncated chunked request body"
+          return ()
+  elif let Some(cl_s) = clen_opt
+    clen = _parse_content_length cl_s
+    if clen < 0
+      unsafe
+        ffi.free buf
+      _send_simple_error conn 400 "invalid Content-Length header"
+      return ()
+    if clen > MAX_BODY_BYTES
+      unsafe
+        ffi.free buf
+      _send_simple_error conn 413 "request body too large"
+      return ()
+    while (raw.length - body_start) < clen
+      n = _append_read_chunk conn buf raw
+      if n <= 0
+        unsafe
+          ffi.free buf
+        _send_simple_error conn 400 "truncated request body"
+        return ()
+    if clen > 0
+      body_bytes = raw[body_start:(body_start + clen)]
+
+  unsafe
+    ffi.free buf
+
+  ## Phase 3: Dispatch through `axum.Router` (preserving HEAD and OPTIONS semantics).
+  if method == "OPTIONS"
+    if let Some(opt_resp) = _options_response router req_path
+      _send_axum_response conn opt_resp false
+      return ()
+
+  is_head = method == "HEAD"
+  dispatch_method = if is_head then "GET" else method
+
+  ctx = axum.RequestContext
+    method: dispatch_method
+    path: req_path
+    raw_query: req_query
+    headers: axum.HeaderMap { items: hdrs }
+    body: body_bytes
+    path_params: Dict {}
+    query_params: _parse_query_dict req_query
+    client_fd: conn.fd
+    path_param_values: []
+    state_ptr: router.state_ptr
+
+  resp = axum.dispatch_request router ctx
+  _send_axum_response conn resp is_head
+
+def _handle_accepted_fd[S] cfd:i64 ssl_ctx:i64 fns:SslFns router:axum.Router[S] -> ()
+  _tune_client_socket cfd
+  mut ssl: i64 = 0
+  if ssl_ctx != 0
+    unsafe
+      ssl = ffi.call1 fns.ssl_new ssl_ctx
+    if ssl == 0
+      net.net_close cfd
+      return ()
+    mut set_ok: i64 = 0
+    unsafe
+      set_ok = libc.c_i32 (ffi.call2 fns.ssl_set_fd ssl cfd)
+    if set_ok != 1
+      unsafe
+        _ = ffi.call1 fns.ssl_free ssl
+      net.net_close cfd
+      return ()
+    mut accepted = false
+    mut tries: i64 = 0
+    while tries < 16
+      mut rc: i64 = 0
+      mut serr: i64 = 0
+      unsafe
+        rc = libc.c_i32 (ffi.call1 fns.ssl_accept ssl)
+        if rc <= 0
+          serr = libc.c_i32 (ffi.call2 fns.ssl_get_error ssl rc)
+      if rc == 1
+        accepted = true
+        break
+      if serr == SSL_ERROR_WANT_READ or serr == SSL_ERROR_WANT_WRITE
+        tries += 1
+        continue
+      break
+    if not accepted
+      unsafe
+        _ = ffi.call1 fns.ssl_free ssl
+      net.net_close cfd
+      return ()
+  conn = Conn { fd: cfd, ssl, fns }
+  _handle_http_conn conn router
+  _conn_close conn
+
+## ── Server Handle (Bind First, Then Serve Until SIGTERM or Stop Flag) ───────
+
+pub struct TlsServer
+  listen_fd: i64
+  bound_port: i64
+  ssl_ctx: i64
+  fns: SslFns
+  is_tls: bool
+
+impl TlsServer
+  pub def bind_tls addr:String cert_path:String key_path:String -> Result[TlsServer, String]
+    install_signal_handlers
+    fns = _load_ssl_fns?
+    ssl_ctx = (_create_ssl_ctx fns cert_path key_path)?
+    match _tcp_listen addr
+      Ok((lfd, bport)) ->
+        Ok (TlsServer { listen_fd: lfd, bound_port: bport, ssl_ctx, fns, is_tls: true })
+      Err(e) ->
+        unsafe
+          _ = ffi.call1 fns.ctx_free ssl_ctx
+        Err e
+
+  pub def bind_http addr:String -> Result[TlsServer, String]
+    install_signal_handlers
+    (lfd, bport) = (_tcp_listen addr)?
+    Ok (TlsServer { listen_fd: lfd, bound_port: bport, ssl_ctx: 0, fns: SslFns {}, is_tls: false })
+
+  pub def local_port self -> i64 = self.bound_port
+
+  pub def close self -> ()
+    if self.listen_fd >= 0
+      net.net_close self.listen_fd
+    if self.ssl_ctx != 0 and self.fns.ctx_free != 0
+      unsafe
+        _ = ffi.call1 self.fns.ctx_free self.ssl_ctx
+
+  pub def run_until[S] self router:axum.Router[S] stop_flag:i64 -> Result[(), String]
+    lc = _open_libc
+    mut fn_accept: i64 = 0
+    unsafe
+      if lc != 0
+        fn_accept = ffi.dlsym lc "accept"
+    if fn_accept == 0
+      self.close
+      return Err "libc accept() unavailable"
+    while not (_should_stop stop_flag)
+      pfd = libc.poll_one self.listen_fd libc.POLLIN 100
+      if _should_stop stop_flag
+        break
+      if (pfd.revents & (libc.POLLERR | libc.POLLNVAL)) != 0
+        break
+      if (pfd.revents & libc.POLLIN) == 0
+        continue
+      mut cfd: i64 = -1
+      unsafe
+        cfd = libc.c_i32 (ffi.call3 fn_accept self.listen_fd 0 0)
+      if cfd < 0
+        err = libc.errno
+        if err == libc.EINTR or err == libc.EAGAIN or err == 103 or err == 71
+          continue
+        if err == 24 or err == 23
+          ## EMFILE / ENFILE: back off briefly so active connections can finish.
+          sync.sleep_ms 25
+          continue
+        break
+      cfd_copy = cfd
+      ctx_copy = self.ssl_ctx
+      fns_copy = self.fns
+      r_copy = router
+      _ = spawn fn () -> ()
+        _handle_accepted_fd cfd_copy ctx_copy fns_copy r_copy
+    self.close
+    Ok ()
+
+  pub def run[S] self router:axum.Router[S] -> Result[(), String]
+    self.run_until router 0
+
+pub def serve_tls_addr[S] addr:String cert_path:String key_path:String router:axum.Router[S] -> Result[(), String]
+  srv = (TlsServer.bind_tls addr cert_path key_path)?
+  srv.run router
+
+pub def serve_http_addr[S] addr:String router:axum.Router[S] -> Result[(), String]
+  srv = (TlsServer.bind_http addr)?
+  srv.run router

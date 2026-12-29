@@ -14,6 +14,7 @@ import screentime_server.admin
 import screentime_server.auth
 import screentime_server.certs
 import screentime_server.notify
+import screentime_server.tls as tls_srv
 import screentime_server.wifi
 from screentime_server import AppState
 from screentime_server.config import Config
@@ -148,15 +149,21 @@ pub def serve -> Result[(), String]
   app = router state
   if let Some(pair) = tls
     cert = pair.0
+    key = pair.1
     match screentime_server.certs.pem_fingerprint cert
       Ok(f) ->
         log.info "certificate fingerprint (for clients' serverFingerprint): $f"
       Err(e) ->
         log.warn "couldn't fingerprint the certificate: $e"
+    srv = (tls_srv.TlsServer.bind_tls config.listen cert.display key.display)?
+    log.info "listening on https://${config.listen}"
+    (srv.run app)?
   else
     log.warn "no TLS certificate set; serving plain HTTP, which is only safe behind a TLS proxy"
-  log.info "listening on http://${config.listen}"
-  (axum.serve_addr config.listen app)?
+    srv = (tls_srv.TlsServer.bind_http config.listen)?
+    log.info "listening on http://${config.listen}"
+    (srv.run app)?
+  log.info "shutting down cleanly"
   Ok ()
 
 

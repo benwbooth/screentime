@@ -1,0 +1,238 @@
+## End-to-end TLS (HTTPS) + HTTP/1.1 server tests for screentime-server.
+import axum
+import ffi
+import fs
+import http
+import http_client
+import libc
+import screentime_server.auth as auth
+import screentime_server.certs as certs
+import screentime_server.tls as tls
+import string
+import sync
+from screentime_server import AppState
+from screentime_server import open_db
+from screentime_server import router
+from screentime_server.config import Config
+
+def _tls_opts ca_pem:String -> http_client.RequestOptions
+  mut opts = http_client.default_options 10000
+  opts.verify_tls = true
+  opts.ca_bundle = ca_pem
+  opts.http_status_as_error = false
+  opts
+
+def _http_opts -> http_client.RequestOptions
+  mut opts = http_client.default_options 10000
+  opts.verify_tls = false
+  opts.http_status_as_error = false
+  opts
+
+def _extract_cookie_pair set_cookie:String -> String
+  semi = str_index_of set_cookie ";"
+  if semi >= 0
+    return set_cookie[0:semi].trim
+  set_cookie.trim
+
+def _mk_state web_dir:fs.Path pw:String -> (AppState, fs.TempDir)
+  db_dir = fs.TempDir.new.unwrap
+  db_path = (db_dir.path.join "t.db").display
+  pool = (open_db "sqlite://$db_path").unwrap
+  mut cfg = Config.default
+  cfg.web_dir = Some web_dir
+  cfg.public_url = "https://127.0.0.1"
+  cfg.admin_password_hash = Some (auth.hash_password pw).unwrap
+  cfg.default_allowance_minutes = 90
+  (AppState.new pool cfg, db_dir)
+
+test "tls_https_serving_methods_chunked_concurrency_and_http_fallback"
+  # 1. Generate CA + server certificate using `screentime-server gen-cert` implementation
+  cert_dir = fs.TempDir.new.unwrap
+  (certs.generate cert_dir.path ["127.0.0.1", "localhost"]).unwrap
+  ca_pem = (cert_dir.path.join "ca.pem").display
+  cert_pem = (cert_dir.path.join "cert.pem").display
+  key_pem = (cert_dir.path.join "key.pem").display
+
+  # 2. Verify invalid / missing / mismatched cert & key fail fast
+  assert (tls.TlsServer.bind_tls "127.0.0.1:0" "/nonexistent/cert.pem" key_pem).is_err
+  assert (tls.TlsServer.bind_tls "127.0.0.1:0" cert_pem "/nonexistent/key.pem").is_err
+  ca_key = (cert_dir.path.join "ca.key").display
+  assert (tls.TlsServer.bind_tls "127.0.0.1:0" cert_pem ca_key).is_err
+
+  # 3. Prepare web UI dir + AppState + Router
+  web = fs.TempDir.new.unwrap
+  (fs.write_text (web.path.join "index.html") "<!doctype html><html><body>screentime-tls-ok</body></html>").unwrap
+  (fs.write_text (web.path.join "main.js") "console.log('tls');").unwrap
+  pw = "correct-horse-battery-staple"
+  (state, _db_dir) = _mk_state web.path pw
+  app = router state
+
+  # 4. Start HTTPS server on ephemeral port
+  srv = (tls.TlsServer.bind_tls "127.0.0.1:0" cert_pem key_pem).unwrap
+  port = srv.local_port
+  assert (port > 0)
+
+  mut stop_flag: i64 = 0
+  unsafe
+    stop_flag = ffi.alloc 8
+    ffi.write_i64 stop_flag 0 0
+
+  app_bg = app
+  stop_bg = stop_flag
+  srv_handle = spawn fn () -> ()
+    _ = srv.run_until app_bg stop_bg
+
+  base = "https://127.0.0.1:$port"
+  opts = _tls_opts ca_pem
+
+  # 5. GET /healthz over verified TLS (CA-pinned via ca.pem)
+  r_health = http_client.request_bytes "GET" "$base/healthz" [] [] opts
+  assert_eq r_health.error ""
+  assert_eq r_health.status 200
+  assert_eq r_health.body "ok"
+  assert (r_health.header "x-screentime-ui").is_some
+  assert_eq (r_health.header_or "x-content-type-options" "") "nosniff"
+
+  # 6. GET / over verified TLS (web UI fallback + ETag + 304)
+  r_root = http_client.request_bytes "GET" "$base/" [] [] opts
+  assert_eq r_root.error ""
+  assert_eq r_root.status 200
+  assert_eq r_root.body "<!doctype html><html><body>screentime-tls-ok</body></html>"
+  etag = r_root.header_or "etag" ""
+  assert (not etag.is_empty)
+  r_304 = http_client.request_bytes "GET" "$base/" [] ["If-None-Match: $etag"] opts
+  assert_eq r_304.error ""
+  assert_eq r_304.status 304
+
+  # 7. HEAD /healthz and HEAD / -> 200 with content-length and empty body
+  r_head = http_client.request_bytes "HEAD" "$base/healthz" [] [] opts
+  assert_eq r_head.error ""
+  assert_eq r_head.status 200
+  assert_eq r_head.body ""
+  assert_eq (r_head.header_or "content-length" "") "2"
+
+  # 8. OPTIONS /healthz -> 204 with Allow header
+  r_opt = http_client.request_bytes "OPTIONS" "$base/healthz" [] [] opts
+  assert_eq r_opt.error ""
+  assert_eq r_opt.status 204
+  allow = r_opt.header_or "allow" ""
+  assert (allow.contains "GET")
+  assert (allow.contains "HEAD")
+  assert (allow.contains "OPTIONS")
+
+  # 9. POST /api/login (Content-Length) -> 204 + Secure session cookie
+  login_json = "{\"password\":\"$pw\"}"
+  r_login = http_client.request_bytes "POST" "$base/api/login" (libc.string_to_bytes login_json) ["Content-Type: application/json"] opts
+  assert_eq r_login.error ""
+  assert_eq r_login.status 204
+  sc = r_login.header_or "set-cookie" ""
+  assert (sc.contains "Secure")
+  cookie = _extract_cookie_pair sc
+  assert (cookie.starts_with "screentime_session=")
+
+  # 10. Authenticated GET /api/overview, POST /api/users, PUT /api/users/alice/allowances, POST /api/clients, DELETE /api/clients/kid-pc
+  r_ov = http_client.request_bytes "GET" "$base/api/overview" [] ["Cookie: $cookie"] opts
+  assert_eq r_ov.error ""
+  assert_eq r_ov.status 200
+  assert (r_ov.body.contains "\"users\"")
+
+  r_add_u = http_client.request_bytes "POST" "$base/api/users" (libc.string_to_bytes "{\"username\":\"alice\"}") ["Content-Type: application/json", "Cookie: $cookie"] opts
+  assert_eq r_add_u.error ""
+  assert (r_add_u.status == 200 or r_add_u.status == 201 or r_add_u.status == 204)
+
+  r_put_name = http_client.request_bytes "PUT" "$base/api/users/alice/name" (libc.string_to_bytes "{\"name\":\"Alice\"}") ["Content-Type: application/json", "Cookie: $cookie"] opts
+  assert_eq r_put_name.error ""
+  assert_eq r_put_name.status 204
+
+  r_put = http_client.request_bytes "PUT" "$base/api/users/alice/allowances" (libc.string_to_bytes "[60,60,60,60,60,90,90]") ["Content-Type: application/json", "Cookie: $cookie"] opts
+  assert_eq r_put.error ""
+  assert_eq r_put.status 204
+
+  r_user = http_client.request_bytes "GET" "$base/api/users/alice" [] ["Cookie: $cookie"] opts
+  assert_eq r_user.error ""
+  assert_eq r_user.status 200
+  assert (r_user.body.contains "\"name\":\"Alice\"")
+  assert (r_user.body.contains "[60,60,60,60,60,90,90]")
+
+  r_add_c = http_client.request_bytes "POST" "$base/api/clients" (libc.string_to_bytes "{\"hostname\":\"kid-pc\"}") ["Content-Type: application/json", "Cookie: $cookie"] opts
+  assert_eq r_add_c.error ""
+  assert_eq r_add_c.status 200
+
+  r_del_c = http_client.request_bytes "DELETE" "$base/api/clients/kid-pc" [] ["Cookie: $cookie"] opts
+  assert_eq r_del_c.error ""
+  assert (r_del_c.status == 200 or r_del_c.status == 204)
+
+  # 11. Transfer-Encoding: chunked POST over HTTPS
+  r_chunked = http_client.request_bytes "POST" "$base/api/login" (libc.string_to_bytes login_json) ["Content-Type: application/json", "Transfer-Encoding: chunked"] opts
+  assert_eq r_chunked.error ""
+  assert_eq r_chunked.status 204
+
+  # 12. Concurrent HTTPS requests (6 parallel workers)
+  w0 = spawn fn () -> bool
+    r = http_client.request_bytes "GET" "$base/healthz" [] [] (_tls_opts ca_pem)
+    r.error.is_empty and r.status == 200 and r.body == "ok"
+  w1 = spawn fn () -> bool
+    r = http_client.request_bytes "GET" "$base/" [] [] (_tls_opts ca_pem)
+    r.error.is_empty and r.status == 200 and (r.body.contains "screentime-tls-ok")
+  w2 = spawn fn () -> bool
+    r = http_client.request_bytes "GET" "$base/healthz" [] [] (_tls_opts ca_pem)
+    r.error.is_empty and r.status == 200 and r.body == "ok"
+  w3 = spawn fn () -> bool
+    r = http_client.request_bytes "GET" "$base/" [] [] (_tls_opts ca_pem)
+    r.error.is_empty and r.status == 200 and (r.body.contains "screentime-tls-ok")
+  w4 = spawn fn () -> bool
+    r = http_client.request_bytes "GET" "$base/healthz" [] [] (_tls_opts ca_pem)
+    r.error.is_empty and r.status == 200 and r.body == "ok"
+  w5 = spawn fn () -> bool
+    r = http_client.request_bytes "GET" "$base/" [] [] (_tls_opts ca_pem)
+    r.error.is_empty and r.status == 200 and (r.body.contains "screentime-tls-ok")
+  assert w0.join
+  assert w1.join
+  assert w2.join
+  assert w3.join
+  assert w4.join
+  assert w5.join
+
+  # 13. Plain HTTP client hitting HTTPS port fails cleanly without crashing server
+  r_plain_err = http_client.request_bytes "GET" "http://127.0.0.1:$port/healthz" [] [] _http_opts
+  assert (not r_plain_err.error.is_empty or r_plain_err.status != 200)
+  r_still_up = http_client.request_bytes "GET" "$base/healthz" [] [] opts
+  assert_eq r_still_up.error ""
+  assert_eq r_still_up.status 200
+  assert_eq r_still_up.body "ok"
+
+  # 14. Cleanly stop HTTPS server
+  unsafe
+    ffi.write_i64 stop_flag 0 1
+  _ = srv_handle.join
+  unsafe
+    ffi.free stop_flag
+
+  # 15. Verify plain HTTP mode still works when TLS is not configured
+  http_srv = (tls.TlsServer.bind_http "127.0.0.1:0").unwrap
+  hport = http_srv.local_port
+  assert (hport > 0)
+  mut hstop: i64 = 0
+  unsafe
+    hstop = ffi.alloc 8
+    ffi.write_i64 hstop 0 0
+  app_h = app
+  hstop_bg = hstop
+  hsrv_handle = spawn fn () -> ()
+    _ = http_srv.run_until app_h hstop_bg
+
+  r_http = http_client.request_bytes "GET" "http://127.0.0.1:$hport/healthz" [] [] _http_opts
+  assert_eq r_http.error ""
+  assert_eq r_http.status 200
+  assert_eq r_http.body "ok"
+
+  r_http_root = http_client.request_bytes "GET" "http://127.0.0.1:$hport/" [] [] _http_opts
+  assert_eq r_http_root.error ""
+  assert_eq r_http_root.status 200
+  assert (r_http_root.body.contains "screentime-tls-ok")
+
+  unsafe
+    ffi.write_i64 hstop 0 1
+  _ = hsrv_handle.join
+  unsafe
+    ffi.free hstop
