@@ -26,7 +26,12 @@ import wifi
 import wifi_types
 from app_state import AppState
 from axum import Router
+from axum import HeaderMap
 from axum import HeaderValue
+from axum import Next
+from axum import Request
+from axum import Response
+from axum import StatusCode
 from config import Config
 from db import open_db
 from notify import Notifier
@@ -92,15 +97,15 @@ def web_etag dir:Path -> HeaderValue
     hash.update ((fs.read_bytes path) ?? [])
   (HeaderValue.from_str "\"${(crypto.hex_encode hash.finalize)[:16]}\"").expect "hex is a valid header"
 
-def revalidate etag:HeaderValue req_in:Request next:Next -> Response
+def revalidate etag:axum.HeaderValue req_in:axum.Request next:axum.Next -> axum.Response
   mut req = req_in
   if (req.headers.get "if-none-match") == (Some etag)
-    return axum.response_text "" 200
-  req.headers_mut.remove "if-modified-since"
+    return axum.Response { status: axum.StatusCode.NOT_MODIFIED, headers: axum.HeaderMap.new, body: [] }
+  req.parts.headers.remove "if-modified-since"
   mut res = next.run req
-  res.headers_mut.remove "last-modified"
+  res.headers.remove "last-modified"
   if res.status.is_success
-    res.headers_mut.insert "etag" etag
+    res.headers.insert "etag" etag
   res
 
 ## Database opening lives in `db.open_db` (imported & re-exported above).

@@ -17,7 +17,7 @@ from sqlx import SqlitePool
 from web_push_native import ES256KeyPair
 from web_push_native import Auth
 from web_push_native import WebPushBuilder
-from web_push_native import Request
+from web_push_native import WebPushPayload
 from web_push_native import PublicKey
 
 const VAPID_SETTING: String = "vapid_private_key"
@@ -125,7 +125,7 @@ pub def send_all db:SqlitePool http:Client contact:String payload:Payload -> Res
       mut req = _call8
       (id, req)
     _call9
-  built: Array[(i64, Result[Request[Array[u8]], String])] = _blk10
+  built: Array[(i64, Result[WebPushPayload, String])] = _blk10
   mut delivered = 0
   for _for11 in built
     mut id = _for11.0

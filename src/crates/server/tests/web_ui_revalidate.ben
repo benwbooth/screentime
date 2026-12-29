@@ -1,0 +1,88 @@
+## Regression test for web UI fallback_service + revalidate middleware (SIGSEGV fix).
+import axum
+import fs
+from axum import Body
+from axum import Request
+from axum import StatusCode
+from screentime_server import AppState
+from screentime_server import open_db
+from screentime_server import router
+from screentime_server.config import Config
+
+def _mk_app web_dir:fs.Path -> (axum.Router[AppState], fs.TempDir)
+  db_dir = fs.TempDir.new.unwrap
+  db_path = (db_dir.path.join "t.db").display
+  pool = (open_db "sqlite://$db_path").unwrap
+  mut cfg = Config.default
+  cfg.web_dir = Some web_dir
+  state = AppState.new pool cfg
+  (router state, db_dir)
+
+test "web_ui_fallback_revalidate_and_static_assets"
+  web = fs.TempDir.new.unwrap
+  (fs.write_text (web.path.join "index.html") "<!doctype html><html><body>v1</body></html>").unwrap
+  (fs.write_text (web.path.join "main.js") "console.log('screentime');").unwrap
+  (fs.write_text (web.path.join "styles.css") "body { margin: 0; }").unwrap
+
+  (app, _db_dir) = _mk_app web.path
+
+  # 1. GET /healthz -> 200 OK with security + UI version headers
+  health = (app.oneshot ((Request.get "/healthz").body Body.empty).unwrap).unwrap
+  assert_eq health.status.code StatusCode.OK.code
+  assert_eq health.body_str "ok"
+  ui_v1 = (health.headers.get "x-screentime-ui").unwrap.to_str.unwrap
+  assert (not ui_v1.is_empty)
+  assert_eq ((health.headers.get "x-content-type-options").unwrap.to_str.unwrap) "nosniff"
+  assert_eq ((health.headers.get "referrer-policy").unwrap.to_str.unwrap) "no-referrer"
+  assert_eq ((health.headers.get "cache-control").unwrap.to_str.unwrap) "no-cache"
+
+  # 2. GET /api/overview (unauthenticated) -> 401 Unauthorized
+  overview = (app.oneshot ((Request.get "/api/overview").body Body.empty).unwrap).unwrap
+  assert_eq overview.status.code StatusCode.UNAUTHORIZED.code
+  assert_eq ((overview.headers.get "x-screentime-ui").unwrap.to_str.unwrap) ui_v1
+
+  # 3. GET / -> 200 OK through fallback_service(ServiceBuilder.layer(from_fn(revalidate)).service(ServeDir))
+  root = (app.oneshot ((Request.get "/").body Body.empty).unwrap).unwrap
+  assert_eq root.status.code StatusCode.OK.code
+  assert_eq root.body_str "<!doctype html><html><body>v1</body></html>"
+  assert_eq ((root.headers.get "content-type").unwrap.to_str.unwrap) "text/html; charset=utf-8"
+  assert (root.headers.get "last-modified").is_none
+  etag = (root.headers.get "etag").unwrap.to_str.unwrap
+  assert_eq etag ui_v1
+
+  # 4. GET / with matching If-None-Match -> 304 Not Modified
+  req_304 = (((Request.get "/").r_header "if-none-match" etag).body Body.empty).unwrap
+  resp_304 = (app.oneshot req_304).unwrap
+  assert_eq resp_304.status.code StatusCode.NOT_MODIFIED.code
+
+  # 5. GET / with If-Modified-Since -> 200 OK (revalidates by content ETag, not mtime)
+  req_ims = (((Request.get "/").r_header "if-modified-since" "Thu, 01 Jan 2099 00:00:00 GMT").body Body.empty).unwrap
+  resp_ims = (app.oneshot req_ims).unwrap
+  assert_eq resp_ims.status.code StatusCode.OK.code
+
+  # 6. Static asset GET /main.js and /styles.css
+  js = (app.oneshot ((Request.get "/main.js").body Body.empty).unwrap).unwrap
+  assert_eq js.status.code StatusCode.OK.code
+  assert_eq js.body_str "console.log('screentime');"
+  assert_eq ((js.headers.get "content-type").unwrap.to_str.unwrap) "application/javascript; charset=utf-8"
+  assert_eq ((js.headers.get "etag").unwrap.to_str.unwrap) etag
+
+  css = (app.oneshot ((Request.get "/styles.css").body Body.empty).unwrap).unwrap
+  assert_eq css.status.code StatusCode.OK.code
+  assert_eq css.body_str "body { margin: 0; }"
+  assert_eq ((css.headers.get "content-type").unwrap.to_str.unwrap) "text/css; charset=utf-8"
+
+  # 7. SPA client-side route fallback -> index.html
+  spa = (app.oneshot ((Request.get "/settings/kids").body Body.empty).unwrap).unwrap
+  assert_eq spa.status.code StatusCode.OK.code
+  assert_eq spa.body_str "<!doctype html><html><body>v1</body></html>"
+
+  # 8. Content change updates ETag and invalidates old If-None-Match
+  (fs.write_text (web.path.join "index.html") "<!doctype html><html><body>v2</body></html>").unwrap
+  (app2, _db_dir2) = _mk_app web.path
+  req_stale = (((Request.get "/").r_header "if-none-match" etag).body Body.empty).unwrap
+  resp_v2 = (app2.oneshot req_stale).unwrap
+  assert_eq resp_v2.status.code StatusCode.OK.code
+  assert_eq resp_v2.body_str "<!doctype html><html><body>v2</body></html>"
+  etag2 = (resp_v2.headers.get "etag").unwrap.to_str.unwrap
+  assert_ne etag etag2
