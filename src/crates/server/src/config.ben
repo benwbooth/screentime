@@ -1,0 +1,158 @@
+## Auto-ported from config.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import fs
+import env
+import path
+
+def _ben_trim_end_matches s:String pat:String -> String
+  if pat.is_empty
+    return s
+  mut cur = s
+  while cur.ends_with pat
+    cur = cur[0:(cur.length - pat.length)]
+  cur
+@derive(Debug, Default)
+pub struct Config
+  listen: String
+  db_url: String
+  ## TLS certificate and key in PEM. Without them the server speaks plain HTTP,
+  ## which is only meant for running behind a TLS-terminating reverse proxy.
+  tls: Option[(Path, Path)]
+  ## Argon2 PHC string for the admin password.
+  admin_password_hash: Option[String]
+  ## Where links in notifications point, e.g. `https://screentime.example:8443`.
+  public_url: String
+  ## Full ntfy topic URL, e.g. `https://ntfy.sh/some-long-random-topic`.
+  ntfy_url: Option[String]
+  ntfy_token: Option[String]
+  ## Topic the notification buttons answer on. Defaults to the ntfy topic plus `-answers`.
+  ntfy_reply_url: Option[String]
+  vapid_subject: Option[String]
+  ## The built web UI. Defaults to `../share/screentime/web` next to the executable.
+  web_dir: Option[Path]
+  ## Daily minutes for a user the server hasn't seen before.
+  default_allowance_minutes: u32
+
+impl Config
+  pub def default -> Config
+    Config
+      listen: ""
+      db_url: ""
+      tls: None
+      admin_password_hash: None
+      public_url: ""
+      ntfy_url: None
+      ntfy_token: None
+      ntfy_reply_url: None
+      vapid_subject: None
+      web_dir: None
+      default_allowance_minutes: 0
+  pub def default_val -> Config = Config.default
+
+impl Config
+  pub def from_env -> Result[Config, String]
+    _tmp0 = fn (name:String)
+      (env.var name).ok.filter (fn (v:String) = not v.is_empty)
+    _tmp2 = fn (name:String)
+      path = (Path ((env.get "CREDENTIALS_DIRECTORY")?)).join name
+      _tv1 = if (path.exists) == true then Some path else None
+      _tv1
+    credential = _tmp2
+    _tmp4 = fn (name:String, cred:String)
+      _ca3 = do
+        mut name: String = name
+        (env.var name).ok.filter (fn (v:String) = not v.is_empty)
+      _ca3.or_else (fn () = credential cred)
+    _tmp8 = fn (name:String, cred:String) -> Result[Option[String], String]
+      _ca6 = do
+        mut name: String = name
+        mut cred: String = cred
+        _ca5 = do
+          mut name: String = name
+          (env.var name).ok.filter (fn (v:String) = not v.is_empty)
+        _ca5.or_else (fn () = credential cred)
+      match _ca6
+        Some(path) ->
+          _ctx7 = (fs.read_text path)
+          Ok (Some ((if (_ctx7.is_ok) == true then Ok (_ctx7.unwrap) else Err "reading $name at $path")?).trim)
+        None ->
+          Ok None
+    from_file = _tmp8
+    _mv16 = do
+      _ca10 = do
+        mut name: String = "SCREENTIME_TLS_CERT"
+        mut cred: String = "tls-cert"
+        _ca9 = do
+          mut name: String = name
+          (env.var name).ok.filter (fn (v:String) = not v.is_empty)
+        _ca9.or_else (fn () = credential cred)
+      _ca12 = do
+        mut name: String = "SCREENTIME_TLS_KEY"
+        mut cred: String = "tls-key"
+        _ca11 = do
+          mut name: String = name
+          (env.var name).ok.filter (fn (v:String) = not v.is_empty)
+        _ca11.or_else (fn () = credential cred)
+      _ms13 = (_ca10, _ca12)
+      mut _mf14 = false
+      mut _mres15 = None
+      if not _mf14
+        if ((_ms13.0.is_some) and (_ms13.1.is_some))
+          mut cert = (_ms13.0.unwrap)
+          mut key = (_ms13.1.unwrap)
+          _mf14 = true
+          _mres15 = Some (Some (cert, key))
+      if not _mf14
+        if ((_ms13.0.is_none) and (_ms13.1.is_none))
+          _mf14 = true
+          _mres15 = Some (None)
+      if not _mf14
+        _mf14 = true
+        return (Err "set both SCREENTIME_TLS_CERT and SCREENTIME_TLS_KEY, or neither")
+      _mres15.unwrap
+    tls = _mv16
+    _ca17 = do
+      mut name: String = "SCREENTIME_LISTEN"
+      (env.var name).ok.filter (fn (v:String) = not v.is_empty)
+    listen = _ca17 ?? "127.0.0.1:8443"
+    scheme = if (tls.is_some) == true then "https" else "http"
+    _ca18 = do
+      mut name: String = "SCREENTIME_PUBLIC_URL"
+      (env.var name).ok.filter (fn (v:String) = not v.is_empty)
+    _ca19 = do
+      mut name: String = "SCREENTIME_DB"
+      (env.var name).ok.filter (fn (v:String) = not v.is_empty)
+    _ca20 = do
+      mut name: String = "SCREENTIME_ADMIN_PASSWORD_HASH"
+      (env.var name).ok.filter (fn (v:String) = not v.is_empty)
+    _ca21 = do
+      mut name: String = "SCREENTIME_NTFY_URL"
+      (env.var name).ok.filter (fn (v:String) = not v.is_empty)
+    _ca22 = do
+      mut name: String = "SCREENTIME_NTFY_TOKEN"
+      (env.var name).ok.filter (fn (v:String) = not v.is_empty)
+    _ca23 = do
+      mut name: String = "SCREENTIME_NTFY_REPLY_URL"
+      (env.var name).ok.filter (fn (v:String) = not v.is_empty)
+    _ca24 = do
+      mut name: String = "SCREENTIME_VAPID_SUBJECT"
+      (env.var name).ok.filter (fn (v:String) = not v.is_empty)
+    _ca25 = do
+      mut name: String = "SCREENTIME_WEB_DIR"
+      (env.var name).ok.filter (fn (v:String) = not v.is_empty)
+    _call26 = (_ca25.map (fn (_p) = Path _p)).or_else fn ()
+      exe = env.current_exe.ok?
+      dir = ((Some (((Some (exe.parent))?).parent))?).join "share/screentime/web"
+      if ((dir.join "index.html").exists) == true then Some dir else None
+    _mv30 = do
+      _ca27 = do
+        mut name: String = "SCREENTIME_DEFAULT_ALLOWANCE"
+        (env.var name).ok.filter (fn (v:String) = not v.is_empty)
+      match _ca27
+        Some(m) ->
+          _prs28 = m.parse[i64]
+          _ctx29 = (if (_prs28.is_some) == true then Ok (_prs28.unwrap) else Err "parse error")
+          (if (_ctx29.is_ok) == true then Ok (_ctx29.unwrap) else Err "SCREENTIME_DEFAULT_ALLOWANCE")?
+        None -> 120
+    Ok (Config { public_url: _ben_trim_end_matches (_ca18 ?? "$scheme://$listen") "/", listen: listen, db_url: _ca19 ?? "sqlite://screentime.db", tls: tls, admin_password_hash: _ca20.or_else (fn () = ((from_file "SCREENTIME_ADMIN_PASSWORD_HASH_FILE" "admin-hash")?)), ntfy_url: _ca21, ntfy_token: _ca22.or_else (fn () = ((from_file "SCREENTIME_NTFY_TOKEN_FILE" "ntfy-token")?)), ntfy_reply_url: _ca23, vapid_subject: _ca24, web_dir: _call26, default_allowance_minutes: _mv30 })
+
+

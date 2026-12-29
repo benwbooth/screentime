@@ -1,0 +1,1001 @@
+## Auto-ported from agent.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import string
+import json
+import fs
+import path
+import sync
+import datetime
+import log
+import argon2
+import screentime_common
+from config import Config
+from server import ServerApi
+from state import State
+from screentime_common import AccountMapping
+from screentime_common import AccountsReport
+from screentime_common import Decision
+from screentime_common import DenyReason
+from screentime_common import LocalAccount
+from screentime_common import SocketRequest
+from screentime_common import SocketResponse
+from screentime_common import TimeRequest
+from screentime_common import UsageReport
+from screentime_common import UserStatus
+from screentime_common import WARNING_THRESHOLDS
+from datetime import DateTime
+from datetime import Local
+from datetime import NaiveDateTime
+from datetime import TimeDelta
+from datetime import Utc
+from argon2 import Argon2
+from argon2 import PasswordHash
+from argon2 import SaltString
+
+def _ben_utf8_chars s:String -> Array[String]
+  mut out: Array[String] = []
+  n = s.length
+  mut i: i64 = 0
+  while i < n
+    b = str_byte_at s i
+    mut step: i64 = 1
+    if (b & 248) == 240
+      step = 4
+    elif (b & 240) == 224
+      step = 3
+    elif (b & 224) == 192
+      step = 2
+    mut end = i + step
+    if end > n
+      end = n
+    out.push s[i:end]
+    i = end
+  out
+def _ben_arr_take_str xs:Array[String] k:i64 -> Array[String]
+  mut out: Array[String] = []
+  mut i: i64 = 0
+  while i < xs.length and i < k
+    out.push xs[i]
+    i += 1
+  out
+## How often sessions are checked. Usage is accumulated in seconds and stored in whole minutes.
+pub const TICK: i64 = 15 * 1000
+## How often the server is asked for changes, so a parent's lock or added time lands within seconds.
+const SYNC: i64 = 15 * 1000
+## Minimum gap between two time requests from the same user.
+const REQUEST_COOLDOWN: i64 = 120 * 1000
+## Upper bound on bytes read from one socket connection.
+const MAX_REQUEST_BYTES: u64 = 64 * 1024
+## Wrong parent passwords allowed within `PARENT_LOCKOUT` before the check is refused.
+const PARENT_MAX_FAILURES: i64 = 5
+const PARENT_LOCKOUT: i64 = (10 * 60) * 1000
+const PARENT_FAILURE_DELAY: i64 = 3 * 1000
+## A signed-in session of some user, as the platform sees it.
+@derive(Debug)
+pub struct Session
+  id: String
+  user: String
+  ## Being used right now: unlocked and in front of someone.
+  in_use: bool
+  locked: bool
+
+## Which local accounts are limited, and the kid (server username) each one counts against.
+@derive(Debug, Default)
+struct Managed
+  users: Array[String]
+  server_names: Dict[String, String]
+
+impl Managed
+  pub def default -> Managed
+    Managed
+      users: []
+      server_names: Dict {}
+  pub def default_val -> Managed = Managed.default
+
+impl Managed
+  def from_mappings mappings:Array[AccountMapping] -> Managed
+    Managed { users: mappings.map (fn (m:AccountMapping) = m.account), server_names: mappings.map (fn (m:AccountMapping) = (m.account, m.kid)) }
+
+  def mappings self -> Array[AccountMapping]
+    _call1 = self.users.map fn (u:String)
+      _opt0 = self.server_names.get u
+      AccountMapping { account: u, kid: _opt0 ?? u }
+    _call1
+
+
+## What each operating system provides.
+pub protocol Platform
+  ## Local accounts, reported to the server so a parent can assign them to kids.
+  ## Default: none, and the configured users stay as they are.
+  def local_accounts self -> Array[LocalAccount]
+    []
+  ## An account is no longer limited: undo anything mirrored into the OS for it.
+  def release_user self _user:String -> ()
+    ()
+  ## Interactive sessions that belong to people (not greeters or services).
+  def sessions self -> Result[Array[Session], String]
+  def lock self session:Session -> Result[(), String]
+  ## End all of `user`'s sessions.
+  def end_sessions self user:String sessions:Array[Session] -> Result[(), String]
+  ## Accounts that can approve time with "My parent is here". Default: none listed.
+  def admins self -> Array[String]
+    []
+  ## Called each tick for a session whose user is allowed to be on, e.g. to make sure the
+  ## warning app is running in it. Default: nothing.
+  def on_allowed_session self _session:Session -> ()
+    ()
+  ## Called after every tick so the platform can mirror the rules into the OS itself
+  ## (Windows logon hours). `now` is the trusted current time. Default: nothing.
+  def sync_os_restrictions self _user:String _state:State _now:datetime.DateTime -> ()
+    ()
+
+@derive(Default)
+struct Tracking
+  ## Active seconds not yet folded into a whole minute of usage.
+  seconds: u64
+  ## When the user's sessions were first found out of time, for the lock-then-end grace.
+  denied_since: Option[i64]
+  ## The smallest warning threshold already shown, reset when time is added.
+  last_warning: Option[u32]
+  last_request: Option[i64]
+  ## Whether the user was signed in while still allowed at the last tick. The grace period is
+  ## only for time running out mid-session; signing in while already out of time gets none.
+  in_allowed_session: bool
+  ## Set after the first enforcement since the agent started. Sessions that already exist at
+  ## that point (the agent was just installed or restarted) get the grace period.
+  seen: bool
+
+impl Tracking
+  pub def default -> Tracking
+    Tracking
+      seconds: 0
+      denied_since: None
+      last_warning: None
+      last_request: None
+      in_allowed_session: false
+      seen: false
+  pub def default_val -> Tracking = Tracking.default
+
+pub struct Agent[P: Platform]
+  config: Config
+  managed: Mutex[Managed]
+  platform: P
+  state: Mutex[State]
+  tracking: Mutex[Dict[String, Tracking]]
+  api: Option[ServerApi]
+  warnings: Channel[(String, u32)]
+  ## Times of recent wrong "My parent is here" passwords, for the lockout.
+  parent_failures: Mutex[Array[i64]]
+  ## Set once the first sync with the server has been attempted. Nothing is enforced before
+  ## then, so a fresh install or restart never acts on a missing or stale schedule.
+  synced_once: sync.AtomicBool
+  ## Ticks early when poked, e.g. by Windows the moment someone signs in.
+  wake: Notify
+  ## How far this machine's clock is behind the server's. Setting the PC's clock back (in
+  ## the BIOS, say) doesn't buy time while the server is reachable.
+  clock_offset: Mutex[TimeDelta]
+  ## The last quick lock carried out for each kid (server username), so a quick lock whose
+  ## acknowledgement didn't reach the server isn't carried out again.
+  quick_locks_done: Mutex[Dict[String, i64]]
+
+## After an out-of-time sign-in is sent back to the sign-in screen, how long until it's ended.
+const FRESH_SIGN_IN_GRACE: i64 = 10 * 1000
+## Clock differences smaller than this are network delay and rounding, not tampering.
+const CLOCK_TOLERANCE: TimeDelta = TimeDelta.seconds 90
+## The smallest warning threshold that `remaining` has reached, if any.
+pub def warning_bucket remaining:u32 -> Option[u32]
+  (WARNING_THRESHOLDS.filter (fn (t) = remaining <= t)).min
+
+impl[P: Platform] Agent[P]
+  pub def new config:Config platform:P -> Result[Agent[P], String]
+    (fs.mkdir_p config.state_dir)?
+    state = (State.load config.state_dir)?
+    _mv3 = do
+      _m2 = config.server
+      match _m2
+        Some(base) -> Some ((ServerApi.new base config.token config.ca_file config.server_fingerprint)?)
+        None ->
+          log.warn "no server configured, running on cached policy only"
+          None
+    api = _mv3
+    log.info ("users=${config.users} host=${config.host} " + "screentime client starting")
+    _mv7 = do
+      _ms4 = state.trusted_time
+      mut _mf5 = false
+      mut _mres6: Option[TimeDelta] = None
+      if not _mf5
+        if (_ms4.is_some)
+          mut trusted = (_ms4.unwrap)
+          if ((trusted - datetime.Utc.now) > CLOCK_TOLERANCE)
+            _mf5 = true
+            log.warn ("seconds=${(trusted - datetime.Utc.now).num_seconds} " + "this computer's clock is behind the last time seen; not letting time run backwards")
+            _mres6 = Some (trusted - datetime.Utc.now)
+      if not _mf5
+        _mf5 = true
+        _mres6 = Some (TimeDelta.zero)
+      _mres6.unwrap
+    offset = _mv7
+    config_has_no_server = api.is_none
+    _mv9 = do
+      _m8 = state.account_map
+      match _m8
+        Some(map) -> Managed.from_mappings map
+        None -> Managed { users: config.users, server_names: config.server_names }
+    managed = _mv9
+    _ch10 = make_chan[i64] 0
+    Ok (Agent { managed: Mutex.new managed, config: config, platform: platform, state: Mutex.new state, tracking: Mutex.new (Dict {}), api: api, warnings: (_ch10, _ch10).0, parent_failures: Mutex.new [], synced_once: sync.AtomicBool.new config_has_no_server, wake: sync.Notify.new, clock_offset: Mutex.new offset, quick_locks_done: Mutex.new (Dict {}) })
+
+  def managed_users self -> Array[String]
+    self.managed.get.users
+
+  ## The limited account's own spelling of `user` (Windows names are case-insensitive).
+  def managed_name self user:String -> Option[String]
+    _mtx11 = self.managed
+    mut m = _mtx11.raw_lock
+    mut _held12 = true
+    defer
+      if _held12
+        _mtx11.raw_store m
+        _mtx11.unlock
+    m.users.find (fn (u:String) = if (false) == true then (u.eq_ignore_ascii_case user) else (u == user))
+
+  def is_managed self user:String -> bool
+    (self.managed_name user).is_some
+
+  ## The kid (server username) a limited account counts against.
+  def server_name self user:String -> String
+    _opt13 = self.managed.get.server_names.get user
+    _opt13 ?? user
+
+  ## Report this computer's accounts and adopt the server's mapping of them to kids.
+  def sync_accounts self api:ServerApi -> ()
+    mut accounts = self.platform.local_accounts
+    if accounts.is_empty
+      return ()
+    for _a in accounts
+      mut a = _a
+      if (not a.admin) and (self.config.is_managed a.name)
+        a.configured_kid = Some (self.config.server_name a.name)
+    _mv15 = do
+      _m14 = api.accounts (AccountsReport { accounts: accounts })
+      match _m14
+        Ok(reply) -> reply
+        Err(e) ->
+          log.debug "account sync unavailable: $e"
+          return ()
+          ()
+    reply = _mv15
+    new = Managed.from_mappings reply.limited
+    _mrp16 = self.managed.get
+    self.managed.set new
+    old = _mrp16
+    for user in old.users.filter (fn (u) = not (new.users.contains u))
+      log.info ("user=$user " + "no longer limited")
+      self.platform.release_user user
+    for m in reply.limited.filter (fn (m) = (old.server_names.get m.account) != (Some m.kid))
+      log.info ("user=${m.account} kid=${m.kid} " + "limited as")
+    mut state = self.state.raw_lock
+    state.account_map = Some new.mappings
+    state.parent_pin_hash = reply.parent_pin_hash
+    self.state.raw_store state
+    self.state.unlock
+
+  ## Check sessions now instead of at the next regular tick.
+  pub def wake self -> ()
+    self.wake.notify_one
+
+  ## The current time, corrected by the server's clock when it disagrees with this machine's.
+  pub def now_utc self -> datetime.DateTime
+    datetime.Utc.now.add_duration self.clock_offset.get
+
+  ## The trusted current time on the local wall clock, which schedules are written in.
+  pub def now self -> NaiveDateTime
+    self.now_utc.to_local.naive_local
+
+  def note_server_time self server:datetime.DateTime -> ()
+    offset = server.signed_duration_since datetime.Utc.now
+    abs_off = if offset.secs < 0 then datetime.duration_new (0 - offset.secs) (0 - offset.nanos) else offset
+    _offset17 = if abs_off < CLOCK_TOLERANCE then TimeDelta.zero else offset
+    _mtx18 = self.clock_offset
+    mut current = _mtx18.raw_lock
+    mut _held19 = true
+    defer
+      if _held19
+        _mtx18.raw_store current
+        _mtx18.unlock
+    _abs20 = datetime.duration_new (_offset17.secs - current.secs) (_offset17.nanos - current.nanos)
+    _abs20_pos = if _abs20.secs < 0 then datetime.duration_new (0 - _abs20.secs) (0 - _abs20.nanos) else _abs20
+    if _abs20_pos >= CLOCK_TOLERANCE
+      log.warn ("seconds=${_offset17.num_seconds} " + "this computer's clock disagrees with the server; using the server's time")
+    current = _offset17
+
+  ## Tick forever and keep syncing with the server in the background.
+  pub def run self -> ()
+    bg_self = self
+    _sp21 = fn ()
+      bg_self.sync_loop
+    spawn _sp21
+    mut last = os_monotonic_ms ()
+    while true
+      sync.sleep_ms TICK
+      elapsed = (os_monotonic_ms ()) - last
+      last = os_monotonic_ms ()
+      if let Err(_ifb22) = self.tick elapsed
+        e = _ifb22
+        log.error "tick failed: $e"
+
+  def tick self elapsed:i64 -> Result[(), String]
+    now_utc = self.now_utc
+    now = now_utc.to_local.naive_local
+    today = now.date
+    sessions = self.platform.sessions?
+    for user in self.managed_users
+      mine: Array[Session] = sessions.filter (fn (s) = (self.managed_name s.user) == (Some user))
+      in_use = mine.any (fn (s:Session) = s.in_use)
+      _blk24 = do
+        mut state = self.state.raw_lock
+        mut tracking = self.tracking.raw_lock
+        mut t = tracking.get user ?? Tracking.default_val
+        if (in_use and true)
+          _mn23 = TICK * 2
+          t.seconds += trunc_u64 ((if (elapsed < _mn23) == true then elapsed else _mn23) / 1000)
+          while t.seconds >= 60
+            t.seconds -= 60
+            state.add_minute user today
+        tracking.insert user t
+        self.tracking.raw_store tracking
+        self.tracking.unlock
+        self.platform.sync_os_restrictions user state now_utc
+        dec = (state.decide user now).0
+        self.state.raw_store state
+        self.state.unlock
+        dec
+      decision = _blk24
+      if self.synced_once.load 0
+        self.enforce user mine decision
+    mut state = self.state.raw_lock
+    _mx25 = state.trusted_time
+    _mx26 = Some now_utc
+    state.trusted_time = if (_mx25 > _mx26) == true then _mx25 else _mx26
+    _save_res = state.save self.config.state_dir
+    self.state.raw_store state
+    self.state.unlock
+    _save_res
+
+  def enforce self user:String sessions:Array[Session] decision:Decision -> ()
+    _tmtx = self.tracking
+    mut tracking = _tmtx.raw_lock
+    defer
+      _tmtx.raw_store tracking
+      _tmtx.unlock
+    mut t = tracking.get user ?? Tracking.default_val
+    if not t.seen
+      t.seen = true
+      t.in_allowed_session = not sessions.is_empty
+    remaining = match decision
+      Decision.Allowed(remaining_minutes) ->
+        if t.denied_since.is_some
+          t.denied_since = None
+          log.info ("user=$user " + "time available again, enforcement lifted")
+        t.in_allowed_session = not sessions.is_empty
+        for s in sessions.filter (fn (s:Session) = s.in_use)
+          self.platform.on_allowed_session s
+        remaining_minutes
+      Decision.Denied(reason) ->
+        match reason
+          DenyReason.NoPolicy ->
+            tracking.insert user t
+            return ()
+          _ -> ()
+        if sessions.is_empty
+          t.denied_since = None
+          t.in_allowed_session = false
+          tracking.insert user t
+          return ()
+        if (not t.in_allowed_session) and (t.denied_since.is_none_or (fn (at) = ((os_monotonic_ms ()) - at) >= FRESH_SIGN_IN_GRACE))
+          if sessions.any (fn (s:Session) = not s.locked)
+            log.info ("user=$user reason=$reason " + "signed in or unlocked while out of time, locking again")
+          for s in sessions.filter (fn (s:Session) = not s.locked)
+            if let Err(_ifb31) = self.platform.lock s
+              e = _ifb31
+              log.warn ("user=$user session=${s.id} " + "lock failed: $e")
+          if t.denied_since.is_some and self.config.sign_out
+            if let Err(_ifb32) = self.platform.end_sessions user sessions
+              mut e = _ifb32
+              log.error ("user=$user " + "ending sessions failed: $e")
+            t.denied_since = None
+          else
+            t.denied_since = Some (os_monotonic_ms ())
+          tracking.insert user t
+          return ()
+        t.in_allowed_session = false
+        since = match t.denied_since
+          Some(existing_since) -> existing_since
+          None ->
+            log.info ("user=$user reason=$reason " + "out of time, locking sessions")
+            ns = os_monotonic_ms ()
+            t.denied_since = Some ns
+            ns
+        for s in sessions.filter (fn (s:Session) = not s.locked)
+          if let Err(_ifb35) = self.platform.lock s
+            e = _ifb35
+            log.warn ("user=$user session=${s.id} " + "lock failed: $e")
+        if self.config.sign_out and (((os_monotonic_ms ()) - since) >= self.config.grace)
+          log.info ("user=$user " + "grace period over, ending sessions")
+          if let Err(_ifb36) = self.platform.end_sessions user sessions
+            mut e = _ifb36
+            log.error ("user=$user " + "ending sessions failed: $e")
+        tracking.insert user t
+        return ()
+        None
+    _m38 = remaining.and_then warning_bucket
+    mut _mf39 = false
+    if not _mf39
+      if (_m38.is_some)
+        mut bucket = (_m38.unwrap)
+        if (not sessions.is_empty)
+          _mf39 = true
+          if t.last_warning.is_none_or (fn (last) = bucket < last)
+            t.last_warning = Some bucket
+            minutes = remaining ?? bucket
+            log.info ("user=$user minutes=$minutes " + "warning")
+            if (self.warnings.send (user, minutes)) == true then Ok () else Err "closed"
+    if not _mf39
+      if (_m38.is_some)
+        _mf39 = true
+        ()
+    if not _mf39
+      if (_m38.is_none)
+        _mf39 = true
+        t.last_warning = None
+    tracking.insert user t
+
+  def sync_loop self -> ()
+    _le40 = self.api
+    if _le40.is_none
+      return ()
+    mut api = (_le40.unwrap)
+    while true
+      sync.sleep_ms SYNC
+      self.sync_accounts api
+      for user in self.managed_users
+        server_user = self.server_name user
+        _m41 = api.policy server_user
+        mut _mf42 = false
+        if not _mf42
+          if (_m41.is_ok)
+            mut p = ((_m41.unwrap)).0
+            mut server_time = ((_m41.unwrap)).1
+            if (p.username == server_user)
+              _mf42 = true
+              if let Some(_ifb43) = server_time
+                t = _ifb43
+                self.note_server_time t
+              if let Some(_ifb44) = p.quick_lock
+                id = _ifb44
+                self.quick_lock api server_user id
+              mut _st_pol = self.state.raw_lock
+              old = _st_pol.policies.insert user p
+              self.state.raw_store _st_pol
+              self.state.unlock
+              if old != (Some p)
+                self.wake
+        if not _mf42
+          if (_m41.is_ok)
+            mut p = ((_m41.unwrap)).0
+            _mf42 = true
+            log.warn ("user=$user got=${p.username} " + "server sent policy for wrong user")
+        if not _mf42
+          match _m41
+            Err(e) ->
+              _mf42 = true
+              log.warn ("user=$user " + "policy fetch failed: $e")
+            _ -> ()
+        today = self.now.date
+        _blk45 = do
+          mut state = self.state.get
+          UsageReport { username: server_user, host: self.config.host, day: today, active_minutes: state.used_minutes user today, local_bonus_minutes: state.local_bonus user today }
+        report = _blk45
+        if let Err(_ifb46) = api.report_usage report
+          e = _ifb46
+          log.warn ("user=$user " + "usage report failed: $e")
+      mut _st_pend = self.state.raw_lock
+      pending = _st_pend.pending_requests
+      _st_pend.pending_requests = []
+      self.state.raw_store _st_pend
+      self.state.unlock
+      mut unsent = []
+      for req in pending
+        if let Err(_ifb47) = api.request_time req
+          mut e = _ifb47
+          log.warn ("user=${req.username} " + "queued time request still failing: $e")
+          unsent.push req
+      mut state = self.state.raw_lock
+      state.pending_requests.extend unsent
+      if let Err(_ifb48) = state.save self.config.state_dir
+        mut e = _ifb48
+        log.error "saving state failed: $e"
+      self.state.raw_store state
+      self.state.unlock
+      self.synced_once.store true 0
+
+  ## Carry out a parent's quick lock and acknowledge it to the server.
+  def quick_lock self api:ServerApi kid:String id:i64 -> ()
+    if not (self.carry_out_quick_lock kid id)
+      return ()
+    if let Err(_ifb49) = api.ack_quick_lock kid id
+      e = _ifb49
+      log.warn ("kid=$kid id=$id " + "acknowledging the quick lock failed: $e")
+
+  ## Lock every unlocked session of the kid's accounts once. Nothing keeps them locked:
+  ## unlocking again works as usual, and usage and the kid's limits are untouched. False when
+  ## the sessions couldn't be listed, to try again at the next sync while the server offers it.
+  def carry_out_quick_lock self kid:String id:i64 -> bool
+    if (self.quick_locks_done.get.get kid).is_some_and (fn (done) = done >= id)
+      return true
+    _sess_res = self.platform.sessions
+    if _sess_res.is_err
+      log.warn ("kid=$kid " + "listing sessions for a quick lock failed: ${_sess_res.unwrap_err}")
+      return false
+    sessions = _sess_res.unwrap
+    _call52 = sessions.filter fn (s)
+      (not s.locked) and ((self.managed_name s.user).is_some_and (fn (u) = (self.server_name u) == kid))
+    mine: Array[Session] = _call52
+    log.info ("kid=$kid id=$id sessions=${mine.length} " + "quick lock")
+    for s in mine
+      if let Err(_ifb53) = self.platform.lock s
+        e = _ifb53
+        log.warn ("kid=$kid session=${s.id} " + "quick lock failed: $e")
+    mut _qld = self.quick_locks_done.raw_lock
+    _qld.insert kid id
+    self.quick_locks_done.raw_store _qld
+    self.quick_locks_done.unlock
+    true
+
+  ## Serve one client of the local socket or pipe: JSON lines in, JSON lines out.
+  pub def handle_connection self stream:net.UnixStream -> Result[(), String]
+    mut s = stream
+    while true
+      mut line = ""
+      n = (s.read_line line)?
+      if n <= 0
+        break
+      line_t = line.trim
+      if line_t.is_empty
+        continue
+      mut is_sub = false
+      mut sub_user = ""
+      mut response = SocketResponse.Error "bad request"
+      match json.try_parse line_t
+        Ok(_j) ->
+          match SocketRequest.from_json (json.stringify _j)
+            Ok(req) ->
+              match req
+                SocketRequest.Subscribe(username) ->
+                  is_sub = true
+                  sub_user = username
+                _ ->
+                  response = self.answer req
+            Err(e) ->
+              response = SocketResponse.Error "bad request: $e"
+        Err(e) ->
+          response = SocketResponse.Error "bad request: $e"
+      if is_sub
+        return self.stream_warnings sub_user s
+      (write_line s response)?
+    Ok ()
+
+  def stream_warnings self username:String inout writer:net.UnixStream -> Result[(), String]
+    _le59 = self.managed_name username
+    if _le59.is_none
+      return write_line writer SocketResponse.Unmanaged
+    mut username = (_le59.unwrap)
+    mut rx = self.warnings.subscribe
+    (write_line writer (self.status username))?
+    while true
+      _rcv60 = rx.recv
+      _m61 = if (_rcv60.is_some) == true then Ok (_rcv60.unwrap) else Err "closed"
+      mut _mf62 = false
+      if not _mf62
+        if (_m61.is_ok)
+          mut user = ((_m61.unwrap)).0
+          mut minutes = ((_m61.unwrap)).1
+          if (user == username)
+            _mf62 = true
+            (write_line writer (SocketResponse.Warning minutes))?
+      if not _mf62
+        if (_m61.is_ok)
+          _mf62 = true
+          ()
+      if not _mf62
+        match _m61
+          Err(_vp63) ->
+            _mf62 = true
+            ()
+          _ -> ()
+      if not _mf62
+        match _m61
+          Err(_vp64) ->
+            _mf62 = true
+            return Ok ()
+          _ -> ()
+    ()
+
+  def status self username:String -> SocketResponse
+    _le65 = self.managed_name username
+    if _le65.is_none
+      return SocketResponse.Unmanaged
+    mut username = (_le65.unwrap)
+    (decision, used_minutes) = self.state.get.decide username self.now
+    SocketResponse.Decision decision used_minutes
+
+  def answer self request:SocketRequest -> SocketResponse
+    _mv78 = do
+      _ms66 = request
+      mut _mf67 = false
+      mut _mres68: Option[SocketResponse] = None
+      if not _mf67
+        match _ms66
+          SocketRequest.CheckLogin(username) ->
+            _mf67 = true
+            _mres68 = Some (self.status username)
+          _ -> ()
+      if not _mf67
+        match _ms66
+          SocketRequest.Status(username) ->
+            _mf67 = true
+            _mres68 = Some (self.status username)
+          _ -> ()
+      if not _mf67
+        match _ms66
+          SocketRequest.RequestTime(username, minutes, reason) ->
+            _mf67 = true
+            _le69 = self.managed_name username
+            if _le69.is_none
+              return SocketResponse.Unmanaged
+            mut username = (_le69.unwrap)
+            mut _tmtx_req = self.tracking
+            mut tracking = _tmtx_req.raw_lock
+            mut t = tracking.get username ?? Tracking.default_val
+            if t.last_request.is_some_and (fn (at) = ((os_monotonic_ms ()) - at) < REQUEST_COOLDOWN)
+              _tmtx_req.raw_store tracking
+              _tmtx_req.unlock
+              return SocketResponse.Error "A request was just sent. Please wait a couple of minutes."
+            t.last_request = Some (os_monotonic_ms ())
+            tracking.insert username t
+            _tmtx_req.raw_store tracking
+            _tmtx_req.unlock
+            _call71 = minutes.map fn (m)
+              _mn70 = 24 * 60
+              if (m < _mn70) == true then m else _mn70
+            _request72 = TimeRequest { username: self.server_name username, host: self.config.host, requested_minutes: _call71, reason: reason.map (fn (r) = (_ben_arr_take_str (_ben_utf8_chars r) (500 as i64)).string.join "") }
+            if let Some(_ifb73) = self.api
+              api = _ifb73
+              _m74 = api.request_time _request72
+              mut _mf75 = false
+              if not _mf75
+                if ((_m74.is_ok) and ((_m74.unwrap) == ()))
+                  _mf75 = true
+                  return SocketResponse.RequestSent
+              if not _mf75
+                match _m74
+                  Err(e) ->
+                    _mf75 = true
+                    log.warn "time request failed, queueing: $e"
+                  _ -> ()
+            mut _st_req = self.state.raw_lock
+            _st_req.pending_requests.push _request72
+            self.state.raw_store _st_req
+            self.state.unlock
+            _mres68 = Some (SocketResponse.RequestQueued)
+          _ -> ()
+      if not _mf67
+        match _ms66
+          SocketRequest.ParentGrant(username, minutes, admin, password) ->
+            _mf67 = true
+            _mres68 = Some (self.parent_grant username minutes admin password)
+          _ -> ()
+      if not _mf67
+        if (_ms66 == SocketRequest.ListUsers)
+          _mf67 = true
+          now = self.now
+          _state76 = self.state.get
+          _call77 = self.managed_users.map fn (u)
+            (decision, used_minutes) = _state76.decide u now
+            UserStatus { username: u, decision: decision, used_minutes: used_minutes }
+          users = _call77
+          _mres68 = Some (SocketResponse.Users users)
+      if not _mf67
+        if (_ms66 == SocketRequest.ListAdmins)
+          _mf67 = true
+          admins: Array[String] = self.platform.admins.filter (fn (a) = not (self.is_managed a))
+          last = self.state.get.last_admin.filter (fn (l) = admins.contains l)
+          _mres68 = Some (SocketResponse.Admins admins last)
+      if not _mf67
+        match _ms66
+          SocketRequest.Subscribe(_) ->
+            _mf67 = true
+            panic "handled by the connection loop"
+          _ -> ()
+      _mres68.unwrap
+    _mv78
+
+  def parent_grant self username:String minutes:u32 admin:String password:String -> SocketResponse
+    _le79 = self.managed_name username
+    if _le79.is_none
+      return SocketResponse.Unmanaged
+    mut username = (_le79.unwrap)
+    if (minutes == 0) or (minutes > (24 * 60))
+      return SocketResponse.Error "Choose between 1 minute and 24 hours."
+    locked = (self.state.get.policies.get username).is_some_and (fn (p) = p.locked)
+    if (locked and true)
+      log.warn ("admin=$admin user=$username " + "refused \"my parent is here\" grant: locked")
+      return SocketResponse.Error "A parent has locked this computer. Only they can unlock it, from Screen time."
+    mut _pf_mtx = self.parent_failures
+    mut failures = _pf_mtx.raw_lock
+    failures.retain (fn (at) = ((os_monotonic_ms ()) - at) < PARENT_LOCKOUT)
+    if failures.length >= PARENT_MAX_FAILURES
+      _pf_mtx.raw_store failures
+      _pf_mtx.unlock
+      return SocketResponse.Error "Too many wrong passwords. Try again in a few minutes."
+    failures.push (os_monotonic_ms ())
+    _pf_mtx.raw_store failures
+    _pf_mtx.unlock
+    _le83 = self.state.get.parent_pin_hash
+    if _le83.is_none
+      mut _f_pop = _pf_mtx.raw_lock
+      _f_pop.pop_opt
+      _pf_mtx.raw_store _f_pop
+      _pf_mtx.unlock
+      return SocketResponse.Error "Screen time has no password set yet."
+    mut pin_hash = (_le83.unwrap)
+    verified = (not (self.is_managed admin)) and (pin_matches pin_hash password)
+    if not verified
+      log.warn ("admin=$admin user=$username " + "refused \"my parent is here\" grant")
+      sync.sleep_ms PARENT_FAILURE_DELAY
+      return SocketResponse.Error "That password isn't right."
+    mut _f_clr = _pf_mtx.raw_lock
+    _f_clr.clear
+    _pf_mtx.raw_store _f_clr
+    _pf_mtx.unlock
+    mut state = self.state.raw_lock
+    state.add_local_grant username self.now minutes
+    state.last_admin = Some admin
+    if let Err(_ifb86) = state.save self.config.state_dir
+      e = _ifb86
+      log.error "saving state failed: $e"
+    self.state.raw_store state
+    self.state.unlock
+    log.info ("admin=$admin user=$username minutes=$minutes " + "parent granted time locally with the Screen time password")
+    SocketResponse.Granted minutes
+
+
+def pin_matches hash:String pin:String -> bool
+  (PasswordHash.new hash).is_ok_and (fn (h) = (Argon2.default_val.verify_password pin.bytes h).is_ok)
+
+def write_line inout writer:net.UnixStream response:SocketResponse -> Result[(), String]
+  line = "${response.to_json}\n"
+  (writer.write_bytes line.bytes)?
+  Ok ()
+
+@derive(Default)
+struct Fake
+  fake_log: Mutex[Array[String]]
+  fake_sessions: Mutex[Array[Session]]
+
+impl Fake
+  pub def default -> Fake
+    Fake
+      fake_log: Mutex.new ([])
+      fake_sessions: Mutex.new ([])
+  pub def default_val -> Fake = Fake.default
+
+impl Platform for Fake
+  def sessions self -> Result[Array[Session], String]
+    Ok self.fake_sessions.get
+  def lock self s:Session -> Result[(), String]
+    self.fake_log.with_lock (fn (_mg87) = _mg87.push "lock ${s.id}")
+    Ok ()
+  def end_sessions self user:String _unused2:Array[Session] -> Result[(), String]
+    self.fake_log.with_lock (fn (_mg88) = _mg88.push "end $user")
+    Ok ()
+
+def agent dir:Path grace:i64 -> Agent[Fake]
+  config = Config { server: None, token: None, ca_file: None, server_fingerprint: None, users: ["kid"], server_names: Dict {}, state_dir: dir, socket: dir.join "s", grace: grace, sign_out: true, host: "test", admin_group: "wheel", pam_service: "x", pam_confdir: None }
+  (Agent.new config Fake.default_val).unwrap
+
+def session -> Array[Session]
+  [Session { id: "1", user: "kid", in_use: true, locked: false }]
+
+def OUT -> Decision = Decision.Denied DenyReason.OutOfTime
+def OK -> Decision = Decision.Allowed (Some 30)
+@test
+def test_time_running_out_mid_session_locks_then_ends_after_grace -> ()
+  dir = fs.TempDir.new.unwrap
+  a = agent dir.path 50
+  a.enforce "kid" session OK
+  a.enforce "kid" session OUT
+  assert_eq a.platform.fake_log.get ["lock 1"]
+  sync.sleep_ms 60
+  a.enforce "kid" session OUT
+  assert_eq a.platform.fake_log.get ["lock 1", "lock 1", "end kid"]
+
+test "time_running_out_mid_session_locks_then_ends_after_grace"
+  test_time_running_out_mid_session_locks_then_ends_after_grace
+
+@test
+def test_without_sign_out_sessions_stay_locked_and_are_relocked -> ()
+  dir = fs.TempDir.new.unwrap
+  mut a = agent dir.path 1
+  a.config.sign_out = false
+  a.enforce "kid" session OK
+  a.enforce "kid" session OUT
+  sync.sleep_ms 5
+  a.enforce "kid" session OUT
+  a.enforce "kid" [] OUT
+  a.enforce "kid" session OUT
+  mut _tr_rk = a.tracking.raw_lock
+  mut _t_rk = (_tr_rk.get "kid").unwrap
+  _t_rk.denied_since = Some ((os_monotonic_ms ()) - FRESH_SIGN_IN_GRACE)
+  _tr_rk.insert "kid" _t_rk
+  a.tracking.raw_store _tr_rk
+  a.tracking.unlock
+  a.enforce "kid" session OUT
+  assert_eq a.platform.fake_log.get ["lock 1", "lock 1", "lock 1", "lock 1"]
+
+test "without_sign_out_sessions_stay_locked_and_are_relocked"
+  test_without_sign_out_sessions_stay_locked_and_are_relocked
+
+@test
+def test_a_quick_lock_locks_once_and_is_not_repeated -> ()
+  dir = fs.TempDir.new.unwrap
+  a = agent dir.path (120 * 1000)
+  a.platform.fake_sessions.set [Session { id: "1", user: "kid", in_use: true, locked: false }, Session { id: "2", user: "kid", in_use: false, locked: true }, Session { id: "3", user: "someone", in_use: true, locked: false }]
+  assert (a.carry_out_quick_lock "kid" 7)
+  assert_eq a.platform.fake_log.get ["lock 1"]
+  assert (a.carry_out_quick_lock "kid" 7)
+  assert (a.carry_out_quick_lock "kid" 6)
+  assert_eq a.platform.fake_log.get ["lock 1"]
+  a.enforce "kid" session OK
+  assert_eq a.platform.fake_log.get ["lock 1"]
+  assert (a.carry_out_quick_lock "kid" 8)
+  assert_eq a.platform.fake_log.get ["lock 1", "lock 1"]
+
+test "a_quick_lock_locks_once_and_is_not_repeated"
+  test_a_quick_lock_locks_once_and_is_not_repeated
+
+@test
+def test_no_time_can_be_approved_while_locked -> ()
+  dir = fs.TempDir.new.unwrap
+  a = agent dir.path (120 * 1000)
+  salt = (SaltString.encode_b64 "0123456789abcdef".bytes).unwrap
+  hash = "${(Argon2.default_val.hash_password "4321".bytes salt).unwrap}"
+  mut _st_lock = a.state.raw_lock
+  _st_lock.parent_pin_hash = Some hash
+  policy = screentime_common.Policy { username: "kid", day: a.now.date, daily_allowance_minutes: Some 0, bonus_minutes: 0, downtime: [], locked: true, taken_minutes: 0, quick_lock: None }
+  _st_lock.policies.insert "kid" policy
+  a.state.raw_store _st_lock
+  a.state.unlock
+  grant = SocketRequest.ParentGrant "kid" 30 "dad" "4321"
+  _ms89 = a.answer grant
+  mut _mr90: Option[bool] = Some false
+  mut _mm91 = false
+  if not _mm91
+    match _ms89
+      SocketResponse.Error(_) ->
+        _mm91 = true
+        _mr90 = Some (true)
+      _ -> ()
+  assert (_mr90 ?? false)
+  assert_eq (a.state.get.local_bonus "kid" a.now.date) 0
+
+test "no_time_can_be_approved_while_locked"
+  test_no_time_can_be_approved_while_locked
+
+@test
+def test_parent_pin_approves_time -> ()
+  dir = fs.TempDir.new.unwrap
+  a = agent dir.path (120 * 1000)
+  salt = (SaltString.encode_b64 "0123456789abcdef".bytes).unwrap
+  hash = "${(Argon2.default_val.hash_password "4321".bytes salt).unwrap}"
+  _ca92 = SocketRequest.ParentGrant "kid" 15 "dad" "4321"
+  _ms93 = a.answer _ca92
+  mut _mr94: Option[bool] = Some false
+  mut _mm95 = false
+  if not _mm95
+    match _ms93
+      SocketResponse.Error(_) ->
+        _mm95 = true
+        _mr94 = Some (true)
+      _ -> ()
+  assert (_mr94 ?? false)
+  mut _st_pin = a.state.raw_lock
+  _st_pin.parent_pin_hash = Some hash
+  a.state.raw_store _st_pin
+  a.state.unlock
+  _ca96 = SocketRequest.ParentGrant "kid" 15 "dad" "4321"
+  assert_eq (a.answer _ca96) (SocketResponse.Granted 15)
+  _ca97 = SocketRequest.ParentGrant "kid" 15 "dad" "1234"
+  _ms98 = a.answer _ca97
+  mut _mr99: Option[bool] = Some false
+  mut _mm100 = false
+  if not _mm100
+    match _ms98
+      SocketResponse.Error(_) ->
+        _mm100 = true
+        _mr99 = Some (true)
+      _ -> ()
+  assert (_mr99 ?? false)
+
+test "parent_pin_approves_time"
+  test_parent_pin_approves_time
+
+@test
+def test_already_signed_in_when_the_agent_starts_gets_the_grace_period -> ()
+  dir = fs.TempDir.new.unwrap
+  a = agent dir.path (120 * 1000)
+  a.enforce "kid" session OUT
+  assert_eq a.platform.fake_log.get ["lock 1"]
+
+test "already_signed_in_when_the_agent_starts_gets_the_grace_period"
+  test_already_signed_in_when_the_agent_starts_gets_the_grace_period
+
+@test
+def test_no_schedule_yet_never_ends_a_session -> ()
+  dir = fs.TempDir.new.unwrap
+  a = agent dir.path 1
+  none = Decision.Denied DenyReason.NoPolicy
+  a.enforce "kid" session none
+  sync.sleep_ms 5
+  a.enforce "kid" session none
+  assert (a.platform.fake_log.with_lock (fn (_mg101) = _mg101.is_empty))
+
+test "no_schedule_yet_never_ends_a_session"
+  test_no_schedule_yet_never_ends_a_session
+
+@test
+def test_signing_in_while_out_of_time_gets_no_grace -> ()
+  dir = fs.TempDir.new.unwrap
+  a = agent dir.path (120 * 1000)
+  a.enforce "kid" [] OUT
+  a.enforce "kid" session OUT
+  assert_eq a.platform.fake_log.get ["lock 1"]
+  mut _tr_fg = a.tracking.raw_lock
+  mut _t_fg = (_tr_fg.get "kid").unwrap
+  _t_fg.denied_since = Some ((os_monotonic_ms ()) - FRESH_SIGN_IN_GRACE)
+  _tr_fg.insert "kid" _t_fg
+  a.tracking.raw_store _tr_fg
+  a.tracking.unlock
+  a.enforce "kid" session OUT
+  assert_eq a.platform.fake_log.get ["lock 1", "lock 1", "end kid"]
+
+test "signing_in_while_out_of_time_gets_no_grace"
+  test_signing_in_while_out_of_time_gets_no_grace
+
+@test
+def test_signing_back_in_after_being_ended_gets_no_grace_either -> ()
+  dir = fs.TempDir.new.unwrap
+  a = agent dir.path 10
+  a.enforce "kid" session OK
+  a.enforce "kid" session OUT
+  sync.sleep_ms 20
+  a.enforce "kid" session OUT
+  a.enforce "kid" [] OUT
+  a.enforce "kid" session OUT
+  assert_eq (a.platform.fake_log.with_lock (fn (_mg102) = _mg102.last)).unwrap "lock 1"
+  assert_eq (a.platform.fake_log.get.filter (fn (l) = l == "end kid")).length 1
+
+test "signing_back_in_after_being_ended_gets_no_grace_either"
+  test_signing_back_in_after_being_ended_gets_no_grace_either
+
+@test
+def test_warning_buckets -> ()
+  assert_eq (warning_bucket 30) None
+  assert_eq (warning_bucket 10) (Some 10)
+  assert_eq (warning_bucket 7) (Some 10)
+  assert_eq (warning_bucket 5) (Some 5)
+  assert_eq (warning_bucket 1) (Some 1)
+  assert_eq (warning_bucket 0) (Some 1)
+
+test "warning_buckets"
+  test_warning_buckets
+

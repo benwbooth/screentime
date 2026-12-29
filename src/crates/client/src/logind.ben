@@ -1,0 +1,146 @@
+## Auto-ported from logind.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import path
+import dbus
+from dbus import CacheProperties
+from dbus import ZbusConn as Connection
+
+type OwnedObjectPath = String
+struct ManagerProxy
+  proxy: dbus.ZbusProxy
+
+struct ManagerProxyBuilder
+  conn: dbus.ZbusConn
+  dest: String
+  path: String
+  iface: String
+  cache: dbus.CacheProperties
+
+impl ManagerProxyBuilder
+  pub def path self p:String -> Result[ManagerProxyBuilder, String]
+    mut next = self
+    next.path = p
+    Ok next
+  pub def destination self d:String -> Result[ManagerProxyBuilder, String]
+    mut next = self
+    next.dest = d
+    Ok next
+  pub def interface self i:String -> Result[ManagerProxyBuilder, String]
+    mut next = self
+    next.iface = i
+    Ok next
+  pub def cache_properties self c:dbus.CacheProperties -> ManagerProxyBuilder
+    mut next = self
+    next.cache = c
+    next
+  pub def build self -> Result[ManagerProxy, String]
+    px = (dbus.zbus_proxy self.conn self.dest self.path self.iface)?
+    Ok (ManagerProxy { proxy: px })
+
+impl ManagerProxy
+  pub def new conn:dbus.ZbusConn -> Result[ManagerProxy, String]
+    px = (dbus.zbus_proxy conn "org.freedesktop.login1" "/org/freedesktop/login1" "org.freedesktop.login1.Manager")?
+    Ok (ManagerProxy { proxy: px })
+  pub def builder conn:dbus.ZbusConn -> ManagerProxyBuilder
+    ManagerProxyBuilder { conn: conn, dest: "org.freedesktop.login1", path: "/org/freedesktop/login1", iface: "org.freedesktop.login1.Manager", cache: dbus.CacheProperties.Yes }
+  pub def list_sessions self -> Result[Array[(String, u32, String, String, String)], String]
+    self.proxy.call_list_sessions
+  pub def lock_session self session_id:String -> Result[(), String]
+    self.proxy.call_void "LockSession" [session_id]
+  pub def terminate_user self uid:u32 -> Result[(), String]
+    self.proxy.call_void_u32 "TerminateUser" (uid as i64)
+
+struct SessionProxy
+  proxy: dbus.ZbusProxy
+
+struct SessionProxyBuilder
+  conn: dbus.ZbusConn
+  dest: String
+  path: String
+  iface: String
+  cache: dbus.CacheProperties
+
+impl SessionProxyBuilder
+  pub def path self p:String -> Result[SessionProxyBuilder, String]
+    mut next = self
+    next.path = p
+    Ok next
+  pub def destination self d:String -> Result[SessionProxyBuilder, String]
+    mut next = self
+    next.dest = d
+    Ok next
+  pub def interface self i:String -> Result[SessionProxyBuilder, String]
+    mut next = self
+    next.iface = i
+    Ok next
+  pub def cache_properties self c:dbus.CacheProperties -> SessionProxyBuilder
+    mut next = self
+    next.cache = c
+    next
+  pub def build self -> Result[SessionProxy, String]
+    px = (dbus.zbus_proxy self.conn self.dest self.path self.iface)?
+    Ok (SessionProxy { proxy: px })
+
+impl SessionProxy
+  pub def new conn:dbus.ZbusConn -> Result[SessionProxy, String]
+    px = (dbus.zbus_proxy conn "org.freedesktop.login1" "/" "org.freedesktop.login1.Session")?
+    Ok (SessionProxy { proxy: px })
+  pub def builder conn:dbus.ZbusConn -> SessionProxyBuilder
+    SessionProxyBuilder { conn: conn, dest: "org.freedesktop.login1", path: "/", iface: "org.freedesktop.login1.Session", cache: dbus.CacheProperties.Yes }
+  pub def active self -> Result[bool, String]
+    self.proxy.get_property_bool "Active"
+  pub def remote self -> Result[bool, String]
+    self.proxy.get_property_bool "Remote"
+  pub def locked_hint self -> Result[bool, String]
+    self.proxy.get_property_bool "LockedHint"
+  pub def r_class self -> Result[String, String]
+    self.proxy.get_property_string "Class"
+
+@derive(Debug)
+pub struct SessionInfo
+  id: String
+  uid: u32
+  user: String
+  active: bool
+  remote: bool
+  locked: bool
+  r_class: String
+
+impl SessionInfo
+  ## Whether this session is being used right now and should consume screen time.
+  pub def counts_as_use self -> bool
+    ((self.r_class == "user") and (not self.locked)) and (self.active or self.remote)
+
+
+pub struct Logind
+  conn: dbus.ZbusConn
+
+impl Logind
+  pub def connect -> Result[Logind, String]
+    Ok (Logind { conn: dbus.zbus_system? })
+
+  def manager self -> Result[ManagerProxy, String]
+    ManagerProxy.new self.conn
+
+  pub def sessions self -> Result[Array[SessionInfo], String]
+    mut out: Array[SessionInfo] = []
+    for _for0 in (self.manager?).list_sessions?
+      mut id = _for0.0
+      mut uid = _for0.1
+      mut user = _for0.2
+      mut _seat = _for0.3
+      mut path = _for0.4
+      s = ((((SessionProxy.builder self.conn).path path)?).cache_properties CacheProperties.No).build?
+      _le1 = s.r_class
+      if _le1.is_err
+        continue
+      mut r_class = (_le1.unwrap)
+      out.push (SessionInfo { id: id, uid: uid, user: user, active: s.active ?? false, remote: s.remote ?? false, locked: s.locked_hint ?? false, r_class: r_class })
+    Ok out
+
+  pub def lock_session self id:String -> Result[(), String]
+    Ok (((self.manager?).lock_session id)?)
+
+  pub def terminate_user self uid:u32 -> Result[(), String]
+    Ok (((self.manager?).terminate_user uid)?)
+
+

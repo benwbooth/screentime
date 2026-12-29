@@ -1,0 +1,46 @@
+## Shared Wi-Fi controller synchronization state used by `AppState` and `wifi`.
+import sync
+from sync import Notify
+
+## What the server last did to the router, for the UI.
+@derive(Debug, Default, Json)
+pub struct RouterStatus
+  ## What the server last set the Wi-Fi to; `None` until it has since starting.
+  on: Option[bool]
+  last_changed_at: Option[String]
+  last_error: Option[String]
+  last_error_at: Option[String]
+
+impl RouterStatus
+  pub def default -> RouterStatus
+    RouterStatus
+      on: None
+      last_changed_at: None
+      last_error: None
+      last_error_at: None
+  pub def default_val -> RouterStatus = RouterStatus.default
+
+@derive(Default)
+pub struct Wifi
+  settings: Mutex[()]
+  ## Held while a router script runs.
+  router_busy: Mutex[()]
+  router: Mutex[RouterStatus]
+  wake: Notify
+
+impl Wifi
+  pub def default -> Wifi
+    Wifi
+      settings: Mutex.new (())
+      router_busy: Mutex.new (())
+      router: Mutex.new (RouterStatus.default_val)
+      wake: Notify.default_val
+  pub def default_val -> Wifi = Wifi.default
+
+impl Wifi
+  pub def router_status self -> RouterStatus
+    self.router.get
+
+  ## Look at the schedule again now, e.g. after time was added or a lock changed.
+  pub def poke self -> ()
+    self.wake.notify_one

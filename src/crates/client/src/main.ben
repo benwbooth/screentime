@@ -1,0 +1,80 @@
+## Auto-ported from main.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import fs
+import path
+import log
+import net
+import screentime_client.parent as parent
+import screentime_common
+from screentime_client.agent import Agent
+from screentime_client.agent import Platform
+from screentime_client.agent import Session
+from screentime_client.config import Config
+from screentime_client.logind import Logind
+from net import UnixListener
+from net import IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UnixStream, UnixListener, TcpStream, TcpListener
+
+## The Linux daemon: logind for sessions, PAM for "My parent is here", a Unix socket for
+## the PAM module, greeter and CLI.
+struct Linux
+  logind: Logind
+  admin_group: String
+
+impl Platform for Linux
+  def sessions self -> Result[Array[Session], String]
+    Ok (((self.logind.sessions?).filter (fn (s) = s.r_class == "user")).map (fn (s) = Session { in_use: s.counts_as_use, locked: s.locked, id: s.id, user: s.user }))
+  def lock self session:Session -> Result[(), String]
+    self.logind.lock_session session.id
+  def end_sessions self user:String _sessions:Array[Session] -> Result[(), String]
+    _ctx0 = (((self.logind.sessions?).find (fn (s) = s.user == user)).map (fn (s) = s.uid))
+    uid = (if (_ctx0.is_ok) == true then Ok (_ctx0.unwrap) else Err "no session left to end")?
+    self.logind.terminate_user uid
+  def local_accounts self -> Array[screentime_common.LocalAccount]
+    admins = parent.group_members self.admin_group
+    parent.human_accounts.map (fn (name) = screentime_common.LocalAccount { admin: admins.contains name, name: name, configured_kid: None })
+  def admins self -> Array[String]
+    (parent.group_members self.admin_group).filter (fn (u) = u != "root")
+
+def bind_socket path:Path -> Result[UnixListener, String]
+  if let Some(_ifb1) = Some (path.parent)
+    dir = _ifb1
+    (fs.mkdir_p dir)?
+  fs.remove_file path
+  _ctx2 = (UnixListener.bind path)
+  listener = (if (_ctx2.is_ok) == true then Ok (_ctx2.unwrap) else Err "binding ${path.display}")?
+  (fs.set_permissions path (fs.from_mode 0o666))?
+  Ok listener
+
+pub def main -> Result[(), String]
+  config = Config.from_env?
+  platform = Linux { logind: Logind.connect?, admin_group: config.admin_group }
+  listener = (bind_socket config.socket)?
+  agent = (Agent.new config platform)?
+  server = agent
+  _sp8 = fn ()
+    while true
+      _m3 = listener.accept
+      mut _mf4 = false
+      if not _mf4
+        if (_m3.is_ok)
+          conn_stream = _m3.unwrap
+          _mf4 = true
+          _agent5 = server
+          _sp7 = fn ()
+            if let Err(_ifb6) = _agent5.handle_connection conn_stream
+              e = _ifb6
+              log.debug "socket connection ended: $e"
+              ()
+            else
+              ()
+          spawn _sp7
+      if not _mf4
+        match _m3
+          Err(e) ->
+            _mf4 = true
+            log.error "accept failed: $e"
+          _ -> ()
+    ()
+  spawn _sp8
+  agent.run
+  Ok ()
+

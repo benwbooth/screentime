@@ -1,0 +1,450 @@
+## Auto-ported from wifi.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import json
+import datetime
+import sqlite
+import log
+import sqlx
+import db
+import script
+import sync
+import reqwest
+import url
+from datetime import Local
+from datetime import Utc
+from screentime_common import Decision
+from screentime_common import UsageReport
+from screentime_common import evaluate
+from sqlx import SqlitePool
+from sync import Notify
+from app_state import AppState
+from wifi_types import RouterStatus
+from wifi_types import Wifi
+from url import ParsedUrl
+
+def _ben_trim_end_matches s:String pat:String -> String
+  if pat.is_empty
+    return s
+  mut cur = s
+  while cur.ends_with pat
+    cur = cur[0:(cur.length - pat.length)]
+  cur
+def _ben_utf8_chars s:String -> Array[String]
+  mut out: Array[String] = []
+  n = s.length
+  mut i: i64 = 0
+  while i < n
+    b = str_byte_at s i
+    mut step: i64 = 1
+    if (b & 248) == 240
+      step = 4
+    elif (b & 240) == 224
+      step = 3
+    elif (b & 224) == 192
+      step = 2
+    mut end = i + step
+    if end > n
+      end = n
+    out.push s[i:end]
+    i = end
+  out
+## The built-in user that stands for the Wi-Fi.
+pub const USER: String = "wifi"
+## The "computer" its minutes are recorded under.
+pub const HOST: String = "router"
+## How often the controller looks at the schedule even when nothing woke it.
+const TICK: i64 = 15 * 1000
+## Wait before trying the router again after it failed.
+const RETRY_AFTER: i64 = 60 * 1000
+## After a refused login, wait longer: the router locks the admin out after repeated tries.
+const RETRY_AFTER_BAD_PASSWORD: i64 = (15 * 60) * 1000
+
+
+@derive(Debug, Eq)
+pub struct Row
+  enabled: bool
+  router_url: String
+  router_user: String
+  router_password: Option[String]
+  script_on: Option[String]
+  script_off: Option[String]
+  script_status: Option[String]
+
+impl Row
+  pub def from_row r:sqlite.Row -> Result[Row, String]
+    Ok (Row { enabled: r.get_bool_by "enabled", router_url: r.get_text_by "router_url", router_user: r.get_text_by "router_user", router_password: r.get_opt_text_by "router_password", script_on: r.get_opt_text_by "script_on", script_off: r.get_opt_text_by "script_off", script_status: r.get_opt_text_by "script_status" })
+
+impl Row
+  pub def password_set self -> bool
+    self.router_password.is_some_and (fn (p:String) = not p.is_empty)
+
+  ## The script that does `which`, the built-in one unless it was changed.
+  pub def script self which:Script -> String
+    _mv0 = do
+      match which
+        Script.On -> (self.script_on, script.DEFAULT_ON)
+        Script.Off -> (self.script_off, script.DEFAULT_OFF)
+        Script.Status -> (self.script_status, script.DEFAULT_STATUS)
+    (saved, default) = _mv0
+    (saved.filter (fn (s) = not s.trim.is_empty)) ?? default
+
+  pub def router_config self -> script.RouterConfig
+    script.RouterConfig { url: self.router_url, user: self.router_user, password: self.router_password ?? "" }
+
+
+@derive(Debug, Eq, FromJson, Json)
+@serde(rename_all = "lowercase")
+pub enum Script
+  On
+  Off
+  Status
+
+## Run one of the router scripts, one at a time (the router allows a single admin session).
+pub def run_script state:AppState row:Row which:Script code:Option[String] -> script.Outcome
+  _one_at_a_time = state.wifi.router_busy.get
+  _code1 = code ?? (row.script which)
+  outcome = script.run _code1 row.router_config
+  if not outcome.ok
+    _fmt2 = outcome.message ?? ""
+    log.warn ("script=$which " + "router script failed: $_fmt2")
+  outcome
+
+pub def load db:SqlitePool -> Result[Row, String]
+  Ok (((sqlx.query_as "SELECT enabled, router_url, router_user, router_password, script_on, script_off, script_status FROM wifi WHERE id = 1").fetch_one db)?)
+
+pub def user_id db:SqlitePool -> Result[i64, String]
+  _ctx3 = ((db.user_id db USER)?)
+  _tv4 = if (_ctx3.is_ok) == true then Ok (_ctx3.unwrap) else Err "the built-in Wi-Fi user is missing"
+  _tv4
+
+## Whether the Wi-Fi may be on right now, by its schedule, time and lock.
+pub def decision db:SqlitePool -> Result[Decision, String]
+  id = (user_id db)?
+  policy = (db.policy_for db id USER "" datetime.Local.now.date_naive)?
+  Ok (evaluate (Some policy) datetime.Local.now.naive_local 0)
+
+## Count `minutes` more of Wi-Fi use today.
+def record_use db:SqlitePool minutes:u32 -> Result[(), String]
+  id = (user_id db)?
+  day = datetime.Local.now.date_naive
+  so_far = (((db.usage db id day)?).find (fn (u) = u.host == HOST)).map_or 0 (fn (u) = u.active_minutes)
+  report = UsageReport { username: USER, host: HOST, day: day, active_minutes: so_far + minutes, local_bonus_minutes: 0 }
+  db.record_usage db id HOST report
+
+@derive(Debug, Default, FromJson)
+pub struct SettingsChange
+  enabled: Option[bool]
+  router_url: Option[String]
+  router_user: Option[String]
+  ## A new password; an empty string clears it. Left out keeps the saved one.
+  router_password: Option[String]
+  ## New scripts; an empty string goes back to the built-in one.
+  script_on: Option[String]
+  script_off: Option[String]
+  script_status: Option[String]
+
+impl SettingsChange
+  pub def default -> SettingsChange
+    SettingsChange
+      enabled: None
+      router_url: None
+      router_user: None
+      router_password: None
+      script_on: None
+      script_off: None
+      script_status: None
+  pub def default_val -> SettingsChange = SettingsChange.default
+
+## `http://192.168.1.1` from `192.168.1.1`, `http://192.168.1.1/`, etc. Only a scheme and host.
+pub def normalize_router_url input:String -> Option[String]
+  _input5 = _ben_trim_end_matches input.trim "/"
+  with_scheme = if (_input5.contains "://") == true then _input5 else "http://$_input5"
+  url = (ParsedUrl.parse with_scheme).ok?
+  _ms6 = url.scheme
+  ok = ((((((_ms6 == "http") or (_ms6 == "https")) and (not url.host.is_empty)) and (url.path.is_empty or url.path == "/")) and url.query.is_empty) and url.username.is_empty) and url.password.is_empty
+  _tv7 = if (ok) == true then Some with_scheme else None
+  _tv7
+
+pub enum SettingsError
+  Invalid(String)
+  Other(String)
+
+impl[E] From[E] for SettingsError
+  def r_from e:E -> SettingsError
+    SettingsError.Other e
+
+pub def change_settings state:AppState change:SettingsChange -> Result[(), SettingsError]
+  _guard = state.wifi.settings.get
+  mut row = (load state.db)?
+  if let Some(_ifb8) = change.router_url
+    url = _ifb8
+    _opt9 = normalize_router_url url
+    row.router_url = (if (_opt9.is_some) == true then Ok (_opt9.unwrap) else Err (SettingsError.Invalid "Enter the router's address, like 192.168.1.1."))?
+  if let Some(_ifb10) = change.router_user
+    user = _ifb10
+    _user11 = user.trim
+    if _user11.is_empty or ((_ben_utf8_chars _user11).length > 64)
+      return Err (SettingsError.Invalid "Enter the router's admin username.")
+    row.router_user = _user11
+  if let Some(_ifb12) = change.router_password
+    password = _ifb12
+    if (_ben_utf8_chars password).length > 128
+      return Err (SettingsError.Invalid "That password is too long.")
+    row.router_password = if ((not password.is_empty)) == true then Some password else None
+  for _for13 in [(change.script_on, row.script_on, script.DEFAULT_ON), (change.script_off, row.script_off, script.DEFAULT_OFF), (change.script_status, row.script_status, script.DEFAULT_STATUS)]
+    mut new = _for13.0
+    mut saved = _for13.1
+    mut default = _for13.2
+    if let Some(_ifb14) = new
+      code = _ifb14
+      if code.length > script.MAX_SCRIPT_BYTES
+        return Err (SettingsError.Invalid "That script is too long.")
+      saved = if (((not code.trim.is_empty) and (code.trim != default.trim))) == true then Some code else None
+  if let Some(_ifb15) = change.enabled
+    enabled = _ifb15
+    row.enabled = enabled
+  if row.enabled and (not row.password_set)
+    return Err (SettingsError.Invalid "Save the router password first.")
+  (((((((((sqlx.query "UPDATE wifi SET enabled = ?, router_url = ?, router_user = ?, router_password = ?,\n         script_on = ?, script_off = ?, script_status = ? WHERE id = 1").bind row.enabled).bind row.router_url).bind row.router_user).bind row.router_password).bind row.script_on).bind row.script_off).bind row.script_status).execute state.db)?
+  log.info ("enabled=${row.enabled} router=${row.router_url} " + "Wi-Fi settings changed")
+  state.wifi.poke
+  Ok ()
+
+## Run a script from the settings page, saved or as edited. A successful on/off test or a status
+## check also tells the server what the router is doing now.
+pub def test_script state:AppState which:Script code:Option[String] -> Result[script.Outcome, String]
+  row = (load state.db)?
+  _ifl16 = code
+  mut _ifm17 = false
+  if not _ifm17
+    if (_ifl16.is_some)
+      mut code = (_ifl16.unwrap)
+      if (code.length > script.MAX_SCRIPT_BYTES)
+        _ifm17 = true
+        mut _su18 = script.Outcome.default
+        _su18.message = Some "That script is too long."
+        return Ok _su18
+  outcome = run_script state row which code
+  _mv22 = do
+    _ms19 = (which, outcome.ok, outcome.value)
+    mut _mf20 = false
+    mut _mres21: Option[Option[bool]] = None
+    if not _mf20
+      if ((_ms19.0 == Script.On) and (_ms19.1 == true))
+        _mf20 = true
+        _mres21 = Some (Some true)
+    if not _mf20
+      if ((_ms19.0 == Script.Off) and (_ms19.1 == true))
+        _mf20 = true
+        _mres21 = Some (Some false)
+    if not _mf20
+      if ((_ms19.0 == Script.Status) and (_ms19.1 == true) and (_ms19.2.as_bool.is_some))
+        mut b = (_ms19.2.as_bool.unwrap)
+        _mf20 = true
+        _mres21 = Some (Some b)
+    if not _mf20
+      _mf20 = true
+      _mres21 = Some (None)
+    _mres21.unwrap
+  known = _mv22
+  if let Some(_ifb23) = known
+    on = _ifb23
+    mut status = state.wifi.router.get
+    if status.on != (Some on)
+      status.last_changed_at = Some datetime.Utc.now.to_rfc3339
+    status.on = Some on
+    status.last_error = None
+    status.last_error_at = None
+    state.wifi.poke
+  Ok outcome
+
+## The scripts as saved, and the built-in ones for "Reset to default".
+@derive(Debug, Json)
+pub struct Scripts
+  on: String
+  off: String
+  status: String
+  default_on: String
+  default_off: String
+  default_status: String
+
+pub def scripts db:SqlitePool -> Result[Scripts, String]
+  row = (load db)?
+  Ok (Scripts { on: row.script Script.On, off: row.script Script.Off, status: row.script Script.Status, default_on: script.DEFAULT_ON, default_off: script.DEFAULT_OFF, default_status: script.DEFAULT_STATUS })
+
+## The router side of Wi-Fi time, for the UI. Never includes the router password.
+@derive(Debug, Json)
+pub struct Overview
+  ## The built-in user's username, for its schedule, time and history.
+  username: String
+  ## Wi-Fi time switches the router.
+  enabled: bool
+  password_set: bool
+  router_url: String
+  router_user: String
+  ## What the router should be set to; `None` when the server leaves it alone.
+  wanted_on: Option[bool]
+  router: RouterStatus
+  ## Which scripts were changed from the built-in ones.
+  custom_scripts: Array[Script]
+
+pub def overview state:AppState -> Result[Overview, String]
+  row = (load state.db)?
+  router = state.wifi.router_status
+  _ms24 = (decision state.db)?
+  mut _mr25: Option[bool] = Some false
+  mut _mm26 = false
+  if not _mm26
+    match _ms24
+      Decision.Allowed(_) ->
+        _mm26 = true
+        _mr25 = Some (true)
+      _ -> ()
+  allowed = _mr25 ?? false
+  Ok (Overview { username: USER, enabled: row.enabled, password_set: row.password_set, wanted_on: wanted row allowed router.on, custom_scripts: ([(Script.On, row.script_on), (Script.Off, row.script_off), (Script.Status, row.script_status)].filter (fn (_cp0) = _cp0.1.is_some)).map (fn (_cp0) = _cp0.0), router_url: row.router_url, router_user: row.router_user, router: router })
+
+## What the router should be: on while the Wi-Fi user is allowed, off otherwise. When Wi-Fi
+## time is turned off, the server's own "off" gets undone; otherwise it leaves the router alone.
+def wanted row:Row allowed:bool router_on:Option[bool] -> Option[bool]
+  if not row.password_set
+    return None
+  if row.enabled
+    Some allowed
+  elif router_on == (Some false)
+    Some true
+  else
+    None
+
+## Get the router to `on`. When the server doesn't know what the router is doing yet (it just
+## started), ask the status script first, so a restart doesn't re-apply a setting that's already
+## there (applying restarts the radios).
+def switch state:AppState row:Row on:bool known:Option[bool] -> Result[(), script.Outcome]
+  if known.is_none
+    status = run_script state row Script.Status None
+    if status.ok and (status.value == (json.from_bool on))
+      return Ok ()
+    if (not status.ok) and status.bad_password
+      return Err status
+  outcome = run_script state row (if (on) == true then Script.On else Script.Off) None
+  if outcome.ok
+    Ok ()
+  else
+    Err outcome
+
+## Keep the router in line with the schedule, and count the minutes the Wi-Fi is on. Runs for
+## the life of the server: once at start, then whenever something changes, and every TICK.
+pub def run state:AppState -> ()
+  mut retry_at: Option[(i64, Row)] = None
+  mut last = os_monotonic_ms ()
+  mut unrecorded = 0
+  while true
+    now = os_monotonic_ms ()
+    elapsed = now - last
+    last = now
+    mut sleep_for = TICK
+    _m27 = load state.db
+    match _m27
+      Ok(row) ->
+        if retry_at.is_some_and (fn (_cp0) = _cp0.1 != row)
+          retry_at = None
+        current = state.wifi.router.get.on
+        if (row.enabled and row.password_set) and (current == (Some true))
+          unrecorded += elapsed
+          minutes = trunc_u32 ((unrecorded / 1000) / 60)
+          if minutes > 0
+            unrecorded -= ((trunc_u64 minutes) * 60) * 1000
+            if let Err(_ifb28) = record_use state.db minutes
+              e = _ifb28
+              log.warn "recording Wi-Fi use failed: $e"
+          _mn29 = (60 * 1000) - unrecorded
+          sleep_for = if (sleep_for < _mn29) == true then sleep_for else _mn29
+        else
+          unrecorded = 0
+        _mv33 = do
+          _m30 = decision state.db
+          match _m30
+            Ok(d) ->
+              mut _mr31: Option[bool] = Some false
+              mut _mm32 = false
+              if not _mm32
+                match d
+                  Decision.Allowed(_) ->
+                    _mm32 = true
+                    _mr31 = Some (true)
+                  _ -> ()
+              _mr31 ?? false
+            Err(e) ->
+              log.warn "checking the Wi-Fi schedule failed: $e"
+              current ?? true
+        allowed = _mv33
+        if let Some(_ifb34) = wanted row allowed current
+          on = _ifb34
+          if current != (Some on)
+            if retry_at.is_none_or (fn (_cp0) = (os_monotonic_ms ()) >= _cp0.0)
+              log.info ("on=$on " + "switching the Wi-Fi")
+              result = switch state row on current
+              _now35 = datetime.Utc.now.to_rfc3339
+              mut status = state.wifi.router.get
+              mut _mf36 = false
+              if not _mf36
+                if ((result.is_ok) and ((result.unwrap) == ()))
+                  _mf36 = true
+                  log.info ("on=$on " + "Wi-Fi switched")
+                  if status.on != (Some on)
+                    status.last_changed_at = Some _now35
+                  status.on = Some on
+                  status.last_error = None
+                  status.last_error_at = None
+                  retry_at = None
+              if not _mf36
+                match result
+                  Err(e) ->
+                    _mf36 = true
+                    _opt37 = e.message
+                    message = _opt37 ?? "the router script failed"
+                    log.warn ("on=$on " + "switching the Wi-Fi failed: $message")
+                    status.last_error = Some message
+                    status.last_error_at = Some _now35
+                    wait = if (e.bad_password) == true then RETRY_AFTER_BAD_PASSWORD else RETRY_AFTER
+                    retry_at = Some ((os_monotonic_ms ()) + wait, row)
+                  _ -> ()
+              continue
+      Err(e) ->
+        log.warn "reading Wi-Fi settings failed: $e"
+    _ifl38 = retry_at
+    if (_ifl38.is_some)
+      mut t = ((_ifl38.unwrap)).0
+      _mx39 = if (t > (os_monotonic_ms ())) == true then (t - (os_monotonic_ms ())) else 0
+      _mx40 = 1 * 1000
+      _mn41 = if (_mx39 > _mx40) == true then _mx39 else _mx40
+      sleep_for = if (sleep_for < _mn41) == true then sleep_for else _mn41
+    state.wifi.wake.notified
+
+@test
+def test_router_addresses -> ()
+  assert_eq (normalize_router_url "192.168.1.1") (Some "http://192.168.1.1")
+  assert_eq (normalize_router_url " http://192.168.1.1/ ") (Some "http://192.168.1.1")
+  assert_eq (normalize_router_url "https://routerlogin.net:8443") (Some "https://routerlogin.net:8443")
+  assert_eq (normalize_router_url "ftp://x") None
+  assert_eq (normalize_router_url "http://a/b") None
+  assert_eq (normalize_router_url "http://u:p@a") None
+  assert_eq (normalize_router_url "") None
+
+test "router_addresses"
+  test_router_addresses
+
+@test
+def test_wanted_follows_the_schedule_only_when_turned_on -> ()
+  mut row = Row { enabled: true, router_url: "http://192.168.1.1", router_user: "admin", router_password: Some "x", script_on: None, script_off: None, script_status: None }
+  assert_eq (row.script Script.On) script.DEFAULT_ON
+  assert_eq (wanted row false (Some true)) (Some false)
+  assert_eq (wanted row true None) (Some true)
+  row.enabled = false
+  assert_eq (wanted row false (Some false)) (Some true)
+  assert_eq (wanted row false None) None
+  row.router_password = None
+  row.enabled = true
+  assert_eq (wanted row false (Some true)) None
+
+test "wanted_follows_the_schedule_only_when_turned_on"
+  test_wanted_follows_the_schedule_only_when_turned_on
+

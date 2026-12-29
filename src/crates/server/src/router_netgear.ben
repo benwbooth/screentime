@@ -1,0 +1,531 @@
+## Pure BenLang Netgear Nighthawk RS200v2 Wi-Fi router driver.
+## Ported directly from router_scripts/{on.js, off.js, status.js} (replaces Duktape completely).
+import crypto
+import encoding
+import http
+import http_client
+import json
+import net
+import string
+
+@derive(Debug, Json)
+pub struct RouterConfig
+  url: String
+  user: String
+  password: String
+
+@derive(Debug, Default, Json)
+pub struct Outcome
+  ok: bool
+  ## What the script returned (for status: true, false or null).
+  value: json.Json
+  ## Why it failed.
+  message: Option[String]
+  ## The router refused the password.
+  bad_password: bool
+  ## Log lines recorded during execution.
+  logs: Array[String]
+
+impl Outcome
+  pub def default -> Outcome
+    Outcome
+      ok: false
+      value: json.null_val
+      message: None
+      bad_password: false
+      logs: []
+  pub def default_val -> Outcome = Outcome.default
+
+  pub def failed message:String logs:Array[String] -> Outcome
+    Outcome { ok: false, value: json.null_val, message: Some message, bad_password: false, logs }
+
+  pub def bad_pw message:String logs:Array[String] -> Outcome
+    Outcome { ok: false, value: json.null_val, message: Some message, bad_password: true, logs }
+
+  pub def succeeded value:json.Json logs:Array[String] -> Outcome
+    Outcome { ok: true, value, message: None, bad_password: false, logs }
+
+const USER_AGENT: String = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36"
+
+## In-memory cookie-jar HTTP session for talking to the router (zero temp files).
+pub struct RouterSession
+  base_url: String
+  cookies: Dict[String, String]
+  logs: Array[String]
+
+def _trim_trailing_slash s:String -> String
+  mut cur = s
+  while cur.ends_with "/"
+    cur = cur[0:(cur.length - 1)]
+  cur
+
+def _hex_upper n:i64 -> String
+  digits = "0123456789ABCDEF"
+  str_from_byte (str_byte_at digits (n & 15))
+
+pub def url_encode s:String -> String
+  mut out = ""
+  n = s.length
+  mut i: i64 = 0
+  while i < n
+    b = str_byte_at s i
+    unreserved = (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or (b >= 48 and b <= 57) or b == 45 or b == 95 or b == 46 or b == 126
+    if unreserved
+      out += str_from_byte b
+    else
+      out += "%${_hex_upper ((b >> 4) & 15)}${_hex_upper (b & 15)}"
+    i += 1
+  out
+
+pub def encode_form pairs:Array[(String, String)] -> String
+  mut parts: Array[String] = []
+  for kv in pairs
+    parts.push "${url_encode kv.0}=${url_encode kv.1}"
+  parts.join "&"
+
+impl RouterSession
+  pub def new base_url:String -> RouterSession
+    RouterSession
+      base_url: _trim_trailing_slash base_url
+      cookies: Dict.new ()
+      logs: []
+
+  pub def log inout self msg:String -> ()
+    self.logs.push msg
+
+  pub def resolve_url self raw_url:String -> String
+    if raw_url.starts_with "/"
+      return "${self.base_url}$raw_url"
+    raw_url
+
+  pub def request inout self method:String raw_url:String extra_headers:Array[String] form:Array[(String, String)] raw_body:String timeout_ms:i64 -> Result[http.HttpResponse, String]
+    full_url = self.resolve_url raw_url
+    mut hdrs: Array[String] = []
+    for h in extra_headers
+      if not h.is_empty
+        hdrs.push h
+    ## Attach accumulated cookies
+    mut cparts: Array[String] = []
+    for k in self.cookies.keys
+      if let Some(v) = self.cookies.get k
+        cparts.push "$k=$v"
+    if not cparts.is_empty
+      hdrs.push "Cookie: ${cparts.join "; "}"
+
+    mut body = raw_body
+    if not form.is_empty
+      body = encode_form form
+      hdrs.push "Content-Type: application/x-www-form-urlencoded"
+
+    mut opts = http_client.default_options (if timeout_ms > 0 then timeout_ms else 10000)
+    opts.follow_redirects = false
+    opts.verify_tls = false
+    opts.user_agent = USER_AGENT
+
+    resp = http_client.request_with_options method full_url body hdrs opts
+    if not resp.error.is_empty
+      return Err resp.error
+    ## Store any Set-Cookie values in our in-memory jar
+    for sc in http.header_get_all resp.headers "set-cookie"
+      mut pair = sc
+      semi = str_index_of pair ";"
+      if semi >= 0
+        pair = pair[0:semi]
+      eq = str_index_of pair "="
+      if eq > 0
+        ck = pair[0:eq].trim
+        cv = pair[(eq + 1):].trim
+        if not ck.is_empty
+          self.cookies[ck] = cv
+    Ok resp
+
+## The router's login page sends the password base64-encoded twice, with a random character
+## on each end of the inner encoding.
+pub def encode_twice pw:String -> String
+  cs = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ="
+  mut b0: i64 = 17
+  mut b1: i64 = 41
+  match crypto.random_bytes 2
+    Ok(bs) ->
+      if bs.length >= 2
+        b0 = bs[0] as i64
+        b1 = bs[1] as i64
+    Err(_) -> ()
+  r0 = str_from_byte (str_byte_at cs ((b0 & 255) % cs.length))
+  r1 = str_from_byte (str_byte_at cs ((b1 & 255) % cs.length))
+  inner = encoding.base64_encode pw
+  encoding.base64_encode "$r0$inner$r1"
+
+struct RouterErr
+  message: String
+  bad_password: bool
+
+struct AdvPage
+  token: String
+  wl: String
+  wla: String
+
+def _is_digit b:i64 -> bool
+  b >= 48 and b <= 57
+
+def _is_space b:i64 -> bool
+  b == 32 or b == 9 or b == 10 or b == 13
+
+## Extracts the digits after `/apply.cgi?/WLG_adv.htm timestamp=` or `%20timestamp=`.
+pub def extract_form_token html:String -> Option[String]
+  for pat in ["/apply.cgi?/WLG_adv.htm timestamp=", "/apply.cgi?/WLG_adv.htm%20timestamp="]
+    idx = str_index_of html pat
+    if idx >= 0
+      start = idx + pat.length
+      mut end = start
+      while end < html.length and (_is_digit (str_byte_at html end))
+        end += 1
+      if end > start
+        return Some html[start:end]
+  None
+
+## Extracts single-digit radio flag from `var <name> = '1'` / `"0"`.
+pub def extract_radio_var html:String name:String -> String
+  needle = "var $name"
+  n = html.length
+  mut search_from: i64 = 0
+  while search_from < n
+    rel = str_index_of html[search_from:] needle
+    if rel < 0
+      return ""
+    mut p = search_from + rel + needle.length
+    while p < n and (_is_space (str_byte_at html p))
+      p += 1
+    if p < n and (str_byte_at html p) == 61
+      p += 1
+      while p < n and (_is_space (str_byte_at html p))
+        p += 1
+      if p + 2 < n
+        q = str_byte_at html p
+        d = str_byte_at html (p + 1)
+        q2 = str_byte_at html (p + 2)
+        if (q == 39 or q == 34) and (_is_digit d) and q2 == q
+          return str_from_byte d
+    search_from = search_from + rel + needle.length
+  ""
+
+def _looks_like_login_page html:String -> bool
+  low = html.to_ascii_lower
+  (low.contains "admin_login") or (low.contains "type=\"password\"") or (low.contains "type='password'") or (low.contains "type=password")
+
+def _login inout sess:RouterSession router:RouterConfig -> Result[(), RouterErr]
+  form = [
+    ("submit_flag", "admin_login"),
+    ("username", router.user),
+    ("password", encode_twice router.password),
+  ]
+  resp = match sess.request "POST" "/apply.cgi?%20timestamp=undefined" [] form "" 10000
+    Ok(r) -> r
+    Err(e) -> return Err (RouterErr { message: e, bad_password: false })
+  reply = resp.body.trim
+  if reply == "3"
+    return Err (RouterErr { message: "another admin session is open on the router (its web page or the Nighthawk app)", bad_password: false })
+  if reply == "5"
+    return Err (RouterErr { message: "the router refused the login (wrong password, or locked out after too many tries)", bad_password: true })
+  Ok ()
+
+def _logout inout sess:RouterSession -> ()
+  _ = sess.request "GET" "/LGO_logout.htm" [] [] "" 5000
+  ()
+
+def _advanced_wireless inout sess:RouterSession -> Result[AdvPage, RouterErr]
+  page = match sess.request "GET" "/WLG_adv.htm" [] [] "" 10000
+    Ok(r) -> r
+    Err(e) -> return Err (RouterErr { message: e, bad_password: false })
+  html = page.body
+  tok = match extract_form_token html
+    Some(t) -> t
+    None ->
+      if _looks_like_login_page html
+        return Err (RouterErr { message: "the router refused the login (wrong password, or locked out after too many tries)", bad_password: true })
+      return Err (RouterErr { message: "the router didn't return its settings page (HTTP ${page.status})", bad_password: false })
+  wl = extract_radio_var html "con_endis_wl_radio"
+  wla = extract_radio_var html "con_endis_wla_radio"
+  Ok (AdvPage { token: tok, wl, wla })
+
+## Full "Advanced Wireless" form for Netgear Nighthawk RS200v2.
+## Only wl_enable_router / wla_enable_router (plus enable_ap / enable_ap_an when turning on) change;
+## 6 GHz radio is left untouched.
+def _build_adv_form want_on:bool -> Array[(String, String)]
+  en = if want_on then "1" else "0"
+  mut form: Array[(String, String)] = [
+    ("submit_flag", "wlan_adv"),
+    ("wl_rts", "2347"),
+    ("wl_frag", "2346"),
+    ("wl_enable_shortpreamble", "0"),
+    ("wl_tx_ctrl", "100"),
+    ("wl_enable_router", en),
+    ("endis_pin", "0"),
+    ("hid_protect_enable", "1"),
+    ("hid_super_wifi", "0"),
+    ("hid_super_wifi_an", "0"),
+    ("wla_rts", "2347"),
+    ("wla_frag", ""),
+    ("wla_enable_shortpreamble", "0"),
+    ("wla_tx_ctrl", "100"),
+    ("wla_enable_router", en),
+    ("hid_super_wifi_tri", "0"),
+    ("wla_2nd_rts", ""),
+    ("wla_2nd_frag", ""),
+    ("wla_2nd_enable_shortpreamble", ""),
+    ("wla_2nd_tx_ctrl", ""),
+    ("wla_2nd_enable_router", "0"),
+    ("wla_6g_rts", "2347"),
+    ("wla_6g_frag", ""),
+    ("wla_6g_enable_shortpreamble", "0"),
+    ("wla_6g_enable_router", "1"),
+    ("wig_enable_router", "ignore"),
+    ("wds_change_ip", "still_lanip"),
+    ("enable_router", "ignore"),
+    ("enable_ssid_broadcast", "ignore"),
+    ("endis_wsc_config", "5"),
+    ("endis_wsc_config_a", "5"),
+    ("endis_wsc_config_tri", "1"),
+    ("wladv_endis_wmm", "1"),
+    ("wladv_endis_wmm_a", "1"),
+    ("wladv_endis_wmm_tri", ""),
+    ("wladv_endis_wmm_6g", "0"),
+    ("hid_dyn_get_ip", ""),
+    ("hid_ap_ipaddr", ""),
+    ("hid_ap_subnet", ""),
+    ("hid_ap_gateway", ""),
+    ("ap_dnsaddr1", ""),
+    ("ap_dnsaddr2", ""),
+    ("wladv_enable_schedule", "0"),
+    ("wladv_enable_schedule_a", "0"),
+    ("wladv_enable_schedule_tri", "0"),
+    ("wladv_enable_schedule_6g", "0"),
+    ("wladv_schedule_type", ""),
+    ("wladv_schedule_edit_num", ""),
+    ("wladv_schedule_delete_num", ""),
+    ("hid_enable_coexist", "0"),
+    ("hid_wlg_mu_mimo", "1"),
+    ("hid_wla_beamforming", "1"),
+    ("hid_wla_mu_mimo", "1"),
+    ("hid_wla_bf", "1"),
+    ("hid_enable_atf", "1"),
+    ("hid_wla_ht160", "1"),
+    ("hid_11k", "0"),
+    ("hid_disable_pmf", "0"),
+    ("hid_wla_2nd_beamforming", ""),
+    ("hid_wla_2nd_mu_mimo", "1"),
+    ("hid_wla_2nd_bf", ""),
+    ("hid_wla_2nd_ht160", "1"),
+    ("hid_wla_6g_mu_mimo", "1"),
+    ("hid_wla_6g_beamforming", ""),
+    ("hid_wla_6g_bf", "1"),
+    ("hid_wla_6g_ofdma", "1"),
+    ("hid_mlo_mode", "0"),
+    ("hid_mlo_change_reboot", ""),
+    ("enable_coexistence", "on"),
+    ("wmm_enable", "1"),
+    ("frag", "2346"),
+    ("rts", "2347"),
+    ("enable_shortpreamble", "automatic"),
+    ("tx_power_ctrl", "100"),
+    ("wmm_enable_a", "1"),
+    ("frag_an", "2346"),
+    ("rts_an", "2347"),
+    ("enable_shortpreamble_an", "automatic"),
+    ("tx_power_ctrl_an", "100"),
+    ("enable_ap_6g", "1"),
+    ("frag_6g", "2346"),
+    ("rts_6g", "2347"),
+    ("enable_short_preamble_6g", "automatic"),
+    ("tx_power_ctrl_6g", "100"),
+    ("pin_disable", "1"),
+    ("prevent_pin_compromise", "on"),
+    ("pin_attack_count", "3"),
+    ("wsc_config", "on"),
+    ("wla_wsc_config", "on"),
+    ("enable_mu", ""),
+    ("enable_atf", "on"),
+    ("enable_ht160", ""),
+  ]
+  if want_on
+    form.push ("enable_ap", "1")
+    form.push ("enable_ap_an", "1")
+  form
+
+pub def switch_wifi router:RouterConfig want_on:bool -> Outcome
+  want = if want_on then "on" else "off"
+  enable = if want_on then "1" else "0"
+  mut sess = RouterSession.new router.url
+  if let Err(e) = _login sess router
+    return Outcome { ok: false, value: json.null_val, message: Some e.message, bad_password: e.bad_password, logs: sess.logs }
+
+  page = match _advanced_wireless sess
+    Ok(p) -> p
+    Err(e) ->
+      _logout sess
+      return Outcome { ok: false, value: json.null_val, message: Some e.message, bad_password: e.bad_password, logs: sess.logs }
+
+  if page.wl == enable and page.wla == enable
+    sess.log "Wi-Fi is already $want"
+    _logout sess
+    return Outcome.succeeded json.null_val sess.logs
+
+  form = _build_adv_form want_on
+  referer = "Referer: ${sess.base_url}/WLG_adv.htm"
+  apply_res = sess.request "POST" "/apply.cgi?/WLG_adv.htm%20timestamp=${page.token}" [referer] form "" 20000
+  _logout sess
+  match apply_res
+    Err(e) -> Outcome.failed e sess.logs
+    Ok(r) ->
+      if r.status >= 400
+        return Outcome.failed "the router rejected the change (HTTP ${r.status})" sess.logs
+      sess.log "Wi-Fi turned $want"
+      Outcome.succeeded json.null_val sess.logs
+
+pub def turn_on router:RouterConfig -> Outcome = switch_wifi router true
+pub def turn_off router:RouterConfig -> Outcome = switch_wifi router false
+
+pub def check_status router:RouterConfig -> Outcome
+  mut sess = RouterSession.new router.url
+  if let Err(e) = _login sess router
+    return Outcome { ok: false, value: json.null_val, message: Some e.message, bad_password: e.bad_password, logs: sess.logs }
+
+  page = match _advanced_wireless sess
+    Ok(p) -> p
+    Err(e) ->
+      _logout sess
+      return Outcome { ok: false, value: json.null_val, message: Some e.message, bad_password: e.bad_password, logs: sess.logs }
+
+  _logout sess
+  if page.wl == "1" and page.wla == "1"
+    return Outcome.succeeded (json.from_bool true) sess.logs
+  if page.wl == "0" and page.wla == "0"
+    return Outcome.succeeded (json.from_bool false) sess.logs
+  sess.log "2.4 GHz: ${page.wl}, 5 GHz: ${page.wla}"
+  Outcome.succeeded json.null_val sess.logs
+
+@test
+def test_encode_twice_and_parsers -> ()
+  enc = encode_twice "secret123"
+  outer = (encoding.base64_decode enc) ?? ""
+  assert (outer.length >= 2)
+  inner = (encoding.base64_decode outer[1:(outer.length - 1)]) ?? ""
+  assert_eq inner "secret123"
+  html = "var con_endis_wl_radio='1';\nvar con_endis_wla_radio = \"0\";\n<form action=\"/apply.cgi?/WLG_adv.htm timestamp=99887766\">"
+  assert_eq (extract_form_token html) (Some "99887766")
+  assert_eq (extract_radio_var html "con_endis_wl_radio") "1"
+  assert_eq (extract_radio_var html "con_endis_wla_radio") "0"
+  html2 = "<form action=\"/apply.cgi?/WLG_adv.htm%20timestamp=12345\">"
+  assert_eq (extract_form_token html2) (Some "12345")
+  assert_eq (extract_form_token "<input type=\"password\">") None
+
+test "encode_twice_and_parsers"
+  test_encode_twice_and_parsers
+
+@test
+def test_netgear_mock_flow -> ()
+  listener = (net.TcpListener.bind "127.0.0.1:0").unwrap
+  addr = listener.local_addr.unwrap
+  ## Spawn a minimal Netgear HTTP mock handling 3 requests for check_status: login, WLG_adv.htm, logout
+  spawn fn ()
+    mut step: i64 = 0
+    while step < 3
+      if let Ok(conn) = listener.accept
+        raw = net.net_read conn.as_raw_fd 4096
+        mut resp = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        if raw.contains "POST /apply.cgi?%20timestamp=undefined"
+          resp = "HTTP/1.1 200 OK\r\nSet-Cookie: sess=good; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        elif (raw.contains "GET /WLG_adv.htm") and (raw.contains "sess=good")
+          body = "var con_endis_wl_radio='1';\nvar con_endis_wla_radio='1';\n/apply.cgi?/WLG_adv.htm timestamp=424242"
+          resp = "HTTP/1.1 200 OK\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n$body"
+        elif raw.contains "GET /LGO_logout.htm"
+          resp = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        _ = net.net_write conn.as_raw_fd resp
+        net.net_close conn.as_raw_fd
+      step += 1
+  cfg = RouterConfig { url: "http://${addr.to_string}", user: "admin", password: "pw" }
+  o = check_status cfg
+  assert o.ok
+  assert_eq o.value.as_bool (Some true)
+  assert (not o.bad_password)
+
+test "netgear_mock_flow"
+  test_netgear_mock_flow
+
+@test
+def test_netgear_switch_and_error_cases -> ()
+  ## 1. turn_off when radios are on -> sends apply POST with wl_enable_router=0, wla_enable_router=0, wla_6g_enable_router=1
+  l1 = (net.TcpListener.bind "127.0.0.1:0").unwrap
+  a1 = l1.local_addr.unwrap
+  spawn fn ()
+    mut step: i64 = 0
+    while step < 4
+      if let Ok(conn) = l1.accept
+        raw = net.net_read conn.as_raw_fd 8192
+        mut resp = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        if raw.contains "POST /apply.cgi?%20timestamp=undefined"
+          resp = "HTTP/1.1 200 OK\r\nSet-Cookie: sess=ok1; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        elif (raw.contains "GET /WLG_adv.htm") and (raw.contains "sess=ok1")
+          body = "var con_endis_wl_radio='1';\nvar con_endis_wla_radio='1';\n/apply.cgi?/WLG_adv.htm timestamp=556677"
+          resp = "HTTP/1.1 200 OK\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n$body"
+        elif (raw.contains "POST /apply.cgi?/WLG_adv.htm%20timestamp=556677") and (raw.contains "wl_enable_router=0") and (raw.contains "wla_enable_router=0") and (raw.contains "wla_6g_enable_router=1")
+          resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+        elif raw.contains "GET /LGO_logout.htm"
+          resp = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        _ = net.net_write conn.as_raw_fd resp
+        net.net_close conn.as_raw_fd
+      step += 1
+  cfg1 = RouterConfig { url: "http://${a1.to_string}", user: "admin", password: "pw" }
+  o_off = turn_off cfg1
+  assert o_off.ok
+  assert_eq o_off.logs ["Wi-Fi turned off"]
+
+  ## 2. turn_on when radios are already on -> idempotent (only 3 requests: login, WLG_adv, logout)
+  l2 = (net.TcpListener.bind "127.0.0.1:0").unwrap
+  a2 = l2.local_addr.unwrap
+  spawn fn ()
+    mut step: i64 = 0
+    while step < 3
+      if let Ok(conn) = l2.accept
+        raw = net.net_read conn.as_raw_fd 4096
+        mut resp = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        if raw.contains "POST /apply.cgi?%20timestamp=undefined"
+          resp = "HTTP/1.1 200 OK\r\nSet-Cookie: sess=ok2; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        elif raw.contains "GET /WLG_adv.htm"
+          body = "var con_endis_wl_radio='1';\nvar con_endis_wla_radio='1';\n/apply.cgi?/WLG_adv.htm timestamp=1122"
+          resp = "HTTP/1.1 200 OK\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n$body"
+        elif raw.contains "GET /LGO_logout.htm"
+          resp = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        _ = net.net_write conn.as_raw_fd resp
+        net.net_close conn.as_raw_fd
+      step += 1
+  cfg2 = RouterConfig { url: "http://${a2.to_string}", user: "admin", password: "pw" }
+  o_idem = turn_on cfg2
+  assert o_idem.ok
+  assert_eq o_idem.logs ["Wi-Fi is already on"]
+
+  ## 3. Refused login ("5") -> bad_password = true; another admin ("3") -> bad_password = false
+  l3 = (net.TcpListener.bind "127.0.0.1:0").unwrap
+  a3 = l3.local_addr.unwrap
+  spawn fn ()
+    mut step: i64 = 0
+    while step < 2
+      if let Ok(conn) = l3.accept
+        _ = net.net_read conn.as_raw_fd 4096
+        body = if step == 0 then "5" else "3"
+        resp = "HTTP/1.1 200 OK\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n$body"
+        _ = net.net_write conn.as_raw_fd resp
+        net.net_close conn.as_raw_fd
+      step += 1
+  cfg3 = RouterConfig { url: "http://${a3.to_string}", user: "admin", password: "wrong" }
+  o_refused = check_status cfg3
+  assert (not o_refused.ok)
+  assert o_refused.bad_password
+  assert ((o_refused.message ?? "").contains "refused the login")
+  o_busy = check_status cfg3
+  assert (not o_busy.ok)
+  assert (not o_busy.bad_password)
+  assert ((o_busy.message ?? "").contains "another admin session")
+
+test "netgear_switch_and_error_cases"
+  test_netgear_switch_and_error_cases

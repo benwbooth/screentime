@@ -1,0 +1,107 @@
+## Auto-ported from lib.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import fs
+import path
+import log
+import sqlx
+import axum
+import tower
+import tower_http
+import crypto
+import admin
+import app_state
+import auth
+import certs
+import client_api
+import config
+import db
+import app_error as error
+import notify
+import notify_loop
+import push
+import request_page
+import router_netgear
+import script
+import tokens
+import wifi
+import wifi_types
+from app_state import AppState
+from axum import Router
+from axum import HeaderValue
+from config import Config
+from db import open_db
+from notify import Notifier
+from notify_loop import follow_replies
+from sqlx import SqlitePool
+from wifi_types import RouterStatus
+from wifi_types import Wifi
+from tower_http import SetResponseHeaderLayer
+
+## screentime server: stores screen time settings in SQLite, serves the client daemons
+## and the admin web UI, and sends phone notifications for time requests.
+
+
+## Response header carrying the web UI's version (its ETag).
+pub const UI_VERSION_HEADER: String = "x-screentime-ui"
+const CSP: String = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+pub def router state:AppState -> Router
+  web_dir = state.config.web_dir
+  _call0 = axum.get fn ()
+    "ok"
+  mut app = ((((Router.new.route "/healthz" _call0).merge client_api.routes).merge admin.routes).merge request_page.routes).with_state state
+  mut ui_version = None
+  match web_dir
+    Some(dir) ->
+      index = tower_http.ServeFile.new (dir.join "index.html")
+      etag = web_etag dir
+      ui_version = Some etag
+      files = (tower_http.ServeDir.new dir).fallback index
+      app = app.fallback_service ((tower.ServiceBuilder.new.layer (axum.from_fn (fn (req, next) = revalidate etag req next))).service files)
+    None ->
+      log.warn "no web UI found; set SCREENTIME_WEB_DIR to serve it"
+  _tmp1 = fn (name:HeaderName, value:String)
+    SetResponseHeaderLayer.if_not_present name (HeaderValue.from_static value)
+  if let Some(_ifb2) = ui_version
+    v = _ifb2
+    app = app.layer (SetResponseHeaderLayer.overriding (HeaderName.from_static UI_VERSION_HEADER) v)
+  _ca3 = do
+    mut name: HeaderName = "content-security-policy"
+    mut value: String = CSP
+    SetResponseHeaderLayer.if_not_present name (HeaderValue.from_static value)
+  _ca4 = do
+    mut name: HeaderName = "x-content-type-options"
+    mut value: String = "nosniff"
+    SetResponseHeaderLayer.if_not_present name (HeaderValue.from_static value)
+  _ca5 = do
+    mut name: HeaderName = "referrer-policy"
+    mut value: String = "no-referrer"
+    SetResponseHeaderLayer.if_not_present name (HeaderValue.from_static value)
+  _ca6 = do
+    mut name: HeaderName = "cache-control"
+    mut value: String = "no-cache"
+    SetResponseHeaderLayer.if_not_present name (HeaderValue.from_static value)
+  ((((app.layer _ca3).layer _ca4).layer _ca5).layer _ca6).layer tower_http.CompressionLayer.new
+
+## One tag for the whole web UI, from its files' contents. Files in the nix store all date from
+## 1970, so revalidating by date would keep a phone on an old copy of the app forever.
+def web_etag dir:Path -> HeaderValue
+  mut paths = (fs.read_dir dir).flatten.flatten.map (fn (e) = e.path)
+  paths.sort
+  mut hash = crypto.Sha256.new
+  for path in paths
+    hash.update (path.file_name ?? "").as_encoded_bytes
+    hash.update ((fs.read_bytes path) ?? [])
+  (HeaderValue.from_str "\"${(crypto.hex_encode hash.finalize)[:16]}\"").expect "hex is a valid header"
+
+def revalidate etag:HeaderValue req_in:Request next:Next -> Response
+  mut req = req_in
+  if (req.headers.get "if-none-match") == (Some etag)
+    return axum.response_text "" 200
+  req.headers_mut.remove "if-modified-since"
+  mut res = next.run req
+  res.headers_mut.remove "last-modified"
+  if res.status.is_success
+    res.headers_mut.insert "etag" etag
+  res
+
+## Database opening lives in `db.open_db` (imported & re-exported above).
+

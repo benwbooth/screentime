@@ -1,0 +1,169 @@
+## Auto-ported from main.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import axum
+import fs
+import env
+import path
+import sync
+import process
+import log
+import rpassword
+import crypto
+import net
+import screentime_server.db as db
+import screentime_server.admin
+import screentime_server.auth
+import screentime_server.certs
+import screentime_server.notify
+import screentime_server.wifi
+from screentime_server import AppState
+from screentime_server.config import Config
+from screentime_server import open_db
+from screentime_server import router
+from net import IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UnixStream, UnixListener, TcpStream, TcpListener
+
+def _ben_utf8_chars s:String -> Array[String]
+  mut out: Array[String] = []
+  n = s.length
+  mut i: i64 = 0
+  while i < n
+    b = str_byte_at s i
+    mut step: i64 = 1
+    if (b & 248) == 240
+      step = 4
+    elif (b & 240) == 224
+      step = 3
+    elif (b & 224) == 192
+      step = 2
+    mut end = i + step
+    if end > n
+      end = n
+    out.push s[i:end]
+    i = end
+  out
+const USAGE: String = "usage:\n  screentime-server [serve]          run the server (configured by SCREENTIME_* variables)\n  screentime-server hash-password    read a password and print its hash for SCREENTIME_ADMIN_PASSWORD_HASH\n  screentime-server gen-cert DIR NAME...  make a private CA and a server certificate for NAME (host names / IPs)\n  screentime-server fingerprint CERT.pem  print a certificate's fingerprint for clients' serverFingerprint\n  screentime-server add-client HOST  register a machine and print its token (replaces any old one)\n  screentime-server list-clients\n  screentime-server add-user NAME [--unlimited]  add a kid (default daily limit, or no limit at all)"
+pub def run_args args:Array[String] -> Result[(), String]
+  _ = log.EnvFilter.new ((env.var "RUST_LOG").ok ?? "info")
+  _mv13 = do
+    _ms1 = (args.map (fn (_s:String) = _s)).as_slice
+    mut _mf2 = false
+    mut _mres3: Option[Result[(), String]] = None
+    if not _mf2
+      if ((_ms1.length == 0))
+        _mf2 = true
+        _mres3 = Some (serve)
+    if not _mf2
+      if ((_ms1.length == 1) and (_ms1[0] == "serve"))
+        _mf2 = true
+        _mres3 = Some (serve)
+    if not _mf2
+      if ((_ms1.length == 1) and (_ms1[0] == "hash-password"))
+        _mf2 = true
+        _ifv6 = do
+          if fs.stdin.is_terminal
+            p = (rpassword.prompt_password "Admin password: ")?
+            if p != ((rpassword.prompt_password "Again: ")?)
+              return (Err "passwords don't match")
+            p
+          else
+            _ctx5 = (fs.stdin.with_lock (fn (_mg4) = _mg4.lines)).next
+            ((if (_ctx5.is_some) == true then Ok (_ctx5.unwrap) else Err "no password on stdin")?)?
+        password = _ifv6
+        min = screentime_server.admin.MIN_PASSWORD_CHARS
+        if (_ben_utf8_chars password).length < min
+          return (Err "use at least $min characters")
+        print "${(screentime_server.auth.hash_password password)?}"
+        _mres3 = Some (Ok ())
+    if not _mf2
+      if ((_ms1.length == 2) and (_ms1[0] == "add-client"))
+        mut host = _ms1[1]
+        _mf2 = true
+        config = Config.from_env?
+        pool = (open_db config.db_url)?
+        print "${(db.add_client pool host)?}"
+        _mres3 = Some (Ok ())
+    if not _mf2
+      if ((_ms1.length >= 2) and (_ms1[0] == "add-user"))
+        name = _ms1[1]
+        mut rest: Array[String] = []
+        mut ri: i64 = 2
+        while ri < _ms1.length
+          rest.push _ms1[ri]
+          ri += 1
+        if (rest.all (fn (a) = a == "--unlimited"))
+          _mf2 = true
+          _config7 = Config.from_env?
+          _pool8 = (open_db _config7.db_url)?
+          id = (db.ensure_user _pool8 name _config7.default_allowance_minutes)?
+          if not rest.is_empty
+            (db.set_allowances _pool8 id [None; 7])?
+          _fmt9 = if (rest.is_empty) == true then "added" else "added, no daily limit"
+          print "$name: $_fmt9"
+          _mres3 = Some (Ok ())
+    if not _mf2
+      if ((_ms1.length >= 2) and (_ms1[0] == "gen-cert"))
+        dir = _ms1[1]
+        _mf2 = true
+        mut name_list: Array[String] = []
+        mut ni: i64 = 2
+        while ni < _ms1.length
+          name_list.push _ms1[ni]
+          ni += 1
+        _mres3 = Some (screentime_server.certs.generate (path.new dir) name_list)
+    if not _mf2
+      if ((_ms1.length == 2) and (_ms1[0] == "fingerprint"))
+        cert = _ms1[1]
+        _mf2 = true
+        print "${(screentime_server.certs.pem_fingerprint (path.new cert))?}"
+        _mres3 = Some (Ok ())
+    if not _mf2
+      if ((_ms1.length == 1) and (_ms1[0] == "list-clients"))
+        _mf2 = true
+        _config10 = Config.from_env?
+        _pool11 = (open_db _config10.db_url)?
+        for c in (db.list_clients _pool11)?
+          _fmt12 = c.last_seen ?? "never"
+          print "${c.hostname}\t$_fmt12"
+        _mres3 = Some (Ok ())
+    if not _mf2
+      _mf2 = true
+      eprint "$USAGE"
+      process.exit 2
+      _mres3 = Some ()
+    _mres3.unwrap
+  _mv13
+
+pub def serve -> Result[(), String]
+  config = Config.from_env?
+  if config.admin_password_hash.is_none
+    log.warn "no admin password set; the web UI can't be signed into"
+  pool = (open_db config.db_url)?
+  tls = config.tls
+  state = AppState.new pool config
+  _sp16 = fn ()
+    screentime_server.notify_loop.follow_replies state
+  spawn _sp16
+  _sp17 = fn ()
+    screentime_server.wifi.run state
+  spawn _sp17
+  app = router state
+  if let Some(pair) = tls
+    cert = pair.0
+    match screentime_server.certs.pem_fingerprint cert
+      Ok(f) ->
+        log.info "certificate fingerprint (for clients' serverFingerprint): $f"
+      Err(e) ->
+        log.warn "couldn't fingerprint the certificate: $e"
+  else
+    log.warn "no TLS certificate set; serving plain HTTP, which is only safe behind a TLS proxy"
+  log.info "listening on http://${config.listen}"
+  (axum.serve_addr config.listen app)?
+  Ok ()
+
+
+def main -> ()
+  args: Array[String] = env.args.skip 1
+  match run_args args
+    Ok(_) -> ()
+    Err(e) ->
+      eprint "error: $e"
+      process.exit 1

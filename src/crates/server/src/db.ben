@@ -1,0 +1,515 @@
+## Auto-ported from db.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import datetime
+import sqlite
+import log
+import sqlx
+import screentime_common
+from tokens import hash_token
+from tokens import new_token
+from sqlx import SqliteConnectOptions
+from sqlx import SqliteJournalMode
+from sqlx import SqlitePoolOptions
+from screentime_common import DowntimeWindow
+from screentime_common import Policy
+from screentime_common import UsageReport
+from datetime import NaiveDate
+from datetime import Utc
+from datetime import Weekday
+from sqlx import SqlitePool
+
+pub type Allowances = Array[Option[u32]]
+def days_to_mask days:Array[Weekday] -> i64
+  mut _fold0 = 0
+  for d in days
+    mut m = _fold0
+    _fold0 = m | (1 << d.num_days_from_monday)
+  _fold0
+
+def _weekday_from_idx i:i64 -> Option[Weekday]
+  if i == 0
+    return Some Weekday.Mon
+  if i == 1
+    return Some Weekday.Tue
+  if i == 2
+    return Some Weekday.Wed
+  if i == 3
+    return Some Weekday.Thu
+  if i == 4
+    return Some Weekday.Fri
+  if i == 5
+    return Some Weekday.Sat
+  if i == 6
+    return Some Weekday.Sun
+  None
+
+def mask_to_days mask:i64 -> Array[Weekday]
+  ((0..7).filter (fn (i) = (mask & (1 << i)) != 0)).filter_map _weekday_from_idx
+
+def now -> String
+  datetime.Utc.now.to_rfc3339
+
+pub def user_id db:SqlitePool username:String -> Result[Option[i64], String]
+  Ok ((((sqlx.query_scalar "SELECT id FROM users WHERE username = ?").bind username).fetch_optional_as db (fn (_row:sqlite.Row) = Ok (_row.get_opt_int 0)))?)
+
+## The user's id, creating the user with `default_minutes` every day if they're new.
+pub def ensure_user db:SqlitePool username:String default_minutes:u32 -> Result[i64, String]
+  if let Some(_ifb1) = (user_id db username)?
+    id = _ifb1
+    return Ok id
+  mut tx = (write_tx db)?
+  _id2: i64 = (((sqlx.query_scalar "INSERT INTO users (username) VALUES (?) RETURNING id").bind username).fetch_one_as tx (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))?
+  for weekday in 0..7
+    (((((sqlx.query "INSERT INTO daily_allowances (user_id, weekday, minutes) VALUES (?, ?, ?)").bind _id2).bind weekday).bind default_minutes).execute tx)?
+  tx.commit?
+  log.info ("username=$username " + "added new managed user")
+  Ok _id2
+
+pub def usernames db:SqlitePool -> Result[Array[(i64, String)], String]
+  Ok (((sqlx.query_as "SELECT id, username FROM users ORDER BY username = 'wifi', username").fetch_all_as db (fn (_row:sqlite.Row) = Ok (_row.get_int 0, _row.get_text 1)))?)
+
+pub def allowances db:SqlitePool user:i64 -> Result[Allowances, String]
+  rows: Array[(i64, i64)] = (((sqlx.query_as "SELECT weekday, minutes FROM daily_allowances WHERE user_id = ?").bind user).fetch_all_as db (fn (_row:sqlite.Row) = Ok (_row.get_int 0, _row.get_int 1)))?
+  mut out = [None; 7]
+  for _for3 in rows
+    mut weekday = _for3.0
+    mut minutes = _for3.1
+    out[trunc_i64 weekday] = Some (trunc_u32 minutes)
+  Ok out
+
+pub def set_allowances db:SqlitePool user:i64 allowances:Allowances -> Result[(), String]
+  mut tx = (write_tx db)?
+  (((sqlx.query "DELETE FROM daily_allowances WHERE user_id = ?").bind user).execute tx)?
+  for _for4 in allowances.enumerate
+    mut weekday = _for4.0
+    mut minutes = _for4.1
+    if let Some(_ifb5) = minutes
+      minutes = _ifb5
+      (((((sqlx.query "INSERT INTO daily_allowances (user_id, weekday, minutes) VALUES (?, ?, ?)").bind user).bind (trunc_i64 weekday)).bind minutes).execute tx)?
+  tx.commit?
+  Ok ()
+
+pub def downtime db:SqlitePool user:i64 -> Result[Array[DowntimeWindow], String]
+  rows: Array[(i64, NaiveTime, NaiveTime)] = (((sqlx.query_as "SELECT days, start_time, end_time FROM downtime_windows WHERE user_id = ? ORDER BY id").bind user).fetch_all_as db (fn (_row:sqlite.Row) = Ok (_row.get_int 0, _row.get_time 1, _row.get_time 2)))?
+  Ok (rows.map (fn (_cp0) = DowntimeWindow { days: mask_to_days _cp0.0, start: _cp0.1, r_end: _cp0.2 }))
+
+pub def set_downtime db:SqlitePool user:i64 windows:Array[DowntimeWindow] -> Result[(), String]
+  mut tx = (write_tx db)?
+  (((sqlx.query "DELETE FROM downtime_windows WHERE user_id = ?").bind user).execute tx)?
+  for w in windows
+    ((((((sqlx.query "INSERT INTO downtime_windows (user_id, days, start_time, end_time) VALUES (?, ?, ?, ?)").bind user).bind (days_to_mask w.days)).bind w.start).bind w.r_end).execute tx)?
+  tx.commit?
+  Ok ()
+
+## The day's time adjustments: time added, minus time taken away. Can be negative.
+pub def bonus db:SqlitePool user:i64 day:NaiveDate -> Result[i64, String]
+  Ok (((((sqlx.query_scalar "SELECT COALESCE(SUM(minutes), 0) FROM bonus_grants WHERE user_id = ? AND day = ?").bind user).bind day).fetch_one_as db (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))?)
+
+## The kid's time left today across every computer, before downtime: the day's limit plus time
+## added anywhere, minus time used. Negative only if more was taken than was left; `None` means
+## no daily limit.
+pub def time_left db:SqlitePool user:i64 day:NaiveDate -> Result[Option[i64], String]
+  _le6 = ((allowances db user)?)[trunc_i64 day.weekday.num_days_from_monday]
+  if _le6.is_none
+    return Ok None
+  mut limit = (_le6.unwrap)
+  hosts = (usage db user day)?
+  used: i64 = (hosts.map (fn (u:HostUsage) = trunc_i64 u.active_minutes)).sum
+  at_computers: i64 = (hosts.map (fn (u:HostUsage) = trunc_i64 u.local_bonus_minutes)).sum
+  Ok (Some ((((trunc_i64 limit) + ((bonus db user day)?)) + at_computers) - used))
+
+## Add (positive) or take away (negative) time for the day.
+pub def add_bonus db:SqlitePool user:i64 day:NaiveDate minutes:i64 source:String -> Result[(), String]
+  (((((((sqlx.query "INSERT INTO bonus_grants (user_id, day, minutes, source, granted_at) VALUES (?, ?, ?, ?, ?)").bind user).bind day).bind minutes).bind source).bind now).execute db)?
+  Ok ()
+
+@derive(Debug, Json, Eq)
+pub struct HostUsage
+  host: String
+  active_minutes: u32
+  local_bonus_minutes: u32
+
+pub def usage db:SqlitePool user:i64 day:NaiveDate -> Result[Array[HostUsage], String]
+  rows: Array[(String, i64, i64)] = ((((sqlx.query_as "SELECT host, active_minutes, local_bonus_minutes FROM usage WHERE user_id = ? AND day = ? ORDER BY host").bind user).bind day).fetch_all_as db (fn (_row:sqlite.Row) = Ok (_row.get_text 0, _row.get_int 1, _row.get_int 2)))?
+  Ok (rows.map (fn (_cp0) = HostUsage { host: _cp0.0, active_minutes: trunc_u32 _cp0.1, local_bonus_minutes: trunc_u32 _cp0.2 }))
+
+pub def record_usage db:SqlitePool user:i64 host:String report:UsageReport -> Result[(), String]
+  mut tx = (write_tx db)?
+  before: u32 = trunc_u32 (((((((sqlx.query_scalar "SELECT active_minutes FROM usage WHERE user_id = ? AND host = ? AND day = ?").bind user).bind host).bind report.day).fetch_optional_as tx (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))?) ?? 0)
+  now_local = datetime.Local.now
+  _ss7 = report.active_minutes
+  added = if (_ss7 > before) == true then (_ss7 - before) else 0
+  if (added > 0) and (report.day == now_local.date_naive)
+    _mn8 = 60
+    (((((((sqlx.query "INSERT INTO usage_hours (user_id, host, day, hour, minutes) VALUES (?, ?, ?, ?, ?)\n             ON CONFLICT (user_id, host, day, hour) DO UPDATE SET minutes = minutes + excluded.minutes").bind user).bind host).bind report.day).bind (trunc_i64 now_local.hour)).bind (if (added < _mn8) == true then added else _mn8)).execute tx)?
+    now_utc = datetime.Utc.now
+    recent = (now_utc - (datetime.Duration.minutes SESSION_GAP_MINUTES)).to_rfc3339
+    open: Option[i64] = ((((((sqlx.query_scalar "SELECT id FROM play_sessions WHERE user_id = ? AND host = ? AND day = ? AND ended_at >= ?\n             ORDER BY ended_at DESC LIMIT 1").bind user).bind host).bind report.day).bind recent).fetch_optional_as tx (fn (_row:sqlite.Row) = Ok (_row.get_opt_int 0)))?
+    match open
+      Some(id) ->
+        (((((sqlx.query "UPDATE play_sessions SET ended_at = ?, minutes = minutes + ? WHERE id = ?").bind now_utc.to_rfc3339).bind added).bind id).execute tx)?
+      None ->
+        _mn9 = 60
+        started = now_utc - (datetime.Duration.minutes (trunc_i64 (if (added < _mn9) == true then added else _mn9)))
+        ((((((((sqlx.query "INSERT INTO play_sessions (user_id, host, day, started_at, ended_at, minutes) VALUES (?, ?, ?, ?, ?, ?)").bind user).bind host).bind report.day).bind started.to_rfc3339).bind now_utc.to_rfc3339).bind added).execute tx)?
+  ((((((((sqlx.query "INSERT INTO usage (user_id, host, day, active_minutes, local_bonus_minutes, updated_at)\n         VALUES (?, ?, ?, ?, ?, ?)\n         ON CONFLICT (user_id, host, day) DO UPDATE SET\n           active_minutes = MAX(active_minutes, excluded.active_minutes),\n           local_bonus_minutes = MAX(local_bonus_minutes, excluded.local_bonus_minutes),\n           updated_at = excluded.updated_at").bind user).bind host).bind report.day).bind report.active_minutes).bind report.local_bonus_minutes).bind now).execute tx)?
+  tx.commit?
+  Ok ()
+
+## A pause longer than this between minutes of use starts a new session.
+const SESSION_GAP_MINUTES: i64 = 3
+## One day of a kid's use across all computers: the total and how it spread over the hours.
+@derive(Debug, Json)
+pub struct DayHistory
+  day: NaiveDate
+  minutes: u32
+  ## Minutes in each hour, midnight first; all zero for days before hours were recorded.
+  hours: Array[u32]
+  ## Stretches of continuous use, earliest first; empty for days before they were recorded.
+  sessions: Array[PlaySession]
+
+@derive(Debug, Json)
+pub struct PlaySession
+  host: String
+  started_at: String
+  ended_at: String
+  minutes: i64
+
+impl PlaySession
+  pub def from_row r:sqlite.Row -> Result[PlaySession, String]
+    Ok (PlaySession { host: r.get_text_by "host", started_at: r.get_text_by "started_at", ended_at: r.get_text_by "ended_at", minutes: r.get_int_by "minutes" })
+
+## The kid's last `days` days, oldest first, including days with no use.
+pub def history db:SqlitePool user:i64 today:NaiveDate days:u32 -> Result[Array[DayHistory], String]
+  first = today - (datetime.Duration.days ((trunc_i64 days) - 1))
+  mut out: Array[DayHistory] = (0..days).map (fn (i) = DayHistory { day: first + (datetime.Duration.days (trunc_i64 i)), minutes: 0, hours: [0; 24], sessions: [] })
+  totals: Array[(NaiveDate, i64)] = (((((sqlx.query_as "SELECT day, SUM(active_minutes) FROM usage WHERE user_id = ? AND day >= ? AND day <= ? GROUP BY day").bind user).bind first).bind today).fetch_all_as db (fn (_row:sqlite.Row) = Ok (_row.get_date 0, _row.get_int 1)))?
+  for _for10 in totals
+    mut day = _for10.0
+    mut minutes = _for10.1
+    idx = trunc_i64 (day - first).num_days
+    if idx >= 0 and idx < out.length
+      mut d = out[idx]
+      d.minutes = trunc_u32 minutes
+      out[idx] = d
+  hours: Array[(NaiveDate, i64, i64)] = (((((sqlx.query_as "SELECT day, hour, SUM(minutes) FROM usage_hours WHERE user_id = ? AND day >= ? AND day <= ? GROUP BY day, hour").bind user).bind first).bind today).fetch_all_as db (fn (_row:sqlite.Row) = Ok (_row.get_date 0, _row.get_int 1, _row.get_int 2)))?
+  for _for12 in hours
+    day = _for12.0
+    hour = _for12.1
+    minutes = _for12.2
+    if hour >= 0 and hour < 24
+      idx = trunc_i64 (day - first).num_days
+      if idx >= 0 and idx < out.length
+        mut d = out[idx]
+        d.hours[hour] = trunc_u32 minutes
+        out[idx] = d
+  sessions: Array[(NaiveDate, String, String, String, i64)] = (((((sqlx.query_as "SELECT day, host, started_at, ended_at, minutes FROM play_sessions\n         WHERE user_id = ? AND day >= ? AND day <= ? ORDER BY started_at").bind user).bind first).bind today).fetch_all_as db (fn (_row:sqlite.Row) = Ok (_row.get_date 0, _row.get_text 1, _row.get_text 2, _row.get_text 3, _row.get_int 4)))?
+  for _for14 in sessions
+    mut day = _for14.0
+    mut host = _for14.1
+    mut started_at = _for14.2
+    mut ended_at = _for14.3
+    mut minutes = _for14.4
+    if let Some(_ifb15) = out.get_mut (trunc_i64 (day - first).num_days)
+      mut d = _ifb15
+      d.sessions.push (PlaySession { host: host, started_at: started_at, ended_at: ended_at, minutes: minutes })
+  Ok out
+
+## The policy a client on `host` should enforce today. A kid's time is shared across machines,
+## so time used on other machines is taken off the day's allowance first, then off its bonus.
+pub def policy_for db:SqlitePool user:i64 username:String host:String today:NaiveDate -> Result[Policy, String]
+  allowance = ((allowances db user)?)[trunc_i64 today.weekday.num_days_from_monday]
+  elsewhere: Array[HostUsage] = ((usage db user today)?).filter (fn (u:HostUsage) = u.host != host)
+  used_elsewhere: u32 = (elsewhere.map (fn (u:HostUsage) = u.active_minutes)).sum
+  local_elsewhere: i64 = (elsewhere.map (fn (u:HostUsage) = trunc_i64 u.local_bonus_minutes)).sum
+  bonus = ((bonus db user today)?) + local_elsewhere
+  _mv22 = do
+    match allowance
+      Some(a) ->
+        left = ((trunc_i64 a) + bonus) - (trunc_i64 used_elsewhere)
+        _mx16 = 0
+        _cl17 = (trunc_i64 a) - (trunc_i64 used_elsewhere)
+        a_left = if (_cl17 < 0) == true then 0 else (if (_cl17 > (if (left > _mx16) == true then left else _mx16)) == true then (if (left > _mx16) == true then left else _mx16) else _cl17)
+        _mx18 = 0
+        _mx19 = -left
+        _mx20 = 0
+        (Some (trunc_u32 a_left), trunc_u32 ((if (left > _mx18) == true then left else _mx18) - a_left), trunc_u32 (if (_mx19 > _mx20) == true then _mx19 else _mx20))
+      None ->
+        _mx21 = 0
+        (None, trunc_u32 (if (bonus > _mx21) == true then bonus else _mx21), 0)
+  mut (allowance, bonus, taken) = _mv22
+  Ok (Policy { username: username, day: today, daily_allowance_minutes: allowance, bonus_minutes: bonus, downtime: (downtime db user)?, locked: (is_locked db user host)?, taken_minutes: taken, quick_lock: (pending_quick_lock db user host)? })
+
+## Whether the kid is locked out of `host` (an empty host asks about the all-computers lock only).
+pub def is_locked db:SqlitePool user:i64 host:String -> Result[bool, String]
+  n: i64 = ((((sqlx.query_scalar "SELECT COUNT(*) FROM locks WHERE user_id = ? AND (host = '*' OR host = ?)").bind user).bind host).fetch_one_as db (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))?
+  Ok (n > 0)
+
+## The kid's locks: '*' for all computers, otherwise hostnames.
+pub def locks db:SqlitePool user:i64 -> Result[Array[String], String]
+  Ok ((((sqlx.query_scalar "SELECT host FROM locks WHERE user_id = ? ORDER BY host").bind user).fetch_all_as db (fn (_row:sqlite.Row) = Ok (_row.get_text 0)))?)
+
+## Lock or unlock a kid on one computer, or on all of them with host '*'. Unlocking all also
+## clears the per-computer locks.
+pub def set_lock db:SqlitePool user:i64 host:String locked:bool -> Result[(), String]
+  created = now
+  if (locked and true)
+    (((((sqlx.query "INSERT OR IGNORE INTO locks (user_id, host, created_at) VALUES (?, ?, ?)").bind user).bind host).bind created).execute db)?
+  elif host == "*"
+    (((sqlx.query "DELETE FROM locks WHERE user_id = ?").bind user).execute db)?
+  else
+    ((((sqlx.query "DELETE FROM locks WHERE user_id = ? AND host = ?").bind user).bind host).execute db)?
+  Ok ()
+
+## How long a quick lock waits for a computer to pick it up. One that was off or offline longer
+## than this never locks for it.
+pub const QUICK_LOCK_TTL_SECS: i64 = 120
+## Ask `host` (or every computer with '*') to lock the kid's sessions once. Returns its id.
+pub def create_quick_lock db:SqlitePool user:i64 host:String -> Result[i64, String]
+  now = datetime.Utc.now.timestamp
+  (((sqlx.query "DELETE FROM quick_locks WHERE created_at < ?").bind (now - 86400)).execute db)?
+  Ok ((((((sqlx.query_scalar "INSERT INTO quick_locks (user_id, host, created_at) VALUES (?, ?, ?) RETURNING id").bind user).bind host).bind now).fetch_one_as db (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))?)
+
+## The newest quick lock `host` hasn't acknowledged yet for this kid, if it's still fresh.
+pub def pending_quick_lock db:SqlitePool user:i64 host:String -> Result[Option[i64], String]
+  if host.is_empty
+    return Ok None
+  Ok (((((((sqlx.query_scalar "SELECT q.id FROM quick_locks q WHERE q.user_id = ? AND (q.host = '*' OR q.host = ?) AND q.created_at >= ?\n         AND NOT EXISTS (SELECT 1 FROM quick_lock_acks a WHERE a.quick_lock_id = q.id AND a.host = ?)\n         ORDER BY q.id DESC LIMIT 1").bind user).bind host).bind (datetime.Utc.now.timestamp - QUICK_LOCK_TTL_SECS)).bind host).fetch_optional_as db (fn (_row:sqlite.Row) = Ok (_row.get_opt_int 0)))?)
+
+## `host` has carried out the quick lock (or there was nothing to lock), so stop sending it.
+## Acknowledging this one also settles any older ones for the same kid.
+pub def ack_quick_lock db:SqlitePool user:i64 host:String id:i64 -> Result[(), String]
+  ((((((sqlx.query "INSERT OR IGNORE INTO quick_lock_acks (quick_lock_id, host)\n         SELECT id, ? FROM quick_locks WHERE user_id = ? AND id <= ? AND (host = '*' OR host = ?)").bind host).bind user).bind id).bind host).execute db)?
+  Ok ()
+
+@derive(Debug, Json, Eq)
+pub struct RequestRow
+  id: i64
+  username: String
+  host: String
+  requested_minutes: Option[i64]
+  reason: Option[String]
+  status: String
+  granted_minutes: Option[i64]
+  created_at: String
+  resolved_at: Option[String]
+
+impl RequestRow
+  pub def from_row r:sqlite.Row -> Result[RequestRow, String]
+    Ok (RequestRow { id: r.get_int_by "id", username: r.get_text_by "username", host: r.get_text_by "host", requested_minutes: r.get_opt_int_by "requested_minutes", reason: r.get_opt_text_by "reason", status: r.get_text_by "status", granted_minutes: r.get_opt_int_by "granted_minutes", created_at: r.get_text_by "created_at", resolved_at: r.get_opt_text_by "resolved_at" })
+
+const REQUEST_COLUMNS: String = "r.id, u.username, r.host, r.requested_minutes, r.reason, r.status,\n    r.granted_minutes, r.created_at, r.resolved_at\n    FROM time_requests r JOIN users u ON u.id = r.user_id"
+## Store a new pending request and return it with the token for its notification links.
+pub def create_request db:SqlitePool user:i64 host:String minutes:Option[u32] reason:Option[String] -> Result[(RequestRow, String), String]
+  token = new_token
+  ((((sqlx.query "UPDATE time_requests SET status = 'replaced', resolved_at = ? WHERE user_id = ? AND status = 'pending'").bind now).bind user).execute db)?
+  id: i64 = ((((((((sqlx.query_scalar "INSERT INTO time_requests (user_id, host, requested_minutes, reason, action_token_hash, created_at)\n         VALUES (?, ?, ?, ?, ?, ?) RETURNING id").bind user).bind host).bind minutes).bind reason).bind (hash_token token)).bind now).fetch_one_as db (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))?
+  row = ((get_request db id)?).expect "just inserted"
+  Ok (row, token)
+
+pub def get_request db:SqlitePool id:i64 -> Result[Option[RequestRow], String]
+  Ok ((((sqlx.query_as "SELECT $REQUEST_COLUMNS WHERE r.id = ?").bind id).fetch_optional_as db RequestRow.from_row)?)
+
+## The request, if `token` is the one from its notification.
+pub def request_by_action_token db:SqlitePool id:i64 token:String -> Result[Option[RequestRow], String]
+  Ok (((((sqlx.query_as "SELECT $REQUEST_COLUMNS WHERE r.id = ? AND r.action_token_hash = ?").bind id).bind (hash_token token)).fetch_optional_as db RequestRow.from_row)?)
+
+pub def list_requests db:SqlitePool pending_only:bool limit:i64 -> Result[Array[RequestRow], String]
+  filter = if (pending_only) == true then "WHERE r.status = 'pending'" else ""
+  Ok ((((sqlx.query_as "SELECT $REQUEST_COLUMNS $filter ORDER BY r.id DESC LIMIT ?").bind limit).fetch_all_as db RequestRow.from_row)?)
+
+## Grant `minutes` (0 denies) for a pending request, adding the bonus to `today`.
+## Returns `None` if the request was already handled, so each link works once.
+pub def resolve_request db:SqlitePool id:i64 minutes:u32 today:NaiveDate -> Result[Option[RequestRow], String]
+  mut tx = (write_tx db)?
+  status = if (minutes == 0) == true then "denied" else "granted"
+  user: Option[i64] = ((((((sqlx.query_scalar "UPDATE time_requests SET status = ?, granted_minutes = ?, resolved_at = ?\n         WHERE id = ? AND status = 'pending' RETURNING user_id").bind status).bind minutes).bind now).bind id).fetch_optional_as tx (fn (_row:sqlite.Row) = Ok (_row.get_opt_int 0)))?
+  _le23 = user
+  if _le23.is_none
+    return Ok None
+  mut user = (_le23.unwrap)
+  if minutes > 0
+    (((((((sqlx.query "INSERT INTO bonus_grants (user_id, day, minutes, source, granted_at) VALUES (?, ?, ?, ?, ?)").bind user).bind today).bind minutes).bind "request $id").bind now).execute tx)?
+  tx.commit?
+  get_request db id
+
+## Register a machine, or replace its token. Returns the new token, shown once.
+pub def add_client db:SqlitePool hostname:String -> Result[String, String]
+  token = new_token
+  ((((sqlx.query "INSERT INTO clients (hostname, token_hash) VALUES (?, ?)\n         ON CONFLICT (hostname) DO UPDATE SET token_hash = excluded.token_hash").bind hostname).bind (hash_token token)).execute db)?
+  Ok token
+
+@derive(Debug, Json, Eq)
+pub struct AccountRow
+  name: String
+  admin: bool
+  ## The kid's username, or None for not limited.
+  kid: Option[String]
+  ## Reported but never assigned by a parent.
+  new: bool
+
+impl AccountRow
+  pub def from_row r:sqlite.Row -> Result[AccountRow, String]
+    Ok (AccountRow { name: r.get_text_by "name", admin: r.get_bool_by "admin", kid: r.get_opt_text_by "kid", new: r.get_bool_by "new" })
+
+@derive(Debug, Json, Eq)
+pub struct ClientRow
+  hostname: String
+  last_seen: Option[String]
+  accounts: Array[AccountRow]
+
+pub def list_clients db:SqlitePool -> Result[Array[ClientRow], String]
+  rows: Array[(i64, String, Option[String])] = ((sqlx.query_as "SELECT id, hostname, last_seen FROM clients ORDER BY hostname").fetch_all_as db (fn (_row:sqlite.Row) = Ok (_row.get_int 0, _row.get_text 1, _row.get_opt_text 2)))?
+  mut out: Array[ClientRow] = []
+  for _for24 in rows
+    mut id = _for24.0
+    mut hostname = _for24.1
+    mut last_seen = _for24.2
+    accounts = (((sqlx.query_as "SELECT a.name, a.is_admin AS admin, u.username AS kid, (a.decided = 0 AND a.is_admin = 0) AS new\n             FROM accounts a LEFT JOIN users u ON u.id = a.user_id\n             WHERE a.client_id = ? ORDER BY a.is_admin, a.name").bind id).fetch_all_as db AccountRow.from_row)?
+    out.push (ClientRow { hostname: hostname, last_seen: last_seen, accounts: accounts })
+  Ok out
+
+## Record the accounts a computer reports (dropping ones it no longer has) and return which of
+## them are limited, and as which kid.
+pub def report_accounts db:SqlitePool client:i64 accounts:Array[screentime_common.LocalAccount] default_minutes:u32 -> Result[Array[screentime_common.AccountMapping], String]
+  now = now
+  for a in accounts
+    existed: Option[i64] = ((((sqlx.query_scalar "SELECT id FROM accounts WHERE client_id = ? AND name = ?").bind client).bind a.name).fetch_optional_as db (fn (_row:sqlite.Row) = Ok (_row.get_opt_int 0)))?
+    match existed
+      Some(id) ->
+        (((((sqlx.query "UPDATE accounts SET is_admin = ?, last_seen = ? WHERE id = ?").bind a.admin).bind now).bind id).execute db)?
+        _ifl25 = (a.configured_kid, a.admin)
+        if ((_ifl25.0.is_some) and (_ifl25.1 == false))
+          mut kid = (_ifl25.0.unwrap)
+          undecided: bool = (((sqlx.query_scalar "SELECT decided = 0 AND user_id IS NULL FROM accounts WHERE id = ?").bind id).fetch_one_as db (fn (_row:sqlite.Row) = Ok ((_row.get_int 0) != 0)))?
+          if (undecided and true)
+            kid = (ensure_user db kid default_minutes)?
+            ((((sqlx.query "UPDATE accounts SET user_id = ?, decided = 1 WHERE id = ?").bind kid).bind id).execute db)?
+      None ->
+        _mv29 = do
+          _ms26 = (a.configured_kid, a.admin)
+          mut _mf27 = false
+          mut _mres28: Option[Option[i64]] = None
+          if not _mf27
+            if ((_ms26.0.is_some) and (_ms26.1 == false))
+              mut kid = (_ms26.0.unwrap)
+              _mf27 = true
+              _mres28 = Some (Some ((ensure_user db kid default_minutes)?))
+          if not _mf27
+            _mf27 = true
+            _mres28 = Some (None)
+          _mres28.unwrap
+        kid = _mv29
+        (((((((((sqlx.query "INSERT INTO accounts (client_id, name, is_admin, user_id, decided, first_seen, last_seen)\n                     VALUES (?, ?, ?, ?, ?, ?, ?)").bind client).bind a.name).bind a.admin).bind kid).bind kid.is_some).bind now).bind now).execute db)?
+  rows: Array[(i64, String)] = (((sqlx.query_as "SELECT id, name FROM accounts WHERE client_id = ?").bind client).fetch_all_as db (fn (_row:sqlite.Row) = Ok (_row.get_int 0, _row.get_text 1)))?
+  for _for30 in rows
+    mut id = _for30.0
+    mut name = _for30.1
+    if not (accounts.any (fn (a:screentime_common.LocalAccount) = a.name.eq_ignore_ascii_case name))
+      (((sqlx.query "DELETE FROM accounts WHERE id = ?").bind id).execute db)?
+  limited: Array[(String, String)] = (((sqlx.query_as "SELECT a.name, u.username FROM accounts a JOIN users u ON u.id = a.user_id\n         WHERE a.client_id = ? AND a.is_admin = 0 ORDER BY a.name").bind client).fetch_all_as db (fn (_row:sqlite.Row) = Ok (_row.get_text 0, _row.get_text 1)))?
+  Ok (limited.map (fn (_cp0) = screentime_common.AccountMapping { account: _cp0.0, kid: _cp0.1 }))
+
+## Assign a computer's account to a kid (by username), or to nobody.
+pub def set_account db:SqlitePool hostname:String account:String kid:Option[i64] -> Result[bool, String]
+  r = (((((sqlx.query "UPDATE accounts SET user_id = ?, decided = 1\n         WHERE name = ? AND is_admin = 0 AND client_id = (SELECT id FROM clients WHERE hostname = ?)").bind kid).bind account).bind hostname).execute db)?
+  Ok (r.rows_affected > 0)
+
+pub def set_display_name db:SqlitePool user:i64 name:Option[String] -> Result[(), String]
+  ((((sqlx.query "UPDATE users SET display_name = ? WHERE id = ?").bind name).bind user).execute db)?
+  Ok ()
+
+pub def display_name db:SqlitePool user:i64 -> Result[Option[String], String]
+  Ok ((((sqlx.query_scalar "SELECT display_name FROM users WHERE id = ?").bind user).fetch_one_as db (fn (_row:sqlite.Row) = Ok (_row.get_opt_text 0)))?)
+
+pub def remove_client db:SqlitePool hostname:String -> Result[bool, String]
+  r = (((sqlx.query "DELETE FROM clients WHERE hostname = ?").bind hostname).execute db)?
+  Ok (r.rows_affected > 0)
+
+pub def create_session db:SqlitePool idle:TimeDelta -> Result[String, String]
+  token = new_token
+  created = datetime.Utc.now
+  (((((sqlx.query "INSERT INTO sessions (token_hash, created_at, expires_at) VALUES (?, ?, ?)").bind (hash_token token)).bind created.to_rfc3339).bind (created + idle).to_rfc3339).execute db)?
+  (((sqlx.query "DELETE FROM sessions WHERE expires_at <= ?").bind created.to_rfc3339).execute db)?
+  Ok token
+
+const ADMIN_HASH_SETTING: String = "admin_password_hash"
+## The admin password hash set from the web UI, if it has been changed there.
+pub def admin_password_hash db:SqlitePool -> Result[Option[String], String]
+  Ok ((((sqlx.query_scalar "SELECT value FROM settings WHERE key = ?").bind ADMIN_HASH_SETTING).fetch_optional_as db (fn (_row:sqlite.Row) = Ok (_row.get_opt_text 0)))?)
+
+pub def set_admin_password_hash db:SqlitePool hash:String -> Result[(), String]
+  ((((sqlx.query "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value").bind ADMIN_HASH_SETTING).bind hash).execute db)?
+  Ok ()
+
+pub def delete_all_sessions db:SqlitePool -> Result[(), String]
+  ((sqlx.query "DELETE FROM sessions").execute db)?
+  Ok ()
+
+pub def delete_session db:SqlitePool token:String -> Result[(), String]
+  (((sqlx.query "DELETE FROM sessions WHERE token_hash = ?").bind (hash_token token)).execute db)?
+  Ok ()
+
+@test
+def test_weekday_mask_round_trip -> ()
+  days = [Weekday.Mon, Weekday.Wed, Weekday.Sun]
+  assert_eq (days_to_mask days) 0b1000101
+  assert_eq (mask_to_days (days_to_mask days)) days
+
+test "weekday_mask_round_trip"
+  test_weekday_mask_round_trip
+
+## A write transaction that takes the write lock up front (BEGIN IMMEDIATE). A plain BEGIN that
+## reads first and then writes can't wait for another writer: SQLite fails it at once with
+## "database is locked" instead of using the busy timeout, which is what several clients
+## reporting usage at the same moment ran into.
+def write_tx db:SqlitePool -> Result[Transaction[Sqlite], String]
+  db.begin_with "BEGIN IMMEDIATE"
+
+def _embedded_migrations -> Array[(i64, String, String)]
+  [
+    (1, "0001_init.sql", @embed_str("../migrations/0001_init.sql")),
+    (2, "0002_web_push.sql", @embed_str("../migrations/0002_web_push.sql")),
+    (3, "0003_accounts.sql", @embed_str("../migrations/0003_accounts.sql")),
+    (4, "0004_locks.sql", @embed_str("../migrations/0004_locks.sql")),
+    (5, "0005_replaced_requests.sql", @embed_str("../migrations/0005_replaced_requests.sql")),
+    (6, "0006_usage_hours.sql", @embed_str("../migrations/0006_usage_hours.sql")),
+    (7, "0007_play_sessions.sql", @embed_str("../migrations/0007_play_sessions.sql")),
+    (8, "0008_wifi.sql", @embed_str("../migrations/0008_wifi.sql")),
+    (9, "0009_wifi_user.sql", @embed_str("../migrations/0009_wifi_user.sql")),
+    (10, "0010_router_scripts.sql", @embed_str("../migrations/0010_router_scripts.sql")),
+    (11, "0011_quick_locks.sql", @embed_str("../migrations/0011_quick_locks.sql"))
+  ]
+
+pub def apply_migrations pool:SqlitePool -> Result[(), String]
+  (pool.conn.execute_batch "CREATE TABLE IF NOT EXISTS _sqlx_migrations (version INTEGER PRIMARY KEY, description TEXT NOT NULL, installed_on TEXT NOT NULL DEFAULT (datetime('now')), success BOOLEAN NOT NULL, checksum BLOB, execution_time INTEGER NOT NULL DEFAULT 0);")?
+  for m in _embedded_migrations
+    ver = m.0
+    desc = m.1
+    sql_txt = m.2
+    existing = (sqlite.query_params pool.conn "SELECT version FROM _sqlx_migrations WHERE version = ? AND success = 1" [sqlite.val_int ver])?
+    if not existing.is_empty
+      continue
+    pool.conn.begin_immediate?
+    res = pool.conn.execute_batch sql_txt
+    if let Err(e) = res
+      _ = pool.conn.rollback
+      return Err "migration $desc failed: $e"
+    (sqlite.execute pool.conn "INSERT OR REPLACE INTO _sqlx_migrations (version, description, success) VALUES (?, ?, 1)" [sqlite.val_int ver, sqlite.val_text desc])?
+    pool.conn.commit?
+  Ok ()
+
+## Open (creating if needed) the database and bring its schema up to date.
+pub def open_db url:String -> Result[SqlitePool, String]
+  options = ((((((SqliteConnectOptions.from_str url)?).create_if_missing true).foreign_keys true).journal_mode SqliteJournalMode.Wal).synchronous sqlx.SqliteSynchronous.Normal).busy_timeout (30 * 1000)
+  _cb_rel = SqlitePoolOptions.new.after_release fn (conn, _)
+    if (sqlx.SqliteTransactionManager.get_transaction_depth conn) == 0
+      return Ok true
+    log.warn "a database connection came back with a transaction open; rolling it back"
+    while (sqlx.SqliteTransactionManager.get_transaction_depth conn) > 0
+      if (sqlx.SqliteTransactionManager.rollback conn).is_err
+        return Ok false
+    Ok true
+  pool = (_cb_rel.connect_with options)?
+  (apply_migrations pool)?
+  Ok pool
+

@@ -1,0 +1,298 @@
+## Auto-ported from lib.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import ffi
+import json
+import fs
+import libc
+import net
+from screentime_common import CLIENT_SOCKET
+from screentime_common import Decision
+from screentime_common import SocketRequest
+from screentime_common import SocketResponse
+from net import UnixStream
+from screentime_common import DenyReason
+from net import UnixListener
+from net import IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UnixStream, UnixListener, TcpStream, TcpListener
+
+const PAM_SUCCESS: i64 = 0
+const PAM_PERM_DENIED: i64 = 6
+const PAM_IGNORE: i64 = 25
+const PAM_CONV: i64 = 5
+const PAM_ERROR_MSG: i64 = 3
+const DAEMON_TIMEOUT: i64 = 3 * 1000
+@repr(C)
+struct PamMessage
+  msg_style: i64
+  msg: i64
+
+@repr(C)
+struct PamResponse
+  resp: i64
+  resp_retcode: i64
+
+@repr(C)
+struct PamConv
+  conv: Option[fn (i64, Ptr[PamMessage], Ptr[PamResponse], i64) -> i64]
+  appdata_ptr: i64
+
+@link("pam")
+extern "C"
+  def pam_get_user pamh:i64 user:i64 prompt:i64 -> i64
+  def pam_get_item pamh:i64 item_type:i64 item:i64 -> i64
+
+@derive(Debug, Eq)
+pub struct Args
+  users: Array[String]
+  socket: String
+
+pub def parse_args args:Array[String] -> Args
+  mut parsed = Args { users: [], socket: CLIENT_SOCKET }
+  for arg in args
+    _sp0 = arg
+    _pfx1 = "users="
+    _ifl2 = if (_sp0.starts_with _pfx1) == true then Some _sp0[_pfx1.length:] else None
+    if (_ifl2.is_some)
+      mut users = (_ifl2.unwrap)
+      parsed.users.extend (((users.split ",").filter (fn (u) = not u.is_empty)).map (fn (_s) = "$_s"))
+    else
+      _sp3 = arg
+      _pfx4 = "socket="
+      _ifl5 = if (_sp3.starts_with _pfx4) == true then Some _sp3[_pfx4.length:] else None
+      if (_ifl5.is_some)
+        mut socket = (_ifl5.unwrap)
+        parsed.socket = socket
+  parsed
+
+@derive(Debug, Eq)
+pub enum Verdict
+  Ignore
+  Allow
+  Deny(String)
+
+## Decide for `user`, consulting the daemon at `args.socket` only for managed users.
+pub def check args:Args user:String -> Verdict
+  if not (args.users.any (fn (u:String) = u == user))
+    return Verdict.Ignore
+  _mv13 = do
+    _ms6 = ask_daemon args.socket user
+    mut _mf7 = false
+    mut _mres8: Option[Verdict] = None
+    if not _mf7
+      match _ms6
+        Ok(_vp9) ->
+          match _vp9
+            SocketResponse.Decision(_nf10, _) ->
+              match _nf10
+                Decision.Allowed(_) ->
+                  _mf7 = true
+                  _mres8 = Some (Verdict.Allow)
+                _ -> ()
+            _ -> ()
+        _ -> ()
+    if not _mf7
+      match _ms6
+        Ok(_vp11) ->
+          match _vp11
+            SocketResponse.Decision(_nf12, _) ->
+              match _nf12
+                Decision.Denied(reason) ->
+                  _mf7 = true
+                  _mres8 = Some (Verdict.Deny "$reason")
+                _ -> ()
+            _ -> ()
+        _ -> ()
+    if not _mf7
+      if (_ms6.is_ok)
+        mut other = (_ms6.unwrap)
+        _mf7 = true
+        _mres8 = Some (Verdict.Deny "Screen time service gave an unexpected answer: $other")
+    if not _mf7
+      match _ms6
+        Err(e) ->
+          _mf7 = true
+          _mres8 = Some (Verdict.Deny "Screen time service is not available ($e).")
+        _ -> ()
+    _mres8.unwrap
+  _mv13
+
+def ask_daemon socket:String user:String -> Result[SocketResponse, String]
+  mut stream = (UnixStream.connect socket)?
+  (stream.set_read_timeout (Some DAEMON_TIMEOUT))?
+  (stream.set_write_timeout (Some DAEMON_TIMEOUT))?
+  line = "${(SocketRequest.CheckLogin user).to_json}\n"
+  (stream.write_all line)?
+  mut reply = ""
+  (stream.read_line reply)?
+  Ok ((json.try_parse reply)?)
+
+def c_args argc:i64 argv:i64 -> Array[String]
+  if argv == 0 or argc <= 0
+    return []
+  mut out: Array[String] = []
+  for i in 0..argc
+    unsafe
+      p = ffi.read_ptr argv (i * 8)
+      if p != 0
+        s = ffi.read_cstr p
+        if not s.is_empty
+          out.push s
+  out
+
+## Show `text` to the user through the application's conversation function, if it has one.
+def show_error pamh:i64 text:String -> ()
+  if pamh == 0
+    return ()
+  unsafe
+    conv_box = ffi.alloc 8
+    if conv_box == 0
+      return ()
+    ffi.write_i64 conv_box 0 0
+    rc_item = libc.c_i32 (pam_get_item pamh PAM_CONV conv_box)
+    conv_ptr = ffi.read_i64 conv_box 0
+    ffi.free conv_box
+    if rc_item != PAM_SUCCESS or conv_ptr == 0
+      return ()
+    conv_fn = ffi.read_i64 conv_ptr 0
+    appdata = ffi.read_i64 conv_ptr 8
+    if conv_fn == 0
+      return ()
+    cp = ffi.cstr text
+    msg = ffi.alloc 16
+    msgs = ffi.alloc 8
+    resp_box = ffi.alloc 8
+    if cp != 0 and msg != 0 and msgs != 0 and resp_box != 0
+      ffi.memset msg 0 16
+      ffi.write_i32 msg 0 PAM_ERROR_MSG
+      ffi.write_i64 msg 8 cp
+      ffi.write_i64 msgs 0 msg
+      ffi.write_i64 resp_box 0 0
+      _ = ffi.call4 conv_fn 1 msgs resp_box appdata
+      resp = ffi.read_i64 resp_box 0
+      if resp != 0
+        rstr = ffi.read_i64 resp 0
+        if rstr != 0
+          libc.free rstr
+        libc.free resp
+    if resp_box != 0
+      ffi.free resp_box
+    if msgs != 0
+      ffi.free msgs
+    if msg != 0
+      ffi.free msg
+    if cp != 0
+      ffi.free cp
+  ()
+
+def acct_mgmt pamh:i64 argc:i64 argv:i64 -> i64
+  args = parse_args (c_args argc argv)
+  mut user_ptr: i64 = 0
+  if ((pam_get_user pamh user_ptr 0) != PAM_SUCCESS) or (user_ptr == 0)
+    return if (args.users.is_empty) == true then PAM_IGNORE else PAM_PERM_DENIED
+  _cstr20 = do
+    unsafe
+      ffi.read_cstr user_ptr
+  _le21 = _cstr20.to_str
+  if _le21.is_err
+    return PAM_PERM_DENIED
+  mut user = (_le21.unwrap)
+  _m22 = check args user
+  match _m22
+    Verdict.Ignore ->
+      PAM_IGNORE
+    Verdict.Allow ->
+      PAM_SUCCESS
+    Verdict.Deny(reason) ->
+      show_error pamh reason
+      PAM_PERM_DENIED
+
+## # Safety
+## Called by libpam with a valid handle and argument vector.
+pub def pam_sm_acct_mgmt pamh:i64 _flags:i64 argc:i64 argv:i64 -> i64
+  acct_mgmt pamh argc argv
+
+def fake_daemon reply:String -> (fs.TempDir, String)
+  dir = fs.TempDir.new.unwrap
+  path = dir.path.join "s.sock"
+  listener = (UnixListener.bind path).unwrap
+  _sp24 = fn ()
+    for _stream in listener.incoming.flatten
+      mut stream = _stream
+      mut line = ""
+      (stream.read_line line).unwrap
+      (stream.write_all reply).unwrap
+    ()
+  spawn _sp24
+  (dir, path)
+
+def args socket:String -> Args
+  parse_args ["users=kid,kid2", "socket=$socket"[:]]
+
+@test
+def test_parses_args -> ()
+  assert_eq (parse_args ["users=a,b", "socket=/x"]) (Args { users: ["a", "b"], socket: "/x" })
+  assert_eq (parse_args []).socket CLIENT_SOCKET
+
+test "parses_args"
+  test_parses_args
+
+@test
+def test_unmanaged_user_never_touches_daemon -> ()
+  assert_eq (check (args "/nonexistent") "dad") Verdict.Ignore
+  assert_eq (check (args "/nonexistent") "root") Verdict.Ignore
+
+test "unmanaged_user_never_touches_daemon"
+  test_unmanaged_user_never_touches_daemon
+
+@test
+def test_missing_daemon_denies_managed_user -> ()
+  _ms25 = check (args "/nonexistent") "kid"
+  mut _mr26: Option[bool] = Some false
+  mut _mm27 = false
+  if not _mm27
+    match _ms25
+      Verdict.Deny(_) ->
+        _mm27 = true
+        _mr26 = Some (true)
+      _ -> ()
+  assert (_mr26 ?? false)
+
+test "missing_daemon_denies_managed_user"
+  test_missing_daemon_denies_managed_user
+
+@test
+def test_follows_daemon_decision -> ()
+  (_d, s) = fake_daemon "{\"reply\":\"decision\",\"decision\":{\"decision\":\"allowed\",\"remaining_minutes\":30},\"used_minutes\":5}\n"
+  assert_eq (check (args s) "kid") Verdict.Allow
+  mut (_d, s) = fake_daemon "{\"reply\":\"decision\",\"decision\":{\"decision\":\"denied\",\"reason\":{\"kind\":\"out_of_time\"}},\"used_minutes\":120}\n"
+  assert_eq (check (args s) "kid") (Verdict.Deny "${DenyReason.OutOfTime}")
+
+test "follows_daemon_decision"
+  test_follows_daemon_decision
+
+@test
+def test_garbage_or_unmanaged_reply_denies -> ()
+  (_d, s) = fake_daemon "not json\n"
+  _ms28 = check (args s) "kid"
+  mut _mr29: Option[bool] = Some false
+  mut _mm30 = false
+  if not _mm30
+    match _ms28
+      Verdict.Deny(_) ->
+        _mm30 = true
+        _mr29 = Some (true)
+      _ -> ()
+  assert (_mr29 ?? false)
+  mut (_d, s) = fake_daemon "{\"reply\":\"unmanaged\"}\n"
+  _ms31 = check (args s) "kid"
+  mut _mr32: Option[bool] = Some false
+  mut _mm33 = false
+  if not _mm33
+    match _ms31
+      Verdict.Deny(_) ->
+        _mm33 = true
+        _mr32 = Some (true)
+      _ -> ()
+  assert (_mr32 ?? false)
+
+test "garbage_or_unmanaged_reply_denies"
+  test_garbage_or_unmanaged_reply_denies
+

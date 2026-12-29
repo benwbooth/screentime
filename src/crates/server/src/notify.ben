@@ -1,0 +1,200 @@
+## Auto-ported from notify.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import json
+import sync
+import datetime
+import sqlite
+import log
+import sqlx
+import db
+import push
+import reqwest
+from config import Config
+from db import RequestRow
+from sqlx import SqlitePool
+
+def _ben_trim_end_matches s:String pat:String -> String
+  if pat.is_empty
+    return s
+  mut cur = s
+  while cur.ends_with pat
+    cur = cur[0:(cur.length - pat.length)]
+  cur
+pub struct Notifier
+  http: Client
+  url: Option[String]
+  ## Topic the ntfy buttons post answers to; the server follows it.
+  reply_url: Option[String]
+  token: Option[String]
+  public_url: String
+  ## VAPID subject: an https URL or mailto: address push services can use to reach the sender.
+  vapid_subject: String
+
+## Up to two grant buttons for Web Push (Android shows two). The amount asked for comes first.
+pub def quick_amounts requested:Option[i64] -> Array[u32]
+  mut cands: Array[u32] = []
+  if let Some(m) = requested
+    if m > 0 and m <= (24 * 60)
+      cands.push (trunc_u32 m)
+  for m in [15, 30, 60]
+    cands.push (trunc_u32 m)
+  mut out: Array[u32] = []
+  for m in cands
+    if (m > 0) and (not (out.contains m))
+      out.push m
+  out.truncate 2
+  out
+
+impl Notifier
+  pub def new config:Config -> Notifier
+    _call1 = config.ntfy_reply_url.or_else fn ()
+      config.ntfy_url.map fn (u)
+        _fmt0 = _ben_trim_end_matches u "/"
+        "$_fmt0-answers"
+    _tmp2 = fn ()
+      if config.public_url.starts_with "https://"
+        config.public_url
+      else
+        "mailto:screentime@example.invalid"
+    _opt3 = config.vapid_subject
+    Notifier { http: (reqwest.Client.builder.timeout (15 * 1000)).build.expect "building HTTP client", url: config.ntfy_url, reply_url: _call1, token: config.ntfy_token, public_url: config.public_url, vapid_subject: _opt3 ?? (if (config.public_url.starts_with "https://") == true then config.public_url else "mailto:screentime@example.invalid") }
+
+  pub def request_page_url self id:i64 token:String -> String
+    "${self.public_url}/r/$id/$token"
+
+  def action_url self id:i64 token:String minutes:u32 -> String
+    "${self.public_url}/act/$id/$token/$minutes"
+
+  pub def send_push self db:SqlitePool payload:push.Payload -> Result[i64, String]
+    push.send_all db self.http self.vapid_subject payload
+
+  pub def time_request self db:SqlitePool row:RequestRow token:String -> ()
+    page = self.request_page_url row.id token
+    quick: Array[(u32, String)] = (quick_amounts row.requested_minutes).map (fn (m:u32) = (m, self.action_url row.id token m))
+    _m4 = self.send_push db (push.request_payload row page quick)
+    match _m4
+      Ok(n) ->
+        log.info ("id=${row.id} delivered=$n " + "web push sent")
+      Err(e) ->
+        log.error ("id=${row.id} " + "web push failed: $e")
+    self.ntfy row page token
+
+  def ntfy self row:RequestRow page:String token:String -> ()
+    _le5 = (self.url, self.reply_url)
+    if not (((_le5.0.is_some) and (_le5.1.is_some)))
+      return ()
+    mut url = (_le5.0.unwrap)
+    mut reply_url = (_le5.1.unwrap)
+    auth = (self.token.map (fn (t:String) = ", headers.Authorization=Bearer $t")) ?? ""
+    _call6 = (ntfy_amounts row.requested_minutes).map fn (m:u32)
+      "http, +$m min, $reply_url, method=POST, body=${reply_body row.id token m}$auth, clear=true"
+    actions: Array[String] = _call6
+    _mv8 = do
+      _m7 = row.requested_minutes
+      match _m7
+        Some(m) -> "$m more minutes"
+        None -> "more time"
+    asked = _mv8
+    mut body = "${row.username} is asking for $asked on ${row.host}."
+    if let Some(_ifb9) = row.reason
+      reason = _ifb9
+      body += "\n“$reason”"
+    body += "\nTap for other amounts."
+    self.publish url "${row.username} wants more screen time" "high" "hourglass_flowing_sand" (Some page) (Some (actions.join "; ")) body
+
+  ## Tell the parent's phone that an answer went through.
+  pub def ntfy_confirm self row:RequestRow -> ()
+    _le10 = self.url
+    if _le10.is_none
+      return ()
+    mut url = (_le10.unwrap)
+    _mv14 = do
+      _ms11 = (row.status, row.granted_minutes)
+      mut _mf12 = false
+      mut _mres13: Option[String] = None
+      if not _mf12
+        if ((_ms11.0 == "granted") and (_ms11.1.is_some))
+          mut m = (_ms11.1.unwrap)
+          _mf12 = true
+          _mres13 = Some ("Gave ${row.username} $m more minutes")
+      if not _mf12
+        _mf12 = true
+        _mres13 = Some ("Said no to ${row.username}")
+      _mres13.unwrap
+    title = _mv14
+    self.publish url title "low" "white_check_mark" None None ""
+
+  def publish self url:String title:String priority:String tags:String click:Option[String] actions:Option[String] body:String -> ()
+    mut req = ((((self.http.post url).r_header "Title" title).r_header "Priority" priority).r_header "Tags" tags).body body
+    if let Some(_ifb15) = click
+      mut click = _ifb15
+      req = req.r_header "Click" click
+    if let Some(_ifb16) = actions
+      mut actions = _ifb16
+      req = req.r_header "Actions" actions
+    if let Some(_ifb17) = self.token
+      t = _ifb17
+      req = req.bearer_auth t
+    match req.send
+      Ok(r) ->
+        match r.error_for_status
+          Ok(_) ->
+            log.info ("title=$title " + "ntfy notification sent")
+          Err(e) ->
+            log.error ("title=$title " + "ntfy notification failed: $e")
+      Err(e) ->
+        log.error ("title=$title " + "ntfy notification failed: $e")
+
+
+## Up to three grant buttons for ntfy (its limit): the amount asked for first.
+pub def ntfy_amounts requested:Option[i64] -> Array[u32]
+  mut cands: Array[u32] = []
+  if let Some(m) = requested
+    if m > 0 and m <= (24 * 60)
+      cands.push (trunc_u32 m)
+  for m in [15, 30, 60]
+    cands.push (trunc_u32 m)
+  mut out: Array[u32] = []
+  for m in cands
+    if ((m > 0) and (m <= (24 * 60))) and (not (out.contains m))
+      out.push m
+  out.truncate 3
+  out
+
+## What a button sends back on the reply topic. No commas, so it fits in an ntfy action.
+pub def reply_body id:i64 token:String minutes:u32 -> String
+  "grant:$id:$token:$minutes"
+
+pub def parse_reply body:String -> Option[(i64, String, u32)]
+  _sp19 = body.trim
+  _pfx20 = "grant:"
+  mut parts = ((if (_sp19.starts_with _pfx20) == true then Some _sp19[_pfx20.length:] else None)?).split ":"
+  _prs21 = (parts.next?).parse[i64]
+  id = (if (_prs21.is_some) == true then Ok (_prs21.unwrap) else Err "parse error").ok?
+  token = parts.next?
+  _prs22 = (parts.next?).parse[i64]
+  minutes = ((if (_prs22.is_some) == true then Ok (_prs22.unwrap) else Err "parse error").ok.filter (fn (m) = (m >= 1) and (m <= (24 * 60))))?
+  _tv23 = if (parts.next.is_none) == true then Some (id, token, minutes) else None
+  _tv23
+
+@test
+def test_quick_amounts_put_the_ask_first -> ()
+  assert_eq (quick_amounts None) [15, 30]
+  assert_eq (quick_amounts (Some 45)) [45, 15]
+  assert_eq (ntfy_amounts (Some 45)) [45, 15, 30]
+  assert_eq (ntfy_amounts (Some 30)) [30, 15, 60]
+  assert_eq (ntfy_amounts (Some 0)) [15, 30, 60]
+
+test "quick_amounts_put_the_ask_first"
+  test_quick_amounts_put_the_ask_first
+
+@test
+def test_reply_round_trip -> ()
+  body = reply_body 7 "abc123" 30
+  assert_eq (parse_reply body) (Some (7, "abc123", 30))
+  assert_eq (parse_reply "grant:7:abc:0") None
+  assert_eq (parse_reply "grant:7:abc:30:extra") None
+  assert_eq (parse_reply "hello") None
+
+test "reply_round_trip"
+  test_reply_round_trip
+

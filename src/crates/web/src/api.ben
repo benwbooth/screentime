@@ -1,0 +1,323 @@
+## Auto-ported from api.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import json
+import web_sys
+import datetime
+import gloo_net
+from screentime_common import Decision
+from screentime_common import DowntimeWindow
+from datetime import NaiveDate
+from gloo_net import Request
+from gloo_net import Response
+
+@derive(FromJson)
+struct Delivered
+  delivered: i64
+
+
+pub type Allowances = Array[Option[u32]]
+@derive(Debug, Eq, FromJson)
+pub struct HostUsage
+  host: String
+  active_minutes: u32
+  local_bonus_minutes: u32
+
+@derive(Debug, Eq, FromJson)
+pub struct UserOverview
+  username: String
+  ## The built-in Wi-Fi user rather than a kid.
+  @serde(default)
+  wifi: bool
+  @serde(default)
+  time_left: Option[u32]
+  name: String
+  allowances: Allowances
+  downtime: Array[DowntimeWindow]
+  bonus_today: i64
+  @serde(default)
+  locks: Array[String]
+  usage_today: Array[HostUsage]
+  used_today: u32
+  decision: Decision
+
+@derive(Debug, Eq, FromJson)
+pub struct RequestRow
+  id: i64
+  username: String
+  host: String
+  requested_minutes: Option[i64]
+  reason: Option[String]
+  status: String
+  granted_minutes: Option[i64]
+  created_at: String
+
+@derive(Debug, Eq, FromJson)
+pub struct AccountRow
+  name: String
+  admin: bool
+  kid: Option[String]
+  new: bool
+
+@derive(Debug, Eq, FromJson)
+pub struct ClientRow
+  hostname: String
+  last_seen: Option[String]
+  @serde(default)
+  accounts: Array[AccountRow]
+
+@derive(Debug, Eq, FromJson)
+pub struct Overview
+  today: NaiveDate
+  users: Array[UserOverview]
+  pending_requests: Array[RequestRow]
+  clients: Array[ClientRow]
+  @serde(default)
+  wifi: Option[Wifi]
+
+@derive(Debug, Eq, FromJson)
+pub struct RouterStatus
+  on: Option[bool]
+  last_changed_at: Option[String]
+  last_error: Option[String]
+  last_error_at: Option[String]
+
+## The router side of Wi-Fi time; its schedule, time and history belong to the built-in Wi-Fi
+## user. The router password itself never comes back, only whether it's set.
+@derive(Debug, Eq, FromJson)
+pub struct Wifi
+  username: String
+  enabled: bool
+  password_set: bool
+  router_url: String
+  router_user: String
+  wanted_on: Option[bool]
+  router: RouterStatus
+  ## "on", "off" and/or "status": scripts changed from the built-in ones.
+  @serde(default)
+  custom_scripts: Array[String]
+
+## The router scripts as saved, with the built-in ones for "Reset to default".
+@derive(Debug, Eq, FromJson)
+pub struct Scripts
+  on: String
+  off: String
+  status: String
+  default_on: String
+  default_off: String
+  default_status: String
+
+## What a script run did.
+@derive(Debug, Eq, FromJson)
+pub struct ScriptOutcome
+  ok: bool
+  @serde(default)
+  value: json.Json
+  message: Option[String]
+  @serde(default)
+  logs: Array[String]
+
+@derive(Debug, FromJson)
+pub struct PushInfo
+  public_key: String
+  subscriptions: i64
+
+@derive(Debug, FromJson)
+pub struct NewClientToken
+  hostname: String
+  token: String
+
+@derive(Debug, Eq)
+pub enum ApiError
+  ## Not signed in, or the session expired.
+  Unauthorized
+  Message(String)
+
+impl Display for ApiError
+  def fmt self inout f:Formatter -> Result
+    match self
+      ApiError.Unauthorized ->
+        f += "Please sign in again."
+      ApiError.Message(m) ->
+        f += "$m"
+
+type ApiResult[T] = Result[T, ApiError]
+## The UI version the server named in its first reply since this page loaded.
+static mut UI_VERSION: Option[String] = None
+## The server was upgraded while this page was open: load the new UI rather than misread the
+## new API with the old one. Returns true when a reload is under way.
+def reload_if_upgraded resp:Response -> bool
+  _le0 = resp.headers.get "x-screentime-ui"
+  if _le0.is_none
+    return false
+  mut version = (_le0.unwrap)
+  _wcb1 = fn (v_in:Option[String])
+    mut v = v_in
+    mut v = v
+    match v
+      None ->
+        v = Some version
+        false
+      Some(old) ->
+        old != version
+  upgraded = _wcb1 UI_VERSION
+  if (upgraded and true)
+    if let Some(_ifb2) = web_sys.window
+      w = _ifb2
+      w.location.reload
+  upgraded
+
+def check resp:Result[Response, Error] -> ApiResult[Response]
+  _resp3 = (resp.map_err (fn (e) = ApiError.Message "Can't reach the server ($e)."))?
+  if reload_if_upgraded _resp3
+    return Err (ApiError.Message "Screen time was updated; reloading\u{2026}")
+  _mv7 = do
+    _ms4 = _resp3.status
+    mut _mf5 = false
+    mut _mres6: Option[ApiResult[Response]] = None
+    if not _mf5
+      if ((_ms4 >= 200) and (_ms4 <= 299))
+        _mf5 = true
+        _mres6 = Some (Ok _resp3)
+    if not _mf5
+      if (_ms4 == 401)
+        _mf5 = true
+        _mres6 = Some (Err ApiError.Unauthorized)
+    if not _mf5
+      if (_ms4 == 429)
+        _mf5 = true
+        _mres6 = Some (Err (ApiError.Message "Too many wrong passwords. Try again in a few minutes."))
+    if not _mf5
+      _mf5 = true
+      text = _resp3.text ?? ""
+      _mres6 = Some (Err (ApiError.Message (if (text.is_empty) == true then "Error ${_resp3.status}" else text)))
+    _mres6.unwrap
+  _mv7
+
+def json[T] resp:Response -> ApiResult[T]
+  resp.json.map_err (fn (e) = ApiError.Message "Unexpected reply ($e).")
+
+def get[T] url:String -> ApiResult[T]
+  json ((check (Request.get url).send)?)
+
+def send[B] method:String url:String body:B -> ApiResult[Response]
+  _mv8 = do
+    match method
+      "PUT" -> Request.put url
+      "DELETE" -> Request.delete url
+      _ -> Request.post url
+  builder = _mv8
+  req = ((builder.json body).map_err (fn (e) = ApiError.Message e))?
+  check req.send
+
+pub def login password:String -> ApiResult[()]
+  (send "POST" "/api/login" (Dict { "password": password })).map (fn (_x) = ())
+
+pub def logout -> ApiResult[()]
+  (send "POST" "/api/logout" (Dict {})).map (fn (_x) = ())
+
+pub def change_password current:String new:String -> ApiResult[()]
+  (send "POST" "/api/password" (Dict { "current": current, "new": new })).map (fn (_x) = ())
+
+## One day of a kid's use: the total and minutes in each hour, midnight first.
+@derive(Debug, Eq, FromJson)
+pub struct DayHistory
+  day: NaiveDate
+  minutes: u32
+  hours: Array[u32]
+  @serde(default)
+  sessions: Array[PlaySession]
+
+## A stretch of continuous use on one computer; times are RFC 3339 in UTC.
+@derive(Debug, Eq, FromJson)
+pub struct PlaySession
+  host: String
+  started_at: String
+  ended_at: String
+  minutes: u32
+
+@derive(Debug, Eq, FromJson)
+pub struct KidHistory
+  username: String
+  @serde(default)
+  wifi: bool
+  name: String
+  days: Array[DayHistory]
+
+pub def history days:u32 -> ApiResult[Array[KidHistory]]
+  get "/api/history?days=$days"
+
+pub def overview -> ApiResult[Overview]
+  get "/api/overview"
+
+## The page's own periodic refresh, which doesn't count as the parent using it.
+pub def overview_in_background -> ApiResult[Overview]
+  json ((check ((Request.get "/api/overview").r_header "X-Screentime-Background" "1").send)?)
+
+## Tell the server the parent is still here, so it doesn't sign them out.
+pub def keepalive -> ApiResult[()]
+  (send "POST" "/api/keepalive" (Dict {})).map (fn (_x) = ())
+
+pub def add_user username:String -> ApiResult[()]
+  (send "POST" "/api/users" (Dict { "username": username })).map (fn (_x) = ())
+
+## Positive adds time for today, negative takes it away.
+pub def add_bonus username:String minutes:i64 -> ApiResult[()]
+  (send "POST" "/api/users/$username/bonus" (Dict { "minutes": minutes })).map (fn (_x) = ())
+
+pub def set_allowances username:String allowances:Allowances -> ApiResult[()]
+  (send "PUT" "/api/users/$username/allowances" allowances).map (fn (_x) = ())
+
+pub def set_downtime username:String windows:Array[DowntimeWindow] -> ApiResult[()]
+  (send "PUT" "/api/users/$username/downtime" windows).map (fn (_x) = ())
+
+pub def resolve_request id:i64 minutes:u32 -> ApiResult[()]
+  (send "POST" "/api/requests/$id/resolve" (Dict { "minutes": minutes })).map (fn (_x) = ())
+
+pub def add_client hostname:String -> ApiResult[NewClientToken]
+  json ((send "POST" "/api/clients" (Dict { "hostname": hostname }))?)
+
+pub def set_account hostname:String account:String kid:Option[String] -> ApiResult[()]
+  (send "PUT" "/api/clients/$hostname/accounts/$account" (Dict { "kid": kid })).map (fn (_x) = ())
+
+## Lock the kid's screens once without keeping them locked, on one computer or all with `None`.
+pub def quick_lock username:String computer:Option[String] -> ApiResult[()]
+  (send "POST" "/api/users/$username/quick-lock" (Dict { "computer": computer })).map (fn (_x) = ())
+
+## Lock or unlock a kid on one computer, or on all of them with `None`.
+pub def set_lock username:String computer:Option[String] locked:bool -> ApiResult[()]
+  (send "PUT" "/api/users/$username/lock" (Dict { "computer": computer, "locked": locked })).map (fn (_x) = ())
+
+pub def set_name username:String name:String -> ApiResult[()]
+  (send "PUT" "/api/users/$username/name" (Dict { "name": name })).map (fn (_x) = ())
+
+pub def remove_client hostname:String -> ApiResult[()]
+  (send "DELETE" "/api/clients/$hostname" (Dict {})).map (fn (_x) = ())
+
+pub def push_info -> ApiResult[PushInfo]
+  get "/api/push"
+
+pub def push_subscribe subscription_json:String label:String -> ApiResult[()]
+  mut sub: json.Json = ((json.try_parse subscription_json).map_err (fn (e) = ApiError.Message e))?
+  sub["label"] = label
+  (send "POST" "/api/push/subscribe" sub).map (fn (_x) = ())
+
+pub def push_test -> ApiResult[i64]
+  d: Delivered = (json ((send "POST" "/api/push/test" (Dict {}))?))?
+  Ok d.delivered
+
+## Change Wi-Fi settings; fields left `None` keep their saved values.
+pub def set_wifi enabled:Option[bool] router_url:Option[String] router_user:Option[String] router_password:Option[String] -> ApiResult[()]
+  body = Dict { "enabled": enabled, "router_url": router_url, "router_user": router_user, "router_password": router_password }
+  (send "PUT" "/api/wifi/settings" body).map (fn (_x) = ())
+
+pub def wifi_scripts -> ApiResult[Scripts]
+  get "/api/wifi/scripts"
+
+## Save one router script ("on", "off" or "status"); an empty one goes back to the built-in.
+pub def save_script which:String code:String -> ApiResult[()]
+  body = Dict { "format": not "script_{which}" }
+  code
+
+## Run a router script now, as edited.
+pub def test_script which:String code:String -> ApiResult[ScriptOutcome]
+  json ((send "POST" "/api/wifi/test" (Dict { "script": which, "code": code }))?)
+

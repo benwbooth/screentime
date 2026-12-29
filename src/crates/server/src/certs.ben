@@ -1,0 +1,533 @@
+## Pure BenLang OpenSSL X.509 certificate authority & SHA-256 PEM fingerprinting (zero C shims).
+import ffi
+import fs
+import libc
+import path
+import string
+from path import Path
+
+const EVP_PKEY_RSA: i64 = 6
+const MBSTRING_ASC: i64 = 4097
+const NID_BASIC_CONSTRAINTS: i64 = 87
+const NID_KEY_USAGE: i64 = 83
+const NID_EXT_KEY_USAGE: i64 = 126
+const NID_SUBJECT_ALT_NAME: i64 = 85
+const BIO_C_GET_BUF_MEM_PTR: i64 = 115
+
+def _open_libcrypto -> i64
+  unsafe
+    mut h = ffi.dlopen ""
+    if h != 0 and (ffi.dlsym h "X509_new") != 0
+      return h
+    h = ffi.dlopen "libcrypto.so.4"
+    if h != 0
+      return h
+    h = ffi.dlopen "libcrypto.so.3"
+    if h != 0
+      return h
+    ffi.dlopen "libcrypto.so"
+
+def _open_libc -> i64
+  unsafe
+    mut h = ffi.dlopen ""
+    if h != 0 and (ffi.dlsym h "fopen") != 0
+      return h
+    ffi.dlopen "libc.so.6"
+
+def _hex_upper_nibble n:i64 -> String
+  digits = "0123456789ABCDEF"
+  str_from_byte (str_byte_at digits (n & 15))
+
+def _format_fingerprint_bytes md_ptr:i64 -> String
+  mut out = ""
+  unsafe
+    mut i: i64 = 0
+    while i < 32
+      b = ffi.read_u8 md_ptr i
+      if i > 0
+        out += ":"
+      out += _hex_upper_nibble (b >> 4)
+      out += _hex_upper_nibble (b & 15)
+      i += 1
+  out
+
+def _write_file_mode path_s:String data:String mode:i64 -> bool
+  flags = libc.O_WRONLY | libc.O_CREAT | libc.O_TRUNC
+  fd = libc.open path_s flags mode
+  if fd < 0
+    return false
+  n = data.length
+  mut ok = true
+  unsafe
+    buf = ffi.cstr data
+    if buf == 0
+      ok = false
+    else
+      mut off: i64 = 0
+      while off < n
+        wrote = libc.write fd (buf + off) (n - off)
+        if wrote <= 0
+          ok = false
+          break
+        off += wrote
+      ffi.free buf
+  _ = libc.close fd
+  if ok
+    _ = libc.chmod path_s mode
+  ok
+
+def _is_ip_literal lc:i64 s:String -> bool
+  mut ok = false
+  unsafe
+    fn_pton = ffi.dlsym lc "inet_pton"
+    if fn_pton != 0
+      cs = ffi.cstr s
+      abuf = ffi.alloc 16
+      if cs != 0 and abuf != 0
+        r4 = libc.c_i32 (ffi.call3 fn_pton libc.AF_INET cs abuf)
+        if r4 == 1
+          ok = true
+        else
+          r6 = libc.c_i32 (ffi.call3 fn_pton libc.AF_INET6 cs abuf)
+          if r6 == 1
+            ok = true
+      if abuf != 0
+        ffi.free abuf
+      if cs != 0
+        ffi.free cs
+  ok
+
+def _gen_rsa_2048 hc:i64 -> i64
+  mut pkey: i64 = 0
+  unsafe
+    fn_ctx_new = ffi.dlsym hc "EVP_PKEY_CTX_new_id"
+    fn_ctx_free = ffi.dlsym hc "EVP_PKEY_CTX_free"
+    fn_kg_init = ffi.dlsym hc "EVP_PKEY_keygen_init"
+    fn_set_bits = ffi.dlsym hc "EVP_PKEY_CTX_set_rsa_keygen_bits"
+    fn_kg = ffi.dlsym hc "EVP_PKEY_keygen"
+    if fn_ctx_new == 0 or fn_ctx_free == 0 or fn_kg_init == 0 or fn_set_bits == 0 or fn_kg == 0
+      return 0
+    ctx = ffi.call2 fn_ctx_new EVP_PKEY_RSA 0
+    if ctx == 0
+      return 0
+    r1 = libc.c_i32 (ffi.call1 fn_kg_init ctx)
+    r2 = if r1 > 0 then libc.c_i32 (ffi.call2 fn_set_bits ctx 2048) else 0
+    if r1 > 0 and r2 > 0
+      box = ffi.alloc 8
+      if box != 0
+        ffi.write_i64 box 0 0
+        r3 = libc.c_i32 (ffi.call2 fn_kg ctx box)
+        if r3 > 0
+          pkey = ffi.read_i64 box 0
+        ffi.free box
+    _ = ffi.call1 fn_ctx_free ctx
+  pkey
+
+def _add_ext hc:i64 cert:i64 issuer:i64 nid:i64 val:String -> bool
+  mut ok = false
+  unsafe
+    fn_set_ctx = ffi.dlsym hc "X509V3_set_ctx"
+    fn_conf_nid = ffi.dlsym hc "X509V3_EXT_conf_nid"
+    fn_add_ext = ffi.dlsym hc "X509_add_ext"
+    fn_ext_free = ffi.dlsym hc "X509_EXTENSION_free"
+    if fn_set_ctx == 0 or fn_conf_nid == 0 or fn_add_ext == 0 or fn_ext_free == 0
+      return false
+    v3ctx = ffi.alloc 128
+    cval = ffi.cstr val
+    if v3ctx != 0 and cval != 0
+      ffi.memset v3ctx 0 128
+      iss = if issuer != 0 then issuer else cert
+      _ = ffi.call6 fn_set_ctx v3ctx iss cert 0 0 0
+      ex = ffi.call4 fn_conf_nid 0 v3ctx nid cval
+      if ex != 0
+        ok = (libc.c_i32 (ffi.call3 fn_add_ext cert ex -1)) != 0
+        _ = ffi.call1 fn_ext_free ex
+    if cval != 0
+      ffi.free cval
+    if v3ctx != 0
+      ffi.free v3ctx
+  ok
+
+def _set_serial_rand hc:i64 lc:i64 cert:i64 -> bool
+  mut ok = false
+  unsafe
+    fn_ai_new = ffi.dlsym hc "ASN1_INTEGER_new"
+    fn_ai_free = ffi.dlsym hc "ASN1_INTEGER_free"
+    fn_bn_new = ffi.dlsym hc "BN_new"
+    fn_bn_free = ffi.dlsym hc "BN_free"
+    fn_bn_rand = ffi.dlsym hc "BN_rand"
+    fn_bn_add = ffi.dlsym hc "BN_add_word"
+    fn_bn_to_ai = ffi.dlsym hc "BN_to_ASN1_INTEGER"
+    fn_set_sn = ffi.dlsym hc "X509_set_serialNumber"
+    fn_time = ffi.dlsym lc "time"
+    if fn_ai_new == 0 or fn_bn_new == 0 or fn_bn_rand == 0 or fn_set_sn == 0
+      return false
+    sno = ffi.call0 fn_ai_new
+    bn = ffi.call0 fn_bn_new
+    if sno != 0 and bn != 0
+      now_s = if fn_time != 0 then ffi.call1 fn_time 0 else 0
+      r = ((now_s << 32) ^ libc.getpid) & 65535
+      _ = ffi.call4 fn_bn_rand bn 63 -1 0
+      _ = ffi.call2 fn_bn_add bn r
+      _ = ffi.call2 fn_bn_to_ai bn sno
+      _ = ffi.call2 fn_set_sn cert sno
+      ok = true
+    if bn != 0 and fn_bn_free != 0
+      _ = ffi.call1 fn_bn_free bn
+    if sno != 0 and fn_ai_free != 0
+      _ = ffi.call1 fn_ai_free sno
+  ok
+
+def _bio_to_string hc:i64 bio:i64 -> String
+  mut out = ""
+  unsafe
+    fn_bio_ctrl = ffi.dlsym hc "BIO_ctrl"
+    if fn_bio_ctrl != 0
+      box = ffi.alloc 8
+      if box != 0
+        ffi.write_i64 box 0 0
+        _ = ffi.call4 fn_bio_ctrl bio BIO_C_GET_BUF_MEM_PTR 0 box
+        bptr = ffi.read_i64 box 0
+        if bptr != 0
+          blen = ffi.read_i64 bptr 0
+          bdata = ffi.read_i64 bptr 8
+          if bdata != 0 and blen > 0
+            out = libc.ptr_to_string bdata blen
+        ffi.free box
+  out
+
+def _x509_to_pem hc:i64 cert:i64 -> String
+  mut out = ""
+  unsafe
+    fn_bio_new = ffi.dlsym hc "BIO_new"
+    fn_bio_mem = ffi.dlsym hc "BIO_s_mem"
+    fn_bio_free = ffi.dlsym hc "BIO_free"
+    fn_pem_w = ffi.dlsym hc "PEM_write_bio_X509"
+    if fn_bio_new == 0 or fn_bio_mem == 0 or fn_bio_free == 0 or fn_pem_w == 0
+      return ""
+    bio = ffi.call1 fn_bio_new (ffi.call0 fn_bio_mem)
+    if bio != 0
+      if (libc.c_i32 (ffi.call2 fn_pem_w bio cert)) != 0
+        out = _bio_to_string hc bio
+      _ = ffi.call1 fn_bio_free bio
+  out
+
+def _pkey_to_pem hc:i64 pkey:i64 -> String
+  mut out = ""
+  unsafe
+    fn_bio_new = ffi.dlsym hc "BIO_new"
+    fn_bio_mem = ffi.dlsym hc "BIO_s_mem"
+    fn_bio_free = ffi.dlsym hc "BIO_free"
+    fn_pem_w = ffi.dlsym hc "PEM_write_bio_PrivateKey"
+    if fn_bio_new == 0 or fn_bio_mem == 0 or fn_bio_free == 0 or fn_pem_w == 0
+      return ""
+    bio = ffi.call1 fn_bio_new (ffi.call0 fn_bio_mem)
+    if bio != 0
+      if (libc.c_i32 (ffi.call7 fn_pem_w bio pkey 0 0 0 0 0)) != 0
+        out = _bio_to_string hc bio
+      _ = ffi.call1 fn_bio_free bio
+  out
+
+def _read_x509_file hc:i64 lc:i64 path_s:String -> i64
+  mut cert: i64 = 0
+  unsafe
+    fn_fopen = ffi.dlsym lc "fopen"
+    fn_fclose = ffi.dlsym lc "fclose"
+    fn_pem_r = ffi.dlsym hc "PEM_read_X509"
+    if fn_fopen == 0 or fn_fclose == 0 or fn_pem_r == 0
+      return 0
+    cp = ffi.cstr path_s
+    cm = ffi.cstr "rb"
+    if cp != 0 and cm != 0
+      fp = ffi.call2 fn_fopen cp cm
+      if fp != 0
+        cert = ffi.call4 fn_pem_r fp 0 0 0
+        _ = ffi.call1 fn_fclose fp
+    if cm != 0
+      ffi.free cm
+    if cp != 0
+      ffi.free cp
+  cert
+
+def _read_pkey_file hc:i64 lc:i64 path_s:String -> i64
+  mut pkey: i64 = 0
+  unsafe
+    fn_fopen = ffi.dlsym lc "fopen"
+    fn_fclose = ffi.dlsym lc "fclose"
+    fn_pem_r = ffi.dlsym hc "PEM_read_PrivateKey"
+    if fn_fopen == 0 or fn_fclose == 0 or fn_pem_r == 0
+      return 0
+    cp = ffi.cstr path_s
+    cm = ffi.cstr "rb"
+    if cp != 0 and cm != 0
+      fp = ffi.call2 fn_fopen cp cm
+      if fp != 0
+        pkey = ffi.call4 fn_pem_r fp 0 0 0
+        _ = ffi.call1 fn_fclose fp
+    if cm != 0
+      ffi.free cm
+    if cp != 0
+      ffi.free cp
+  pkey
+
+def _set_cn_subject hc:i64 cert:i64 cn:String set_issuer_same:bool -> ()
+  unsafe
+    fn_name_new = ffi.dlsym hc "X509_NAME_new"
+    fn_name_free = ffi.dlsym hc "X509_NAME_free"
+    fn_add_entry = ffi.dlsym hc "X509_NAME_add_entry_by_txt"
+    fn_set_subj = ffi.dlsym hc "X509_set_subject_name"
+    fn_set_iss = ffi.dlsym hc "X509_set_issuer_name"
+    name = ffi.call0 fn_name_new
+    if name != 0
+      cf = ffi.cstr "CN"
+      cv = ffi.cstr cn
+      if cf != 0 and cv != 0
+        _ = ffi.call7 fn_add_entry name cf MBSTRING_ASC cv -1 -1 0
+        _ = ffi.call2 fn_set_subj cert name
+        if set_issuer_same
+          _ = ffi.call2 fn_set_iss cert name
+      if cv != 0
+        ffi.free cv
+      if cf != 0
+        ffi.free cf
+      _ = ffi.call1 fn_name_free name
+
+## SHA-256 fingerprint of the first certificate in a PEM file, as colon-separated hex.
+pub def pem_fingerprint p:Path -> Result[String, String]
+  p_s = p.display
+  if not (fs.path_exists p_s)
+    return Err "reading $p_s: no such file"
+  hc = _open_libcrypto
+  lc = _open_libc
+  if hc == 0 or lc == 0
+    return Err "libcrypto unavailable"
+  cert = _read_x509_file hc lc p_s
+  if cert == 0
+    return Err "no certificate in file $p_s"
+  mut out = ""
+  unsafe
+    fn_sha256 = ffi.dlsym hc "EVP_sha256"
+    fn_digest = ffi.dlsym hc "X509_digest"
+    fn_x509_free = ffi.dlsym hc "X509_free"
+    if fn_sha256 != 0 and fn_digest != 0
+      md_buf = ffi.alloc 64
+      len_box = ffi.alloc 8
+      if md_buf != 0 and len_box != 0
+        ffi.write_i32 len_box 0 0
+        evp_md = ffi.call0 fn_sha256
+        ok = libc.c_i32 (ffi.call4 fn_digest cert evp_md md_buf len_box)
+        md_len = ffi.read_u32 len_box 0
+        if ok != 0 and md_len == 32
+          out = _format_fingerprint_bytes md_buf
+      if len_box != 0
+        ffi.free len_box
+      if md_buf != 0
+        ffi.free md_buf
+    if fn_x509_free != 0
+      _ = ffi.call1 fn_x509_free cert
+  if out.is_empty
+    return Err "no certificate in file $p_s"
+  Ok out
+
+## Write `ca.pem`/`ca.key` and `cert.pem`/`key.pem` for `names` into `dir`.
+pub def generate dir:Path names:Array[String] -> Result[(), String]
+  mut clean_names: Array[String] = []
+  for nm in names
+    if not nm.is_empty
+      clean_names.push nm
+  if clean_names.is_empty
+    return Err "give at least one host name or IP address"
+  d_s = dir.display
+  if d_s.is_empty
+    return Err "give at least one host name or IP address"
+
+  hc = _open_libcrypto
+  lc = _open_libc
+  if hc == 0 or lc == 0
+    return Err "libcrypto unavailable"
+
+  _ = fs.mkdir_p d_s
+
+  ca_cert_path = "$d_s/ca.pem"
+  ca_key_path = "$d_s/ca.key"
+  cert_path = "$d_s/cert.pem"
+  key_path = "$d_s/key.pem"
+
+  mut fn_x509_new: i64 = 0
+  mut fn_x509_free: i64 = 0
+  mut fn_pkey_free: i64 = 0
+  mut fn_set_ver: i64 = 0
+  mut fn_not_before: i64 = 0
+  mut fn_not_after: i64 = 0
+  mut fn_gmtime_adj: i64 = 0
+  mut fn_set_pubkey: i64 = 0
+  mut fn_get_subj: i64 = 0
+  mut fn_set_iss: i64 = 0
+  mut fn_sign: i64 = 0
+  mut fn_sha256: i64 = 0
+  unsafe
+    fn_x509_new = ffi.dlsym hc "X509_new"
+    fn_x509_free = ffi.dlsym hc "X509_free"
+    fn_pkey_free = ffi.dlsym hc "EVP_PKEY_free"
+    fn_set_ver = ffi.dlsym hc "X509_set_version"
+    fn_not_before = ffi.dlsym hc "X509_getm_notBefore"
+    fn_not_after = ffi.dlsym hc "X509_getm_notAfter"
+    fn_gmtime_adj = ffi.dlsym hc "X509_gmtime_adj"
+    fn_set_pubkey = ffi.dlsym hc "X509_set_pubkey"
+    fn_get_subj = ffi.dlsym hc "X509_get_subject_name"
+    fn_set_iss = ffi.dlsym hc "X509_set_issuer_name"
+    fn_sign = ffi.dlsym hc "X509_sign"
+    fn_sha256 = ffi.dlsym hc "EVP_sha256"
+
+  mut ca_cert: i64 = 0
+  mut ca_key: i64 = 0
+
+  if (libc.access ca_cert_path libc.R_OK) == 0 and (libc.access ca_key_path libc.R_OK) == 0
+    ca_cert = _read_x509_file hc lc ca_cert_path
+    ca_key = _read_pkey_file hc lc ca_key_path
+    if ca_cert == 0 or ca_key == 0
+      unsafe
+        if ca_cert != 0
+          _ = ffi.call1 fn_x509_free ca_cert
+        if ca_key != 0
+          _ = ffi.call1 fn_pkey_free ca_key
+      return Err "failed reading existing ca.pem / ca.key"
+    print "Reusing the existing CA in $d_s"
+  else
+    ca_key = _gen_rsa_2048 hc
+    unsafe
+      ca_cert = ffi.call0 fn_x509_new
+    if ca_key == 0 or ca_cert == 0
+      unsafe
+        if ca_cert != 0
+          _ = ffi.call1 fn_x509_free ca_cert
+        if ca_key != 0
+          _ = ffi.call1 fn_pkey_free ca_key
+      return Err "failed generating CA keypair"
+    unsafe
+      _ = ffi.call2 fn_set_ver ca_cert 2
+    _ = _set_serial_rand hc lc ca_cert
+    unsafe
+      nb = ffi.call1 fn_not_before ca_cert
+      na = ffi.call1 fn_not_after ca_cert
+      _ = ffi.call2 fn_gmtime_adj nb -86400
+      _ = ffi.call2 fn_gmtime_adj na (20 * 365 * 86400)
+      _ = ffi.call2 fn_set_pubkey ca_cert ca_key
+    _set_cn_subject hc ca_cert "screentime private CA" true
+    _ = _add_ext hc ca_cert ca_cert NID_BASIC_CONSTRAINTS "critical,CA:TRUE,pathlen:0"
+    _ = _add_ext hc ca_cert ca_cert NID_KEY_USAGE "critical,keyCertSign,cRLSign"
+    mut signed_ca = false
+    unsafe
+      signed_ca = (libc.c_i32 (ffi.call3 fn_sign ca_cert ca_key (ffi.call0 fn_sha256))) != 0
+    if not signed_ca
+      unsafe
+        _ = ffi.call1 fn_x509_free ca_cert
+        _ = ffi.call1 fn_pkey_free ca_key
+      return Err "failed signing CA certificate"
+    ca_pem = _x509_to_pem hc ca_cert
+    ca_kpem = _pkey_to_pem hc ca_key
+    if ca_pem.is_empty or ca_kpem.is_empty or (not (_write_file_mode ca_cert_path ca_pem 420)) or (not (_write_file_mode ca_key_path ca_kpem 384))
+      unsafe
+        _ = ffi.call1 fn_x509_free ca_cert
+        _ = ffi.call1 fn_pkey_free ca_key
+      return Err "failed writing ca.pem / ca.key"
+    print "Created a new CA in $d_s"
+
+  srv_key = _gen_rsa_2048 hc
+  mut srv_cert: i64 = 0
+  unsafe
+    srv_cert = ffi.call0 fn_x509_new
+  if srv_key == 0 or srv_cert == 0
+    unsafe
+      if srv_cert != 0
+        _ = ffi.call1 fn_x509_free srv_cert
+      if srv_key != 0
+        _ = ffi.call1 fn_pkey_free srv_key
+      _ = ffi.call1 fn_x509_free ca_cert
+      _ = ffi.call1 fn_pkey_free ca_key
+    return Err "failed generating server keypair"
+
+  unsafe
+    _ = ffi.call2 fn_set_ver srv_cert 2
+  _ = _set_serial_rand hc lc srv_cert
+  unsafe
+    nb = ffi.call1 fn_not_before srv_cert
+    na = ffi.call1 fn_not_after srv_cert
+    _ = ffi.call2 fn_gmtime_adj nb -86400
+    _ = ffi.call2 fn_gmtime_adj na (825 * 86400)
+    _ = ffi.call2 fn_set_pubkey srv_cert srv_key
+  _set_cn_subject hc srv_cert clean_names[0] false
+  unsafe
+    ca_subj = ffi.call1 fn_get_subj ca_cert
+    _ = ffi.call2 fn_set_iss srv_cert ca_subj
+  _ = _add_ext hc srv_cert ca_cert NID_BASIC_CONSTRAINTS "critical,CA:FALSE"
+  _ = _add_ext hc srv_cert ca_cert NID_KEY_USAGE "critical,digitalSignature"
+  _ = _add_ext hc srv_cert ca_cert NID_EXT_KEY_USAGE "serverAuth"
+
+  mut san_parts: Array[String] = []
+  for nm in clean_names
+    kind = if _is_ip_literal lc nm then "IP" else "DNS"
+    san_parts.push "$kind:$nm"
+  san = san_parts.join ","
+  _ = _add_ext hc srv_cert ca_cert NID_SUBJECT_ALT_NAME san
+
+  mut signed_srv = false
+  unsafe
+    signed_srv = (libc.c_i32 (ffi.call3 fn_sign srv_cert ca_key (ffi.call0 fn_sha256))) != 0
+  if not signed_srv
+    unsafe
+      _ = ffi.call1 fn_x509_free srv_cert
+      _ = ffi.call1 fn_pkey_free srv_key
+      _ = ffi.call1 fn_x509_free ca_cert
+      _ = ffi.call1 fn_pkey_free ca_key
+    return Err "failed signing server certificate"
+
+  srv_pem = _x509_to_pem hc srv_cert
+  srv_kpem = _pkey_to_pem hc srv_key
+  unsafe
+    _ = ffi.call1 fn_x509_free srv_cert
+    _ = ffi.call1 fn_pkey_free srv_key
+    _ = ffi.call1 fn_x509_free ca_cert
+    _ = ffi.call1 fn_pkey_free ca_key
+
+  if srv_pem.is_empty or srv_kpem.is_empty or (not (_write_file_mode cert_path srv_pem 420)) or (not (_write_file_mode key_path srv_kpem 384))
+    return Err "failed writing cert.pem / key.pem"
+
+  fp = match pem_fingerprint (dir.join "cert.pem")
+    Ok(s) -> s
+    Err(_) -> ""
+  names_csv = clean_names.join ", "
+  print "Wrote cert.pem and key.pem for $names_csv (valid 825 days).\n\nComputers can trust this server by its fingerprint, with nothing to install:\n  services.screentime.client.serverFingerprint = \"$fp\";\n(It changes whenever you run gen-cert again.)\n\nFor phone notifications the phone must trust the certificate: install ca.pem on it,\nor use a certificate from Let's Encrypt or `tailscale cert` instead."
+  Ok ()
+
+@test
+def test_certs_generate_and_fingerprint -> ()
+  dir = fs.TempDir.new.unwrap
+  d = dir.path
+  res = generate d ["localhost", "127.0.0.1", "::1"]
+  assert res.is_ok
+  ca_fp1 = pem_fingerprint (d.join "ca.pem")
+  assert ca_fp1.is_ok
+  fp1 = pem_fingerprint (d.join "cert.pem")
+  assert fp1.is_ok
+  fp1_s = fp1.unwrap
+  assert_eq fp1_s.length 95
+  assert_eq (fp1_s.split ":").length 32
+  ## Key files are mode 0600, cert files are mode 0644
+  assert_eq ((libc.stat_mode (d.join "ca.key").display) & 511) 384
+  assert_eq ((libc.stat_mode (d.join "key.pem").display) & 511) 384
+  assert_eq ((libc.stat_mode (d.join "cert.pem").display) & 511) 420
+  ## Regenerating reuses existing CA and produces a fresh leaf cert
+  res2 = generate d ["example.local"]
+  assert res2.is_ok
+  ca_fp2 = pem_fingerprint (d.join "ca.pem")
+  assert_eq ca_fp1 ca_fp2
+  fp2 = pem_fingerprint (d.join "cert.pem")
+  assert fp2.is_ok
+  assert (fp2.unwrap != fp1_s)
+  ## Error handling
+  assert (generate d []).is_err
+  assert (pem_fingerprint (d.join "missing.pem")).is_err
+
+test "certs_generate_and_fingerprint"
+  test_certs_generate_and_fingerprint

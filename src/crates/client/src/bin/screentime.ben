@@ -1,0 +1,174 @@
+## Auto-ported from screentime.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import json
+import fs
+import env
+import process
+import rpassword
+import net
+import screentime_common
+from screentime_common import CLIENT_SOCKET
+from screentime_common import Decision
+from screentime_common import SocketRequest
+from screentime_common import SocketResponse
+from net import IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UnixStream, UnixListener, TcpStream, TcpListener
+
+const USAGE: String = "usage:\n  screentime status [USER]\n  screentime users                           every limited account on this computer\n  screentime request [MINUTES] [REASON...]   ask a parent for more time\n  screentime parent USER MINUTES             my parent is here: approve time with an admin password"
+def connect path:String -> Result[UnixStream, String]
+  UnixStream.connect path
+
+def send request:SocketRequest -> Result[SocketResponse, String]
+  default = if (false) == true then screentime_common.CLIENT_PIPE else CLIENT_SOCKET
+  _opt0 = env.var "SCREENTIME_SOCKET"
+  socket = _opt0 ?? default
+  _ctx1 = (connect socket)
+  mut stream = (if (_ctx1.is_ok) == true then Ok (_ctx1.unwrap) else Err "connecting to $socket")?
+  mut line = (Ok (request.to_json))?
+  line.push 10
+  (stream.write_all line)?
+  mut reply = ""
+  (stream.read_line reply)?
+  Ok ((json.try_parse reply)?)
+
+def current_user -> Result[String, String]
+  _ctx2 = (env.var (if (false) == true then "USERNAME" else "USER"))
+  _tv3 = if (_ctx2.is_ok) == true then Ok (_ctx2.unwrap) else Err "can't tell who is signed in"
+  _tv3
+
+def prompt label:String -> Result[String, String]
+  print "$label"
+  1.flush?
+  mut s = ""
+  (fs.stdin.read_line s)?
+  Ok s.trim
+
+def report response:SocketResponse -> Result[(), String]
+  mut _mf4 = false
+  if not _mf4
+    match response
+      SocketResponse.Decision(decision, used_minutes) ->
+        _mf4 = true
+        mut _mf5 = false
+        if not _mf5
+          match decision
+            Decision.Allowed(_vf6) ->
+              if (_vf6.is_some)
+                mut m = (_vf6.unwrap)
+                _mf5 = true
+                print "$m minutes left"
+            _ -> ()
+        if not _mf5
+          match decision
+            Decision.Allowed(_vf7) ->
+              if (_vf7.is_none)
+                _mf5 = true
+                print "No limit right now"
+            _ -> ()
+        if not _mf5
+          match decision
+            Decision.Denied(reason) ->
+              _mf5 = true
+              print "$reason"
+            _ -> ()
+        print "$used_minutes minutes used today"
+      _ -> ()
+  if not _mf4
+    if (response == SocketResponse.Unmanaged)
+      _mf4 = true
+      print "That account has no screen time limits."
+  if not _mf4
+    if (response == SocketResponse.RequestSent)
+      _mf4 = true
+      print "Request sent."
+  if not _mf4
+    if (response == SocketResponse.RequestQueued)
+      _mf4 = true
+      print "Request saved; it will be sent when the server is reachable."
+  if not _mf4
+    match response
+      SocketResponse.Granted(minutes) ->
+        _mf4 = true
+        print "Added $minutes minutes."
+      _ -> ()
+  if not _mf4
+    match response
+      SocketResponse.Warning(remaining_minutes) ->
+        _mf4 = true
+        print "$remaining_minutes minutes left"
+      _ -> ()
+  if not _mf4
+    match response
+      SocketResponse.Users(users) ->
+        _mf4 = true
+        for u in users
+          print "${u.username}: ${u.used_minutes} minutes used, ${u.decision}"
+      _ -> ()
+  if not _mf4
+    match response
+      SocketResponse.Admins(admins, last) ->
+        _mf4 = true
+        for a in admins
+          _fmt8 = if (last == (Some a)) == true then " (last used)" else ""
+          print "$a$_fmt8"
+      _ -> ()
+  if not _mf4
+    match response
+      SocketResponse.Error(message) ->
+        _mf4 = true
+        return (Err "$message")
+      _ -> ()
+  Ok ()
+
+def main -> Result[(), String]
+  args: Array[String] = env.args.skip 1
+  _mv21 = do
+    _ms9 = (args.map (fn (_s:String) = _s)).as_slice
+    mut _mf10 = false
+    mut _mres11: Option[SocketRequest.Status] = None
+    if not _mf10
+      if ((_ms9.length == 1) and (_ms9[0] == "status"))
+        _mf10 = true
+        _mres11 = Some (SocketRequest.Status (current_user?))
+    if not _mf10
+      if ((_ms9.length == 1) and (_ms9[0] == "users"))
+        _mf10 = true
+        _mres11 = Some (SocketRequest.ListUsers)
+    if not _mf10
+      if ((_ms9.length == 2) and (_ms9[0] == "status"))
+        mut user = _ms9[1]
+        _mf10 = true
+        _mres11 = Some (SocketRequest.Status user)
+    if not _mf10
+      if ((_ms9.length >= 1) and (_ms9[0] == "request"))
+        rest = _ms9[1:]
+        _mf10 = true
+        mut minutes: Option[u32] = None
+        mut reason: Array[String] = []
+        if not rest.is_empty
+          m = rest[0]
+          _prs15 = m.parse[u32]
+          if _prs15.is_some
+            minutes = _prs15
+            reason = rest[1:]
+          else
+            reason = rest
+        _mres11 = Some (SocketRequest.RequestTime (current_user?) minutes (if ((not reason.is_empty)) == true then Some (reason.join " ") else None))
+    if not _mf10
+      if ((_ms9.length == 3) and (_ms9[0] == "parent"))
+        mut user = _ms9[1]
+        mut minutes = _ms9[2]
+        _mf10 = true
+        _prs18 = minutes.parse[i64]
+        _ctx19 = (if (_prs18.is_some) == true then Ok (_prs18.unwrap) else Err "parse error")
+        _minutes20 = (if (_ctx19.is_ok) == true then Ok (_ctx19.unwrap) else Err "MINUTES must be a number")?
+        admin = (prompt "Parent's account name: ")?
+        password = (rpassword.prompt_password "Password: ")?
+        _mres11 = Some (SocketRequest.ParentGrant user _minutes20 admin password)
+    if not _mf10
+      _mf10 = true
+      eprint "$USAGE"
+      process.exit 2
+      _mres11 = Some ()
+    _mres11.unwrap
+  request = _mv21
+  report ((send request)?)
+

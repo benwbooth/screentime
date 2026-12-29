@@ -1,0 +1,89 @@
+## Auto-ported from pinning.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import string
+import crypto
+from crypto import DigitallySignedStruct
+from crypto import HandshakeSignatureValid
+from crypto import ServerCertVerified
+from crypto import ServerCertVerifier
+from crypto import TlsProvider as CryptoProvider
+from crypto import verify_tls12_signature
+from crypto import verify_tls13_signature
+
+def _ben_utf8_chars s:String -> Array[String]
+  mut out: Array[String] = []
+  n = s.length
+  mut i: i64 = 0
+  while i < n
+    b = str_byte_at s i
+    mut step: i64 = 1
+    if (b & 248) == 240
+      step = 4
+    elif (b & 240) == 224
+      step = 3
+    elif (b & 224) == 192
+      step = 2
+    mut end = i + step
+    if end > n
+      end = n
+    out.push s[i:end]
+    i = end
+  out
+type CertificateDer = Array[u8]
+type ServerName = String
+type UnixTime = i64
+## Normalize a fingerprint as printed by `openssl x509 -fingerprint -sha256` or as plain hex.
+pub def parse_fingerprint s:String -> Option[Array[u8]]
+  _rso0 = s
+  _dlm1 = "="
+  _rsoi2 = str_rfind _rso0 _dlm1
+  value = (if _rsoi2 >= 0 then Some (_rso0[0:_rsoi2], _rso0[(_rsoi2 + _dlm1.length):]) else None).map_or s (fn (_cp0) = _cp0.1)
+  hex: String = ((_ben_utf8_chars value).filter (fn (c:String) = (c != ":") and (not c.is_whitespace))).string.join ""
+  match crypto.hex_decode hex
+    Ok(bytes) ->
+      if bytes.length == 32 then Some bytes else None
+    Err(_) ->
+      None
+
+pub def fingerprint cert:Array[u8] -> Array[u8]
+  crypto.sha256_bytes cert
+
+@derive(Debug)
+struct PinnedVerifier
+  pin: Array[u8]
+  provider: CryptoProvider
+
+impl ServerCertVerifier for PinnedVerifier
+  def verify_server_cert self end_entity:CertificateDer _intermediates:Array[CertificateDer] _server_name:ServerName _ocsp:Array[u8] _now:UnixTime -> Result[ServerCertVerified, String]
+    if (fingerprint end_entity) == self.pin
+      Ok ServerCertVerified.assertion
+    else
+      Err "server certificate fingerprint ${crypto.hex_encode (fingerprint end_entity)} doesn't match the pinned one"
+  def verify_tls12_signature self message:Array[u8] cert:CertificateDer dss:DigitallySignedStruct -> Result[HandshakeSignatureValid, String]
+    verify_tls12_signature message cert dss self.provider.signature_verification_algorithms
+  def verify_tls13_signature self message:Array[u8] cert:CertificateDer dss:DigitallySignedStruct -> Result[HandshakeSignatureValid, String]
+    verify_tls13_signature message cert dss self.provider.signature_verification_algorithms
+  def supported_verify_schemes self -> Array[i64]
+    self.provider.signature_verification_algorithms.supported_schemes
+
+## A TLS client config that accepts only the certificate with this fingerprint.
+pub def pinned_config pin:Array[u8] -> crypto.TlsClientConfig
+  provider = crypto.tls_default_provider
+  (((crypto.TlsClientConfig.builder_with_provider provider).with_safe_default_protocol_versions.expect "default protocol versions").dangerous.with_custom_certificate_verifier (PinnedVerifier { pin: pin, provider: provider })).with_no_client_auth
+
+@test
+def test_parses_openssl_and_plain_fingerprints -> ()
+  plain = "ab".string.repeat 32
+  mut parts: Array[String] = []
+  mut expected: Array[u8] = []
+  for _i in 0..32
+    parts.push "AB"
+    expected.push 0xab
+  _fmt3 = parts.join ":"
+  openssl = "sha256 Fingerprint=$_fmt3"
+  assert_eq (parse_fingerprint plain) (Some expected)
+  assert_eq (parse_fingerprint openssl) (Some expected)
+  assert_eq (parse_fingerprint "abcd") None
+
+test "parses_openssl_and_plain_fingerprints"
+  test_parses_openssl_and_plain_fingerprints
+

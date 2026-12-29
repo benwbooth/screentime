@@ -1,0 +1,270 @@
+## Auto-ported from state.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import json
+import fs
+import path
+import datetime
+import log
+from screentime_common import Decision
+from screentime_common import Policy
+from screentime_common import TimeRequest
+from screentime_common import apply_override
+from screentime_common import evaluate
+from datetime import Duration
+from datetime import NaiveDate
+from datetime import NaiveDateTime
+
+@derive(Debug, Eq, Json, FromJson)
+pub struct Usage
+  day: NaiveDate
+  minutes: u32
+
+## Time a parent granted on this machine with "My parent is here".
+@derive(Debug, Eq, Json, FromJson)
+pub struct LocalGrant
+  day: NaiveDate
+  ## Added to the day's allowance like a bonus from the server.
+  bonus_minutes: u32
+  ## Lets the user stay on through downtime until this time.
+  override_until: Option[NaiveDateTime]
+
+@derive(Debug, Default, Json, FromJson)
+pub struct State
+  policies: Dict[String, Policy]
+  usage: Dict[String, Usage]
+  pending_requests: Array[TimeRequest]
+  @serde(default)
+  local_grants: Dict[String, LocalGrant]
+  ## The latest trusted time seen. Time never runs backwards past it, so setting the clock
+  ## back while offline doesn't reopen used-up time or downtime.
+  ## Which local accounts are limited as which kid, as last received from the server.
+  @serde(default)
+  account_map: Option[Array[screentime_common.AccountMapping]]
+  ## Hash of the parent PIN set in the web UI; "My parent is here" accepts it.
+  @serde(default)
+  parent_pin_hash: Option[String]
+  ## The administrator who last approved time here, offered first next time.
+  @serde(default)
+  last_admin: Option[String]
+  @serde(default)
+  trusted_time: Option[datetime.DateTime]
+
+impl State
+  pub def default -> State
+    State
+      policies: Dict {}
+      usage: Dict {}
+      pending_requests: []
+      local_grants: Dict {}
+      account_map: None
+      parent_pin_hash: None
+      last_admin: None
+      trusted_time: None
+  pub def default_val -> State = State.default
+
+impl State
+  pub def path state_dir:Path -> Path
+    state_dir.join "state.json"
+
+  ## Load saved state. A missing file is a fresh install; a corrupt one is an error
+  ## rather than silently resetting today's usage to zero.
+  ## The saved state, or the previous save if the latest is damaged (a computer switched off
+  ## at the wrong moment), or a fresh start. Never an error: refusing to start would leave the
+  ## computer with no limits at all.
+  pub def load state_dir:Path -> Result[State, String]
+    path = State.path state_dir
+    backup = path.with_extension "json.bak"
+    for candidate in [path, backup]
+      _m0 = fs.read_text candidate.raw
+      mut _mf1 = false
+      if not _mf1
+        if (_m0.is_ok)
+          mut text = (_m0.unwrap)
+          _mf1 = true
+          _m2 = json.try_parse text
+          match _m2
+            Ok(state) ->
+              return Ok state
+            Err(e) ->
+              log.error "${candidate.display} is damaged ($e); setting it aside"
+              fs.rename candidate.raw (candidate.with_extension "damaged").raw
+      if not _mf1
+        match _m0
+          Err(e) ->
+            if (e.kind == "NotFound")
+              _mf1 = true
+              ()
+          _ -> ()
+      if not _mf1
+        match _m0
+          Err(e) ->
+            _mf1 = true
+            log.error "reading ${candidate.display}: $e"
+          _ -> ()
+    Ok State.default_val
+
+  pub def save self state_dir:Path -> Result[(), String]
+    path = State.path state_dir
+    tmp = path.with_extension "json.tmp"
+    mut f = (fs.File.create tmp)?
+    (f.write_all ((Ok (self.to_json))?))?
+    f.sync_all?
+    if path.exists
+      fs.copy path (path.with_extension "json.bak")
+    (fs.rename tmp path)?
+    Ok ()
+
+  pub def used_minutes self user:String today:NaiveDate -> u32
+    _mv6 = do
+      _ms3 = self.usage.get user
+      mut _mf4 = false
+      mut _mres5: Option[u32] = None
+      if not _mf4
+        if (_ms3.is_some)
+          mut u = (_ms3.unwrap)
+          if (u.day == today)
+            _mf4 = true
+            _mres5 = Some (u.minutes)
+      if not _mf4
+        _mf4 = true
+        _mres5 = Some (0)
+      _mres5.unwrap
+    _mv6
+
+  pub def add_minute inout self user:String today:NaiveDate -> ()
+    used = self.used_minutes user today
+    self.usage.insert user (Usage { day: today, minutes: used + 1 })
+
+  pub def local_bonus self user:String today:NaiveDate -> u32
+    _mv10 = do
+      _ms7 = self.local_grants.get user
+      mut _mf8 = false
+      mut _mres9: Option[u32] = None
+      if not _mf8
+        if (_ms7.is_some)
+          mut g = (_ms7.unwrap)
+          if (g.day == today)
+            _mf8 = true
+            _mres9 = Some (g.bonus_minutes)
+      if not _mf8
+        _mf8 = true
+        _mres9 = Some (0)
+      _mres9.unwrap
+    _mv10
+
+  ## Record a parent's grant of `minutes` more time, starting at `now`.
+  pub def add_local_grant inout self user:String now:NaiveDateTime minutes:u32 -> ()
+    today = now.date
+    previous = (self.local_grants.get user).filter (fn (g:LocalGrant) = g.day == today)
+    start = ((previous.and_then (fn (g:LocalGrant) = g.override_until)).filter (fn (u:NaiveDateTime) = (u.cmp now) > 0)) ?? now
+    self.local_grants.insert user (LocalGrant { day: today, bonus_minutes: (previous.map_or 0 (fn (g) = g.bonus_minutes)) + minutes, override_until: Some (start.add_duration (datetime.Duration.minutes minutes)) })
+
+  ## The user's decision at `now`, with any local grant folded in, and minutes used today.
+  pub def decide self user:String now:NaiveDateTime -> (Decision, u32)
+    today = now.date
+    used = self.used_minutes user today
+    local = self.local_bonus user today
+    _mv15 = do
+      _ms11 = (self.policies.get user, local)
+      mut _mf12 = false
+      mut _mres13: Option[Option[Policy]] = None
+      if not _mf12
+        if ((_ms11.1 == 0))
+          mut policy = _ms11.0
+          _mf12 = true
+          _mres13 = Some (policy)
+      if not _mf12
+        if ((_ms11.0.is_some))
+          mut p = (_ms11.0.unwrap)
+          mut local = _ms11.1
+          _mf12 = true
+          if p.day != today
+            p.day = today
+            p.bonus_minutes = 0
+          _ss14 = p.taken_minutes
+          p.bonus_minutes += if (local > _ss14) == true then (local - _ss14) else 0
+          _mres13 = Some (Some p)
+      if not _mf12
+        if ((_ms11.0.is_none))
+          mut local = _ms11.1
+          _mf12 = true
+          _mres13 = Some (Some (Policy { username: user, day: today, daily_allowance_minutes: Some 0, bonus_minutes: local, downtime: [], locked: false, taken_minutes: 0, quick_lock: None }))
+      _mres13.unwrap
+    policy = _mv15
+    override_until = (self.local_grants.get user).and_then (fn (g:LocalGrant) = g.override_until)
+    (apply_override (evaluate policy now used) now override_until, used)
+
+
+@test
+def test_a_damaged_save_falls_back_instead_of_failing -> ()
+  dir = fs.TempDir.new.unwrap
+  mut s = State.default_val
+  s.last_admin = Some "dad"
+  (s.save dir.path).unwrap
+  (s.save dir.path).unwrap
+  mut dmg_bytes: Array[u8] = []
+  for _ in 0..64
+    dmg_bytes.push (trunc_u8 0)
+  (fs.write_bytes (State.path dir.path).raw dmg_bytes).unwrap
+  assert_eq (State.load dir.path).unwrap.last_admin (Some "dad")
+  (fs.write_text ((State.path dir.path).with_extension "json.bak") "").unwrap
+  (fs.write_text (State.path dir.path) "").unwrap
+  assert (State.load dir.path).unwrap.last_admin.is_none
+
+test "a_damaged_save_falls_back_instead_of_failing"
+  test_a_damaged_save_falls_back_instead_of_failing
+
+@test
+def test_usage_resets_each_day_and_survives_reload -> ()
+  dir = fs.TempDir.new.unwrap
+  mon = (datetime.NaiveDate.from_ymd_opt 2026 11 2).unwrap
+  tue = mon.succ_opt.unwrap
+  mut s = (State.load dir.path).unwrap
+  s.add_minute "kid" mon
+  s.add_minute "kid" mon
+  (s.save dir.path).unwrap
+  mut s = (State.load dir.path).unwrap
+  assert_eq (s.used_minutes "kid" mon) 2
+  assert_eq (s.used_minutes "kid" tue) 0
+  s.add_minute "kid" tue
+  assert_eq (s.used_minutes "kid" tue) 1
+
+test "usage_resets_each_day_and_survives_reload"
+  test_usage_resets_each_day_and_survives_reload
+
+@test
+def test_parent_grant_without_policy_and_through_downtime -> ()
+  now = ((datetime.NaiveDate.from_ymd_opt 2026 11 2).unwrap.and_hms_opt 22 0 0).unwrap
+  mut s = State.default_val
+  _ms16 = (s.decide "kid" now).0
+  mut _mr17: Option[bool] = Some false
+  mut _mm18 = false
+  if not _mm18
+    match _ms16
+      Decision.Denied(_) ->
+        _mm18 = true
+        _mr17 = Some (true)
+      _ -> ()
+  assert (_mr17 ?? false)
+  s.add_local_grant "kid" now 30
+  assert_eq (s.decide "kid" now).0 (Decision.Allowed { remaining_minutes: Some 30 })
+  s.add_local_grant "kid" now 15
+  assert_eq (s.local_bonus "kid" now.date) 45
+  assert_eq (s.decide "kid" now).0 (Decision.Allowed { remaining_minutes: Some 45 })
+  assert_eq s.local_grants["kid"].override_until (Some (now + (datetime.Duration.minutes 45)))
+  later = now + (datetime.Duration.minutes 50)
+  for _ in 0..50
+    s.add_minute "kid" now.date
+  _ms19 = (s.decide "kid" later).0
+  mut _mr20: Option[bool] = Some false
+  mut _mm21 = false
+  if not _mm21
+    match _ms19
+      Decision.Denied(_) ->
+        _mm21 = true
+        _mr20 = Some (true)
+      _ -> ()
+  assert (_mr20 ?? false)
+
+test "parent_grant_without_policy_and_through_downtime"
+  test_parent_grant_without_policy_and_through_downtime
+

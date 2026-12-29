@@ -1,0 +1,87 @@
+## Background ntfy reply listener using `AppState`.
+import json
+import sync
+import datetime
+import sqlite
+import log
+import sqlx
+import db
+import notify
+import reqwest
+from app_state import AppState
+from notify import parse_reply
+from reqwest import Client
+
+const REPLY_SINCE: String = "ntfy_reply_since"
+
+## Follow the ntfy reply topic and apply grants from notification buttons. Runs forever.
+pub def follow_replies state:AppState -> ()
+  _le24 = (state.notifier.reply_url, state.notifier.url)
+  if not (((_le24.0.is_some) and (_le24.1.is_some)))
+    return ()
+  mut reply_url = (_le24.0.unwrap)
+  http = reqwest.Client.new
+  mut backoff = 1 * 1000
+  while true
+    _m25 = follow_once state http reply_url
+    mut _mf26 = false
+    if not _mf26
+      if ((_m25.is_ok) and ((_m25.unwrap) == ()))
+        _mf26 = true
+        backoff = 1 * 1000
+    if not _mf26
+      match _m25
+        Err(e) ->
+          _mf26 = true
+          log.warn "ntfy reply stream: $e"
+          _mn27 = backoff * 2
+          _mn28 = 60 * 1000
+          backoff = if (_mn27 < _mn28) == true then _mn27 else _mn28
+        _ -> ()
+    sync.sleep_ms backoff
+
+def follow_once state:AppState http:Client reply_url:String -> Result[(), String]
+  _opt29 = (((sqlx.query_scalar "SELECT value FROM settings WHERE key = ?").bind REPLY_SINCE).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_opt_text 0)))?
+  since: String = _opt29 ?? "10m"
+  mut req = (http.get "$reply_url/json").query [("since", since)]
+  if let Some(_ifb30) = state.notifier.token
+    t = _ifb30
+    req = req.bearer_auth t
+  mut resp = (req.send?).error_for_status?
+  mut buf = []
+  while let Some(chunk) = resp.chunk?
+    buf.extend_from_slice chunk
+    while let Some(pos) = buf.position (fn (b) = b == 10)
+      line: Array[u8] = buf.drain 0..=pos
+      (handle_reply_line state line)?
+  Ok ()
+
+@derive(FromJson)
+struct NtfyEvent
+  id: String
+  event: String
+  @serde(default)
+  message: String
+
+def handle_reply_line state:AppState line:Array[u8] -> Result[(), String]
+  _le31 = (json.try_parse line).map (fn (_jv:json.Json) -> NtfyEvent = _jv)
+  if _le31.is_err
+    return Ok ()
+  mut ev = (_le31.unwrap)
+  if ev.event != "message"
+    return Ok ()
+  _ifl32 = parse_reply ev.message
+  if (_ifl32.is_some)
+    mut id = ((_ifl32.unwrap)).0
+    mut token = ((_ifl32.unwrap)).1
+    mut minutes = ((_ifl32.unwrap)).2
+    if ((db.request_by_action_token state.db id token)?).is_some
+      today = datetime.Local.now.date_naive
+      if let Some(_ifb33) = (db.resolve_request state.db id minutes today)?
+        row = _ifb33
+        log.info ("id=$id user=${row.username} minutes=$minutes " + "request answered from ntfy")
+        state.notifier.ntfy_confirm row
+    else
+      log.warn ("id=$id " + "ignoring ntfy reply with a wrong token")
+  ((((sqlx.query "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value").bind REPLY_SINCE).bind ev.id).execute state.db)?
+  Ok ()

@@ -1,0 +1,393 @@
+## HTTP client for the screentime server's client API (pure BenLang: stdlib http_client + libcurl/OpenSSL SHA-256 pinning).
+import crypto
+import datetime
+import ffi
+import fs
+import http
+import http_client
+import json
+import libc
+import net
+import path
+import pinning
+import string
+from path import Path
+from screentime_common import AccountsReply
+from screentime_common import AccountsReport
+from screentime_common import Policy
+from screentime_common import TimeRequest
+from screentime_common import UsageReport
+
+def _open_libssl -> i64
+  unsafe
+    mut h = ffi.dlopen ""
+    if h != 0 and (ffi.dlsym h "SSL_CTX_set_cert_verify_callback") != 0
+      return h
+    h = ffi.dlopen "libssl.so.4"
+    if h != 0
+      return h
+    h = ffi.dlopen "libssl.so.3"
+    if h != 0
+      return h
+    ffi.dlopen "libssl.so"
+
+def _open_libcrypto -> i64
+  unsafe
+    mut h = ffi.dlopen ""
+    if h != 0 and (ffi.dlsym h "X509_STORE_CTX_get0_cert") != 0
+      return h
+    h = ffi.dlopen "libcrypto.so.4"
+    if h != 0
+      return h
+    h = ffi.dlopen "libcrypto.so.3"
+    if h != 0
+      return h
+    ffi.dlopen "libcrypto.so"
+
+def _open_libcurl -> i64
+  unsafe
+    mut h = ffi.dlopen ""
+    if h != 0 and (ffi.dlsym h "curl_easy_init") != 0
+      return h
+    h = ffi.dlopen "libcurl.so.4"
+    if h != 0
+      return h
+    ffi.dlopen "libcurl.so"
+
+def _open_libc -> i64
+  unsafe
+    mut h = ffi.dlopen ""
+    if h != 0 and (ffi.dlsym h "open_memstream") != 0
+      return h
+    ffi.dlopen "libc.so.6"
+
+def _hex_lower_nibble n:i64 -> String
+  digits = "0123456789abcdef"
+  str_from_byte (str_byte_at digits (n & 15))
+
+## OpenSSL cert verify callback for SHA-256 pinning.
+## `arg` points to a 288-byte buffer: [0..32) = expected 32-byte SHA-256 pin, [32..288) = mismatch error cstr.
+def _ssl_verify_cb store_ctx:i64 arg:i64 -> i64
+  if store_ctx == 0 or arg == 0
+    return 0
+  hc = _open_libcrypto
+  if hc == 0
+    return 0
+  mut ok: i64 = 0
+  unsafe
+    fn_get_cert = ffi.dlsym hc "X509_STORE_CTX_get0_cert"
+    fn_sha256 = ffi.dlsym hc "EVP_sha256"
+    fn_digest = ffi.dlsym hc "X509_digest"
+    if fn_get_cert == 0 or fn_sha256 == 0 or fn_digest == 0
+      return 0
+    cert = ffi.call1 fn_get_cert store_ctx
+    if cert == 0
+      return 0
+    md = ffi.alloc 64
+    len_box = ffi.alloc 8
+    if md != 0 and len_box != 0
+      ffi.write_i32 len_box 0 0
+      evp_md = ffi.call0 fn_sha256
+      d_ok = libc.c_i32 (ffi.call4 fn_digest cert evp_md md len_box)
+      md_len = ffi.read_u32 len_box 0
+      if d_ok != 0 and md_len == 32
+        mut matched = true
+        mut i: i64 = 0
+        while i < 32
+          if (ffi.read_u8 md i) != (ffi.read_u8 arg i)
+            matched = false
+            break
+          i += 1
+        if matched
+          ok = 1
+        else
+          mut hex = ""
+          mut j: i64 = 0
+          while j < 32
+            b = ffi.read_u8 md j
+            hex += _hex_lower_nibble (b >> 4)
+            hex += _hex_lower_nibble (b & 15)
+            j += 1
+          msg = "server certificate fingerprint $hex doesn't match the pinned one"
+          mut max_n = msg.length
+          if max_n > 250
+            max_n = 250
+          mut k: i64 = 0
+          while k < max_n
+            ffi.write_u8 arg (32 + k) (str_byte_at msg k)
+            k += 1
+          ffi.write_u8 arg (32 + max_n) 0
+    if len_box != 0
+      ffi.free len_box
+    if md != 0
+      ffi.free md
+  ok
+
+## libcurl `CURLOPT_SSL_CTX_FUNCTION` callback installing `_ssl_verify_cb`.
+def _ssl_ctx_cb _curl:i64 ssl_ctx:i64 userptr:i64 -> i64
+  hs = _open_libssl
+  if hs != 0 and ssl_ctx != 0
+    unsafe
+      fn_set_cb = ffi.dlsym hs "SSL_CTX_set_cert_verify_callback"
+      if fn_set_cb != 0
+        _ = ffi.call3 fn_set_cb ssl_ctx (ffi.fn_ptr _ssl_verify_cb) userptr
+  0
+
+def _curl_pinned_request method:String url:String headers:Array[String] body:String pin_bytes:Array[u8] timeout_ms:i64 -> http.HttpResponse
+  mut empty_b: Array[u8] = []
+  mut empty_h: Array[http.HttpHeader] = []
+  hc = _open_libcurl
+  lc = _open_libc
+  if hc == 0 or lc == 0
+    return http.HttpResponse { status: 0, content_type: "", body: "", body_bytes: empty_b, headers: empty_h, error: "libcurl unavailable" }
+
+  mut out_status: i64 = 0
+  mut out_body = ""
+  mut out_hdrs: Array[http.HttpHeader] = []
+  mut out_err = ""
+
+  unsafe
+    fn_init = ffi.dlsym hc "curl_easy_init"
+    fn_setopt = ffi.dlsym hc "curl_easy_setopt"
+    fn_perform = ffi.dlsym hc "curl_easy_perform"
+    fn_getinfo = ffi.dlsym hc "curl_easy_getinfo"
+    fn_strerror = ffi.dlsym hc "curl_easy_strerror"
+    fn_cleanup = ffi.dlsym hc "curl_easy_cleanup"
+    fn_slist_append = ffi.dlsym hc "curl_slist_append"
+    fn_slist_free = ffi.dlsym hc "curl_slist_free_all"
+    fn_open_memstream = ffi.dlsym lc "open_memstream"
+    fn_fwrite = ffi.dlsym lc "fwrite"
+    fn_fclose = ffi.dlsym lc "fclose"
+    fn_free = ffi.dlsym lc "free"
+    if fn_init == 0 or fn_setopt == 0 or fn_perform == 0 or fn_cleanup == 0 or fn_open_memstream == 0 or fn_fclose == 0
+      return http.HttpResponse { status: 0, content_type: "", body: "", body_bytes: empty_b, headers: empty_h, error: "libcurl symbols unavailable" }
+
+    eh = ffi.call0 fn_init
+    if eh == 0
+      return http.HttpResponse { status: 0, content_type: "", body: "", body_bytes: empty_b, headers: empty_h, error: "curl_easy_init failed" }
+
+    slots = ffi.alloc 32
+    pin_ctx = ffi.alloc 288
+    if slots == 0 or pin_ctx == 0
+      if slots != 0
+        ffi.free slots
+      if pin_ctx != 0
+        ffi.free pin_ctx
+      _ = ffi.call1 fn_cleanup eh
+      return http.HttpResponse { status: 0, content_type: "", body: "", body_bytes: empty_b, headers: empty_h, error: "alloc failed" }
+
+    ffi.memset slots 0 32
+    ffi.memset pin_ctx 0 288
+    mut pi: i64 = 0
+    while pi < 32 and pi < pin_bytes.length
+      ffi.write_u8 pin_ctx pi (pin_bytes[pi] as i64)
+      pi += 1
+
+    body_fp = ffi.call2 fn_open_memstream slots (slots + 8)
+    hdr_fp = ffi.call2 fn_open_memstream (slots + 16) (slots + 24)
+    if body_fp == 0 or hdr_fp == 0
+      if body_fp != 0
+        _ = ffi.call1 fn_fclose body_fp
+      if hdr_fp != 0
+        _ = ffi.call1 fn_fclose hdr_fp
+      ffi.free pin_ctx
+      ffi.free slots
+      _ = ffi.call1 fn_cleanup eh
+      return http.HttpResponse { status: 0, content_type: "", body: "", body_bytes: empty_b, headers: empty_h, error: "open_memstream failed" }
+
+    url_cs = ffi.cstr url
+    method_cs = ffi.cstr method
+    _ = ffi.call3 fn_setopt eh 10002 url_cs
+    _ = ffi.call3 fn_setopt eh 10036 method_cs
+    _ = ffi.call3 fn_setopt eh 155 (if timeout_ms > 0 then timeout_ms else 10000)
+    _ = ffi.call3 fn_setopt eh 156 10000
+    _ = ffi.call3 fn_setopt eh 52 1
+    _ = ffi.call3 fn_setopt eh 99 1
+    _ = ffi.call3 fn_setopt eh 10001 body_fp
+    _ = ffi.call3 fn_setopt eh 10029 hdr_fp
+    if fn_fwrite != 0
+      _ = ffi.call3 fn_setopt eh 20011 fn_fwrite
+      _ = ffi.call3 fn_setopt eh 20079 fn_fwrite
+
+    ## Pinning via OpenSSL SSL_CTX callback
+    _ = ffi.call3 fn_setopt eh 64 1
+    _ = ffi.call3 fn_setopt eh 81 0
+    _ = ffi.call3 fn_setopt eh 20108 (ffi.fn_ptr _ssl_ctx_cb)
+    _ = ffi.call3 fn_setopt eh 10109 pin_ctx
+
+    mut slist: i64 = 0
+    if fn_slist_append != 0
+      for hdr in headers
+        if not hdr.is_empty
+          h_cs = ffi.cstr hdr
+          slist = ffi.call2 fn_slist_append slist h_cs
+          ffi.free h_cs
+      if slist != 0
+        _ = ffi.call3 fn_setopt eh 10023 slist
+
+    mut body_cs: i64 = 0
+    if not body.is_empty
+      body_cs = ffi.cstr body
+      _ = ffi.call3 fn_setopt eh 10015 body_cs
+      _ = ffi.call3 fn_setopt eh 60 body.length
+
+    rc = libc.c_i32 (ffi.call1 fn_perform eh)
+    if fn_getinfo != 0
+      code_buf = ffi.alloc 8
+      if code_buf != 0
+        ffi.write_i64 code_buf 0 0
+        _ = ffi.call3 fn_getinfo eh 2097154 code_buf
+        out_status = ffi.read_i64 code_buf 0
+        ffi.free code_buf
+
+    if rc != 0
+      if (ffi.read_u8 pin_ctx 32) != 0
+        out_err = ffi.read_cstr (pin_ctx + 32)
+      elif fn_strerror != 0
+        ep = ffi.call1 fn_strerror rc
+        if ep != 0
+          out_err = ffi.read_cstr ep
+      if out_err.is_empty
+        out_err = "curl error $rc"
+
+    if slist != 0 and fn_slist_free != 0
+      _ = ffi.call1 fn_slist_free slist
+    _ = ffi.call1 fn_cleanup eh
+    if body_cs != 0
+      ffi.free body_cs
+    ffi.free method_cs
+    ffi.free url_cs
+
+    _ = ffi.call1 fn_fclose body_fp
+    _ = ffi.call1 fn_fclose hdr_fp
+    b_ptr = ffi.read_i64 slots 0
+    b_len = ffi.read_i64 slots 8
+    h_ptr = ffi.read_i64 slots 16
+    h_len = ffi.read_i64 slots 24
+    if b_ptr != 0 and b_len > 0
+      out_body = libc.ptr_to_string b_ptr b_len
+    if h_ptr != 0 and h_len > 0
+      out_hdrs = http.parse_raw_header_stream (libc.ptr_to_string h_ptr h_len)
+    if b_ptr != 0 and fn_free != 0
+      _ = ffi.call1 fn_free b_ptr
+    if h_ptr != 0 and fn_free != 0
+      _ = ffi.call1 fn_free h_ptr
+    ffi.free pin_ctx
+    ffi.free slots
+
+  http.HttpResponse
+    status: out_status
+    content_type: (http.header_get out_hdrs "content-type") ?? ""
+    body: out_body
+    body_bytes: libc.string_to_bytes out_body
+    headers: out_hdrs
+    error: out_err
+
+pub struct ServerApi
+  base: String
+  token: Option[String]
+  ca_path: String
+  pin_hex: String
+
+struct HttpReply
+  status: i64
+  date_hdr: String
+  body: String
+
+impl ServerApi
+  pub def new base:String token:Option[String] ca_file:Option[Path] fingerprint:Option[Array[u8]] -> Result[ServerApi, String]
+    mut pin_hex = ""
+    if let Some(pin) = fingerprint
+      pin_hex = crypto.hex_encode pin
+    mut ca_path = ""
+    if let Some(p) = ca_file
+      ca_path = p.display
+      if not (fs.path_exists ca_path)
+        return Err "reading $ca_path: no such file"
+    Ok (ServerApi { base, token, ca_path, pin_hex })
+
+  def _request self method:String path_suffix:String json_body:String -> Result[HttpReply, String]
+    url = "${self.base}$path_suffix"
+    mut hdrs: Array[String] = []
+    if let Some(t) = self.token
+      hdrs.push "Authorization: Bearer $t"
+    if not json_body.is_empty
+      hdrs.push "Content-Type: application/json"
+
+    mut resp = http.HttpResponse { status: 0, content_type: "", body: "", body_bytes: [], headers: [], error: "" }
+    if self.pin_hex.length == 64
+      match crypto.hex_decode self.pin_hex
+        Ok(pin_bytes) ->
+          if pin_bytes.length == 32
+            resp = _curl_pinned_request method url hdrs json_body pin_bytes 10000
+          else
+            mut opts = http_client.default_options 10000
+            opts.ca_bundle = self.ca_path
+            resp = http_client.request_with_options method url json_body hdrs opts
+        Err(_) ->
+          mut opts = http_client.default_options 10000
+          opts.ca_bundle = self.ca_path
+          resp = http_client.request_with_options method url json_body hdrs opts
+    else
+      mut opts = http_client.default_options 10000
+      opts.ca_bundle = self.ca_path
+      resp = http_client.request_with_options method url json_body hdrs opts
+
+    if not resp.error.is_empty
+      return Err resp.error
+    if resp.status < 200 or resp.status >= 400
+      return Err "HTTP status ${resp.status}"
+    date_hdr = (http.header_get resp.headers "date") ?? ""
+    Ok (HttpReply { status: resp.status, date_hdr, body: resp.body })
+
+  ## The user's policy, and the server's clock from the reply's Date header.
+  pub def policy self user:String -> Result[(Policy, Option[datetime.DateTime]), String]
+    rep = (self._request "GET" "/api/client/policy/$user" "")?
+    mut server_time: Option[datetime.DateTime] = None
+    if not rep.date_hdr.is_empty
+      if let Ok(dt) = datetime.DateTime.parse_from_rfc2822 rep.date_hdr
+        server_time = Some dt.to_utc
+    p: Policy = (json.try_parse rep.body).map_err (fn (e) = "decoding policy: $e")?
+    Ok (p, server_time)
+
+  pub def accounts self report:AccountsReport -> Result[AccountsReply, String]
+    rep = (self._request "POST" "/api/client/accounts" report.to_json)?
+    (json.try_parse rep.body).map_err (fn (e) = "decoding account mapping: $e")
+
+  pub def report_usage self report:UsageReport -> Result[(), String]
+    _ = (self._request "POST" "/api/client/usage" report.to_json)?
+    Ok ()
+
+  ## Tell the server this computer has carried out quick lock `id` for `user`.
+  pub def ack_quick_lock self user:String id:i64 -> Result[(), String]
+    _ = (self._request "POST" "/api/client/quick-lock/$user/$id" "")?
+    Ok ()
+
+  pub def request_time self request:TimeRequest -> Result[(), String]
+    _ = (self._request "POST" "/api/client/requests" request.to_json)?
+    Ok ()
+
+@test
+def test_server_api_http_request -> ()
+  listener = (net.TcpListener.bind "127.0.0.1:0").unwrap
+  addr = listener.local_addr.unwrap
+  spawn fn ()
+    if let Ok(conn) = listener.accept
+      mut s = conn
+      _ = net.net_read s.as_raw_fd 1024
+      body = "{\"ok\":true}"
+      resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nDate: Mon, 02 Dec 2026 12:00:00 GMT\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n$body"
+      _ = net.net_write s.as_raw_fd resp
+      net.net_close s.as_raw_fd
+  api = (ServerApi.new "http://${addr.to_string}" (Some "tok123") None None).unwrap
+  rep_res = api._request "GET" "/healthz" ""
+  match rep_res
+    Ok(rep) ->
+      assert_eq rep.status 200
+      assert_eq rep.body "{\"ok\":true}"
+      assert (rep.date_hdr.contains "2026")
+    Err(e) ->
+      panic "request failed: $e"
+
+test "server_api_http_request"
+  test_server_api_http_request

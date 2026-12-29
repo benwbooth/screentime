@@ -1,0 +1,168 @@
+## Auto-ported from config.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import fs
+import env
+import path
+import pinning
+import screentime_common
+
+def _ben_trim_end_matches s:String pat:String -> String
+  if pat.is_empty
+    return s
+  mut cur = s
+  while cur.ends_with pat
+    cur = cur[0:(cur.length - pat.length)]
+  cur
+pub struct Config
+  ## Base URL of the screentime server. Without one the daemon runs on its cached policy.
+  server: Option[String]
+  token: Option[String]
+  ## Extra CA certificate (PEM) to trust for the server, e.g. for a self-signed one.
+  ca_file: Option[Path]
+  ## SHA-256 of the server's certificate. When set, only that certificate is accepted,
+  ## which lets a self-signed server work without installing a CA.
+  server_fingerprint: Option[Array[u8]]
+  ## Local account names to limit.
+  users: Array[String]
+  ## Local account name -> the name the server knows them by, when they differ
+  ## (`SCREENTIME_USERS=ryany=ryan`), so one kid has one schedule across computers.
+  server_names: Dict[String, String]
+  state_dir: Path
+  socket: Path
+  ## How long a session stays locked after time runs out before it is signed out, when
+  ## `sign_out` is on.
+  grace: i64
+  ## Sign kids out once the grace period is over. Off by default: their sessions stay locked,
+  ## with everything still open, and are locked again whenever they're unlocked.
+  sign_out: bool
+  host: String
+  ## Members of this group can approve time on the spot with "My parent is here".
+  admin_group: String
+  pam_service: String
+  ## Replaces /etc/pam.d for the parent check; only for tests.
+  pam_confdir: Option[String]
+
+impl Config
+  pub def from_env -> Result[Config, String]
+    _tmp0 = fn (name:String)
+      (env.var name).ok.filter (fn (v:String) = not v.is_empty)
+    _ca1 = do
+      mut name: String = "SCREENTIME_USERS"
+      (env.var name).ok.filter (fn (v:String) = not v.is_empty)
+    (users, server_names) = parse_users (_ca1 ?? "")
+    if users.any (fn (u:String) = (u == "root") or (u.eq_ignore_ascii_case "administrator"))
+      return (Err "an administrator account cannot be a managed user")
+    _mv4 = do
+      _ca2 = do
+        mut name: String = "SCREENTIME_TOKEN_FILE"
+        (env.var name).ok.filter (fn (v:String) = not v.is_empty)
+      match _ca2
+        Some(path) ->
+          _ctx3 = (fs.read_text path)
+          Some ((if (_ctx3.is_ok) == true then Ok (_ctx3.unwrap) else Err "reading token file $path")?).trim
+        None -> None
+    token = _mv4
+    _mv8 = do
+      _ca5 = do
+        mut name: String = "SCREENTIME_GRACE_SECS"
+        (env.var name).ok.filter (fn (v:String) = not v.is_empty)
+      match _ca5
+        Some(s) ->
+          _prs6 = s.parse[i64]
+          _ctx7 = (if (_prs6.is_some) == true then Ok (_prs6.unwrap) else Err "parse error")
+          (if (_ctx7.is_ok) == true then Ok (_ctx7.unwrap) else Err "SCREENTIME_GRACE_SECS")?
+        None -> 120
+    grace_secs = _mv8
+    _ca9 = do
+      mut name: String = "SCREENTIME_SERVER"
+      (env.var name).ok.filter (fn (v:String) = not v.is_empty)
+    _ca10 = do
+      mut name: String = "SCREENTIME_CA_FILE"
+      (env.var name).ok.filter (fn (v:String) = not v.is_empty)
+    _mv13 = do
+      _ca11 = do
+        mut name: String = "SCREENTIME_SERVER_FINGERPRINT"
+        (env.var name).ok.filter (fn (v:String) = not v.is_empty)
+      match _ca11
+        Some(f) ->
+          _ctx12 = (pinning.parse_fingerprint f)
+          Some ((if (_ctx12.is_ok) == true then Ok (_ctx12.unwrap) else Err "SCREENTIME_SERVER_FINGERPRINT must be a SHA-256 fingerprint")?)
+        None -> None
+    _ca14 = do
+      mut name: String = "SCREENTIME_STATE_DIR"
+      (env.var name).ok.filter (fn (v:String) = not v.is_empty)
+    _ca15 = do
+      mut name: String = "SCREENTIME_SOCKET"
+      (env.var name).ok.filter (fn (v:String) = not v.is_empty)
+    _ca16 = do
+      mut name: String = "SCREENTIME_SIGN_OUT"
+      (env.var name).ok.filter (fn (v:String) = not v.is_empty)
+    _ca17 = do
+      mut name: String = "SCREENTIME_ADMIN_GROUP"
+      (env.var name).ok.filter (fn (v:String) = not v.is_empty)
+    _ca18 = do
+      mut name: String = "SCREENTIME_PAM_SERVICE"
+      (env.var name).ok.filter (fn (v:String) = not v.is_empty)
+    _ca19 = do
+      mut name: String = "SCREENTIME_PAM_CONFDIR"
+      (env.var name).ok.filter (fn (v:String) = not v.is_empty)
+    Ok (Config { server: _ca9.map (fn (s:String) = _ben_trim_end_matches s "/"), token: token, ca_file: _ca10.map (fn (_p) = Path _p), server_fingerprint: _mv13, users: users, server_names: server_names, state_dir: _ca14 ?? DEFAULT_STATE_DIR, socket: _ca15 ?? DEFAULT_SOCKET, grace: grace_secs * 1000, sign_out: (_ca16.is_some) and (((_ca16.unwrap) == "1") or ((_ca16.unwrap) == "true") or ((_ca16.unwrap) == "yes") or ((_ca16.unwrap) == "on")), host: hostname, admin_group: _ca17 ?? DEFAULT_ADMIN_GROUP, pam_service: _ca18 ?? "screentime", pam_confdir: _ca19 })
+
+  ## Windows user names are case-insensitive; Linux ones aren't.
+  pub def is_managed self user:String -> bool
+    self.users.any (fn (u:String) = if (false) == true then (u.eq_ignore_ascii_case user) else (u == user))
+
+  ## The name the server knows a (configured) local account by.
+  pub def server_name self local:String -> String
+    ((self.server_names.get local).map (fn (_s:String) = _s)) ?? local
+
+  ## The configured spelling of `user`, so state is keyed the same however Windows reports it.
+  pub def managed_name self user:String -> Option[String]
+    (self.users.find (fn (u:String) = if (false) == true then (u.eq_ignore_ascii_case user) else (u == user))).map (fn (_s:String) = _s)
+
+
+## `a,b=c` -> local accounts `[a, b]`, with `b` known to the server as `c`.
+def parse_users list:String -> (Array[String], Dict[String, String])
+  mut users: Array[String] = []
+  mut server_names: Dict[String, String] = Dict {}
+  for entry in (list.split ",").map (fn (_s) = _s.trim)
+    _so20 = entry
+    _dlm21 = "="
+    _soi22 = str_index_of _so20 _dlm21
+    _m23 = if _soi22 >= 0 then Some (_so20[0:_soi22], _so20[(_soi22 + _dlm21.length):]) else None
+    mut _mf24 = false
+    if not _mf24
+      if (_m23.is_some)
+        mut local = ((_m23.unwrap)).0
+        mut server = ((_m23.unwrap)).1
+        if ((not local.trim.is_empty) and (not server.trim.is_empty))
+          _mf24 = true
+          users.push local.trim
+          server_names.insert local.trim server.trim
+    if not _mf24
+      if (_m23.is_none)
+        if (not entry.is_empty)
+          _mf24 = true
+          users.push entry
+    if not _mf24
+      _mf24 = true
+      ()
+  (users, server_names)
+
+const DEFAULT_STATE_DIR: String = "/var/lib/screentime"
+const DEFAULT_SOCKET: String = screentime_common.CLIENT_SOCKET
+const DEFAULT_ADMIN_GROUP: String = "wheel"
+def hostname -> String
+  name = (fs.read_text "/proc/sys/kernel/hostname").ok
+  _opt25 = (name.map (fn (h) = h.trim)).filter (fn (h) = not h.is_empty)
+  _opt25 ?? "unknown"
+
+@test
+def test_users_with_server_names -> ()
+  (users, names) = parse_users " sam , ryany = ryan ,, =x"
+  assert_eq users ["sam", "ryany"]
+  assert_eq ((names.get "ryany").map (fn (_s:String) = _s)) (Some "ryan")
+  assert (not (names.contains_key "sam"))
+
+test "users_with_server_names"
+  test_users_with_server_names
+

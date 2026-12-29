@@ -1,0 +1,2289 @@
+## Auto-ported from lib.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import ui
+import datetime
+import js_sys
+import web_sys
+import gloo_timers
+import leptos
+import wasm_bindgen
+import api
+from screentime_common import Decision
+from screentime_common import DenyReason
+from screentime_common import DowntimeWindow
+from api import ApiError
+from api import Overview
+from api import RequestRow
+from api import UserOverview
+from api import Wifi
+from datetime import NaiveTime
+from datetime import Weekday
+from leptos import RwSignal, ReadSignal, WriteSignal, Signal, Memo, StoredValue, Effect, NodeRef, DomEvent, on_cleanup, set_timeout, set_interval_with_handle, window_event_listener, window_event_listener_untyped, provide_context, expect_context, use_context, event_target_value, event_target_checked, ev_click, ev_input, ev_change, ev_submit, ev_resize, ev_keydown, ev_focus, ev_blur, ev_toggle, ev_wheel, ev_ended, ev_timeupdate, ev_loadedmetadata, ev_canplay, ev_waiting, ev_seeking, ev_seeked, ev_volumechange, ev_ratechange, ev_error, into_any
+from leptos import spawn_local
+from datetime import Duration
+from datetime import NaiveDate
+
+def _ben_fmt_float val:f64 prec:i64 -> String
+  mut neg = false
+  mut v = val
+  if v < 0.0
+    neg = true
+    v = -v
+  mut scale: f64 = 1.0
+  mut p: i64 = 0
+  while p < prec
+    scale = scale * 10.0
+    p += 1
+  whole = (trunc_i32 (math_floor v)) as i64
+  iscale = (trunc_i32 scale) as i64
+  mut frac = (trunc_i32 ((v - (whole as f64)) * scale + 0.5)) as i64
+  mut w_out = whole
+  if iscale > 0 and frac >= iscale
+    w_out += 1
+    frac -= iscale
+  sgn = if neg == true then "-" else ""
+  if prec <= 0
+    return "$sgn$w_out"
+  mut fs = "$frac"
+  while fs.length < prec
+    fs = "0$fs"
+  "$sgn$w_out.$fs"
+def _ben_utf8_chars s:String -> Array[String]
+  mut out: Array[String] = []
+  n = s.length
+  mut i: i64 = 0
+  while i < n
+    b = str_byte_at s i
+    mut step: i64 = 1
+    if (b & 248) == 240
+      step = 4
+    elif (b & 240) == 224
+      step = 3
+    elif (b & 224) == 192
+      step = 2
+    mut end = i + step
+    if end > n
+      end = n
+    out.push s[i:end]
+    i = end
+  out
+## The screentime admin UI: a Leptos single-page app talking to the server's JSON API.
+def push_support -> String
+  ""
+
+def push_enabled -> JsValue
+  wasm_bindgen.JsValue.NULL
+
+def enable_push public_key:String -> Result[JsValue, JsValue]
+  Err (wasm_bindgen.JsValue.NULL)
+
+def device_label -> String
+  ""
+
+def local_time iso:String -> String
+  ""
+
+def local_date_time iso:String -> String
+  ""
+
+def copy_text text:String -> Result[JsValue, JsValue]
+  Err (wasm_bindgen.JsValue.NULL)
+
+def confirm_action message:String -> bool
+  false
+
+const WEEKDAYS: Array[Weekday] = [Weekday.Mon, Weekday.Tue, Weekday.Wed, Weekday.Thu, Weekday.Fri, Weekday.Sat, Weekday.Sun]
+const PRESETS: Array[u32] = [15, 30, 45, 60]
+pub def start -> ()
+  fn () = ()
+  leptos.mount_to_body App
+
+@derive(Eq)
+enum Auth
+  Checking
+  SignedOut
+  SignedIn
+
+@derive(Eq)
+enum Tab
+  Today
+  History
+  Schedules
+  Machines
+  Account
+  Settings
+
+impl Tab
+  pub def ALL -> Array[Tab] = [Tab.Today, Tab.History, Tab.Schedules, Tab.Machines, Tab.Account, Tab.Settings]
+  def label self -> String
+    match self
+      Tab.Today ->
+        "Today"
+      Tab.History ->
+        "History"
+      Tab.Schedules ->
+        "Schedules"
+      Tab.Machines ->
+        "Computers"
+      Tab.Account ->
+        "Account"
+      Tab.Settings ->
+        "Settings"
+
+  def icon self -> String
+    match self
+      Tab.Today ->
+        "M12 7v5l3 2M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18z"
+      Tab.History ->
+        "M4 20V11M10 20V5M16 20v-6M2 20h20"
+      Tab.Schedules ->
+        "M4 6h16M4 12h16M4 18h10M8 3v6M16 3v6"
+      Tab.Machines ->
+        "M3 5h18v11H3zM8 20h8M12 16v4"
+      Tab.Account ->
+        "M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM4 21a8 8 0 0 1 16 0"
+      Tab.Settings ->
+        "M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"
+
+
+## Shared app state, provided as context.
+struct Ctx
+  auth: RwSignal[Auth]
+  overview: RwSignal[Option[Overview]]
+  toast: RwSignal[Option[(String, bool)]]
+  tab: RwSignal[Tab]
+
+impl Ctx
+  def refresh self -> ()
+    self.load false
+
+  def load self background:bool -> ()
+    _sp5 = fn ()
+      result = if (background) == true then api.overview_in_background else api.overview
+      _mv4 = do
+        _ms0 = result
+        mut _mf1 = false
+        mut _mres2 = None
+        if not _mf1
+          if (_ms0.is_ok)
+            mut o = (_ms0.unwrap)
+            _mf1 = true
+            self.overview.set (Some o)
+            self.set_auth Auth.SignedIn
+            _mres2 = Some ()
+        if not _mf1
+          match _ms0
+            Err(_vp3) ->
+              if (_vp3 == ApiError.Unauthorized)
+                _mf1 = true
+                _mres2 = Some (self.set_auth Auth.SignedOut)
+            _ -> ()
+        if not _mf1
+          match _ms0
+            Err(e) ->
+              _mf1 = true
+              if self.auth.get_untracked == Auth.Checking
+                self.set_auth Auth.SignedOut
+              self.say "$e" false
+              _mres2 = Some ()
+            _ -> ()
+        _mres2.unwrap
+      _mv4
+    spawn _sp5
+
+  ## Setting a signal re-runs its views even when the value is unchanged, which would rebuild
+  ## the whole page (and drop unsaved edits) on every refresh.
+  def set_auth self auth:Auth -> ()
+    if self.auth.get_untracked != auth
+      self.auth.set auth
+
+  def say self message:String ok:bool -> ()
+    self.toast.set (Some (message, ok))
+    toast = self.toast
+    _sp6 = fn ()
+      gloo_timers.TimeoutFuture.new 4000
+      toast.set None
+      ()
+    spawn _sp6
+
+  ## Run an API call; on success show `done` and reload the overview.
+  def act self done:String call:Result[(), ApiError] -> ()
+    _sp12 = fn ()
+      _mv11 = do
+        _ms7 = call
+        mut _mf8 = false
+        mut _mres9 = None
+        if not _mf8
+          if ((_ms7.is_ok) and ((_ms7.unwrap) == ()))
+            _mf8 = true
+            if not done.is_empty
+              self.say done true
+            self.refresh
+            _mres9 = Some ()
+        if not _mf8
+          match _ms7
+            Err(_vp10) ->
+              if (_vp10 == ApiError.Unauthorized)
+                _mf8 = true
+                _mres9 = Some (self.set_auth Auth.SignedOut)
+            _ -> ()
+        if not _mf8
+          match _ms7
+            Err(e) ->
+              _mf8 = true
+              _mres9 = Some (self.say "$e" false)
+            _ -> ()
+        _mres9.unwrap
+      _mv11
+    spawn _sp12
+
+
+def ctx -> Ctx
+  expect_context[Ctx] ()
+
+def fmt_minutes m:u32 -> String
+  _mv16 = do
+    _ms13 = (m / 60, m % 60)
+    mut _mf14 = false
+    mut _mres15: Option[String] = None
+    if not _mf14
+      if ((_ms13.0 == 0))
+        mut m = _ms13.1
+        _mf14 = true
+        _mres15 = Some ("$m min")
+    if not _mf14
+      if ((_ms13.1 == 0))
+        mut h = _ms13.0
+        _mf14 = true
+        _mres15 = Some ("$h h")
+    if not _mf14
+      mut h = _ms13.0
+      mut m = _ms13.1
+      _mf14 = true
+      _mres15 = Some ("$h h $m min")
+    _mres15.unwrap
+  _mv16
+
+def js_error e:JsValue -> String
+  _tmp18 = fn (v)
+    _opt17 = v.as_string
+    _opt17 ?? "Something went wrong."
+  _opt19 = e.dyn_into.map (fn (e) = e.message)
+  _opt19.unwrap_or_else _tmp18
+
+## Headline and tone for a kid's current state.
+def status user:UserOverview today:NaiveDate -> (String, String)
+  _mv34 = do
+    _ms20 = user.decision
+    mut _mf21 = false
+    mut _mres22: Option[(String, String)] = None
+    if not _mf21
+      match _ms20
+        Decision.Allowed(_vf23) ->
+          if (_vf23.is_some)
+            mut m = (_vf23.unwrap)
+            _mf21 = true
+            _mres22 = Some (("${fmt_minutes m} left", if (m <= 10) == true then "warn" else "ok"))
+        _ -> ()
+    if not _mf21
+      match _ms20
+        Decision.Allowed(_vf24) ->
+          if (_vf24.is_none)
+            _mf21 = true
+            _mres22 = Some (("No limit right now", "ok"))
+        _ -> ()
+    if not _mf21
+      match _ms20
+        Decision.Denied(_vf25) ->
+          match _vf25
+            DenyReason.Downtime(until) ->
+              _mf21 = true
+              _ifv30 = do
+                if until.date == today
+                  _ts28 = until.format "%-I:%M %p"
+                  "$_ts28"
+                else
+                  _ts29 = until.format "%a %-I:%M %p"
+                  "$_ts29"
+              when = _ifv30
+              _mres22 = Some (("Downtime until $when", "off"))
+            _ -> ()
+        _ -> ()
+    if not _mf21
+      match _ms20
+        Decision.Denied(_vf31) ->
+          if (_vf31 == DenyReason.OutOfTime)
+            _mf21 = true
+            _mres22 = Some (("Time's up for today", "off"))
+        _ -> ()
+    if not _mf21
+      match _ms20
+        Decision.Denied(_vf32) ->
+          if (_vf32 == DenyReason.NoPolicy)
+            _mf21 = true
+            _mres22 = Some (("Not set up", "off"))
+        _ -> ()
+    if not _mf21
+      match _ms20
+        Decision.Denied(_vf33) ->
+          if (_vf33 == DenyReason.Locked)
+            _mf21 = true
+            _mres22 = Some (("Locked", "off"))
+        _ -> ()
+    _mres22.unwrap
+  _mv34
+
+def App -> ui.El
+  ctx = Ctx { auth: leptos.RwSignal.new Auth.Checking, overview: leptos.RwSignal.new None, toast: leptos.RwSignal.new None, tab: leptos.RwSignal.new Tab.Today }
+  provide_context ctx
+  ctx.refresh
+  _sp35 = fn ()
+    while true
+      gloo_timers.TimeoutFuture.new 30000
+      if ctx.auth.get_untracked == Auth.SignedIn
+        ctx.load true
+    ()
+  spawn _sp35
+  watch_for_idle ctx
+  leptos.Effect.new fn (_)
+    _mv37 = do
+      _m36 = ctx.auth.get
+      match _m36
+        Auth.SignedOut -> "/screentime/login"
+        Auth.SignedIn -> "/"
+        Auth.Checking -> return ()
+    path = _mv37
+    _le38 = web_sys.window
+    if _le38.is_none
+      return ()
+    mut window = (_le38.unwrap)
+    if window.location.pathname.ok == (Some path)
+      return ()
+    if let Ok(_ifb39) = window.history
+      history = _ifb39
+      history.replace_state_with_url JsValue.NULL "" (Some path)
+      ()
+    else
+      ()
+  _mv41 = do
+    _m40 = ctx.auth.get
+    match _m40
+      Auth.Checking -> (ui.Column children=[Logo]).into_any
+      Auth.SignedOut -> Login.into_any
+      Auth.SignedIn -> Shell.into_any
+  _call42 = ctx.toast.get.map fn (_cp0)
+    mut msg = _cp0.0
+    mut ok = _cp0.1
+    ui.Column children=[ui.Label text="$msg"]
+  ui.Column children=[_mv41, ui.Label text="$_call42"]
+
+## Sign out after IDLE_MS without a tap or key press, so a kid can't pick up a parent's phone or
+## computer and give themselves time. The server enforces the same limit; this keeps it alive
+## while the parent is busy on the page and shows the sign-in screen as soon as time is up.
+const IDLE_MS: f64 = (5.0 * 60.0) * 1000.0
+const KEEPALIVE_MS: f64 = 60.0 * 1000.0
+def watch_for_idle ctx:Ctx -> ()
+  last_active = Mutex.new js_sys.Date.now
+  last_ping = Mutex.new js_sys.Date.now
+  _blk44 = do
+    fn ()
+      if (ctx.auth.get_untracked == Auth.SignedIn) and ((js_sys.Date.now - last_active.get) >= IDLE_MS)
+        _sp43 = fn ()
+          api.logout
+          ()
+        spawn _sp43
+        ctx.overview.set None
+        ctx.set_auth Auth.SignedOut
+        ctx.say "Signed out after 5 minutes without use" true
+        ()
+      else
+        ()
+  check = _blk44
+  _blk50 = do
+    fn ()
+      check
+      now = js_sys.Date.now
+      last_active.set now
+      if (ctx.auth.get_untracked == Auth.SignedIn) and ((now - last_ping.get) >= KEEPALIVE_MS)
+        last_ping.set now
+        _sp49 = fn ()
+          _ifl45 = api.keepalive
+          mut _ifm46 = false
+          mut _ifr47: Option[i64] = None
+          if not _ifm46
+            match _ifl45
+              Err(_vp48) ->
+                if (_vp48 == ApiError.Unauthorized)
+                  _ifm46 = true
+                  ctx.set_auth Auth.SignedOut
+                  _ifr47 = Some ()
+              _ -> ()
+          _ifr47.unwrap
+        spawn _sp49
+        ()
+      else
+        ()
+  active = _blk50
+  mem.forget (window_event_listener "pointerdown" (fn (_) = active))
+  mem.forget (window_event_listener "keydown" (fn (_) = active))
+  mem.forget (window_event_listener "visibilitychange" (fn (_) = check))
+  _sp51 = fn ()
+    while true
+      gloo_timers.TimeoutFuture.new 15000
+      check
+    ()
+  spawn _sp51
+
+def Logo -> ui.El
+  ui.Image path="/icon.svg"
+
+def Login -> ui.El
+  ctx = ctx
+  password = leptos.RwSignal.new ""
+  busy = leptos.RwSignal.new false
+  mut _opt52: Option[String] = None
+  error = leptos.RwSignal.new _opt52
+  mut _nref53: leptos.NodeRef[leptos.Input] = leptos.NodeRef.new
+  password_input = _nref53
+  _tmp59 = fn (ev:leptos.DomEvent)
+    ev.prevent_default
+    _opt54 = password_input.get_untracked.map (fn (input) = input.value)
+    entered = _opt54 ?? password.get_untracked
+    password.set entered
+    busy.set true
+    error.set None
+    _sp58 = fn ()
+      _m55 = api.login entered
+      mut _mf56 = false
+      if not _mf56
+        if ((_m55.is_ok) and ((_m55.unwrap) == ()))
+          _mf56 = true
+          password.set ""
+          ctx.refresh
+      if not _mf56
+        match _m55
+          Err(_vp57) ->
+            if (_vp57 == ApiError.Unauthorized)
+              _mf56 = true
+              error.set (Some "That password isn't right.")
+          _ -> ()
+      if not _mf56
+        match _m55
+          Err(e) ->
+            _mf56 = true
+            error.set (Some "$e")
+          _ -> ()
+      busy.set false
+      ()
+    spawn _sp58
+    ()
+  submit = _tmp59
+  _on_submit60 = submit
+  _on_input61 = fn (ev)
+    password.set (event_target_value ev)
+  _on_change62 = fn (ev)
+    password.set (event_target_value ev)
+  ui.Column flex=1 children=[ui.Column children=[Logo, ui.Label text="Screen time" size=22 bold=true, ui.Label text="Sign in to manage limits and requests.", ui.TextField text="screentime", ui.Label text="Password", ui.TextField text=password.get action="input:input", ui.Column children=(error.get.map (fn (e) = ui.Label text="$e")), ui.Button text=(if (busy.get) == true then "Signing in…" else "Sign in") primary=true enabled=(not busy.get)]]
+
+def Shell -> ui.El
+  ctx = ctx
+  _tmp63 = fn ()
+    ctx.overview.with fn (o)
+      o.map_or 0 (fn (o) = o.pending_requests.length)
+  _tmp64 = fn ()
+    ctx.overview.with fn (o)
+      o.map_or 0 fn (o)
+        ((o.clients.flat_map (fn (c) = c.accounts)).filter (fn (a) = a.new)).length
+  _tmp67 = fn ()
+    _call66 = Tab.ALL.map fn (t)
+      _on_click65 = fn (_)
+        ctx.tab.set t
+      ui.Button text="nav-item" action="button:click"
+    _call66
+  nav = _tmp67
+  _on_click68 = fn (_) = sign_out ctx
+  _mv70 = do
+    _m69 = ctx.tab.get
+    match _m69
+      Tab.Today -> TodayView.into_any
+      Tab.History -> HistoryView.into_any
+      Tab.Schedules -> SchedulesView.into_any
+      Tab.Machines -> MachinesView.into_any
+      Tab.Account -> AccountView.into_any
+      Tab.Settings -> SettingsView.into_any
+  ui.Column children=[ui.Row children=[ui.Column children=[Logo, ui.Label text="Screen time"], ui.Label text="$nav", ui.Button text="nav-item sign-out" action="button:click"], ui.Column flex=1 children=[_mv70]]
+
+## 15/30/45/60/custom minute buttons, plus "No" when answering a request.
+def MinutePicker on_pick:Callback[u32] with_no:bool highlight:Option[u32] minus:bool -> ui.El
+  sign = if (minus) == true then "\u{2212}" else "+"
+  custom_open = leptos.RwSignal.new false
+  custom = leptos.RwSignal.new ""
+  _tmp75 = fn (ev:leptos.DomEvent)
+    ev.prevent_default
+    _prs71 = custom.get_untracked.trim.parse[u32]
+    _ifl72 = if (_prs71.is_some) == true then Ok (_prs71.unwrap) else Err "parse error"
+    mut _ifm73 = false
+    mut _ifr74: Option[i64] = None
+    if not _ifm73
+      if (_ifl72.is_ok)
+        mut m = (_ifl72.unwrap)
+        if ((m >= 1) and (m <= 1440))
+          _ifm73 = true
+          on_pick.run m
+          custom.set ""
+          custom_open.set false
+          _ifr74 = Some ()
+    _ifr74.unwrap
+  submit_custom = _tmp75
+  _tmp77 = fn ()
+    _on_click76 = fn (_) = on_pick.run 0
+    ui.Button text="No" action="button:click"
+  _on_click78 = fn (_) = on_pick.run 0
+  _lv79 = if (with_no) == true then Some (ui.Button text="No" action="button:click") else None
+  _call81 = PRESETS.map fn (m)
+    _on_click80 = fn (_) = on_pick.run m
+    ui.Button text="$sign$m" action="button:click"
+  _on_click82 = fn (_)
+    custom_open.update fn (inout o)
+      o = not o
+  _on_submit83 = submit_custom
+  _on_input84 = fn (ev)
+    custom.set (event_target_value ev)
+  ui.Column children=[ui.Column children=[ui.Label text="$_lv79", _call81, ui.Button text="Custom" action="button:click"], (if (custom_open.get) == true then ui.Column children=[ui.TextField text=custom.get placeholder="Minutes" action="input:input", ui.Button text=(if (minus) == true then "Take" else "Add") primary=true] else (ui.Column children=[]))]
+
+def TodayView -> ui.El
+  ctx = ctx
+  _tmp85 = fn ()
+    ctx.overview.with fn (o)
+      (o.map (fn (o) = o.pending_requests)) ?? ""
+  requests = _tmp85
+  _tmp87 = fn ()
+    ctx.overview.with fn (o)
+      _call86 = o.map fn (o)
+        o.users.filter (fn (u) = not u.wifi)
+      _call86 ?? ""
+  users = _tmp87
+  _tmp89 = fn ()
+    _call88 = ctx.overview.with fn (o)
+      o.map (fn (o) = o.today)
+    _call88 ?? ""
+  _tmp91 = fn ()
+    ctx.overview.with fn (o)
+      _o90 = o?
+      Some ((_o90.users.find (fn (u) = u.wifi))?, _o90.wifi?)
+  _ca92 = do
+    ctx.overview.with fn (o)
+      (o.map (fn (o) = o.pending_requests)) ?? ""
+  _forfn95 = fn (u)
+    _ca94 = do
+      _call93 = ctx.overview.with fn (o)
+        o.map (fn (o) = o.today)
+      _call93 ?? ""
+    KidCard u=u today=_ca94
+  _ca97 = do
+    ctx.overview.with fn (o)
+      _o96 = o?
+      Some ((_o96.users.find (fn (u) = u.wifi))?, _o96.wifi?)
+  _call100 = _ca97.map fn (_cp0)
+    mut u = _cp0.0
+    mut w = _cp0.1
+    _ca99 = do
+      _call98 = ctx.overview.with fn (o)
+        o.map (fn (o) = o.today)
+      _call98 ?? ""
+    KidCard u=u today=_ca99 wifi=w
+  _ca102 = do
+    ctx.overview.with fn (o)
+      _call101 = o.map fn (o)
+        o.users.filter (fn (u) = not u.wifi)
+      _call101 ?? ""
+  ui.Column children=[ui.Row children=[ui.Label text="Today" size=22 bold=true], (if (not _ca92.is_empty) == true then ui.Column children=[ui.Label text="Asking for more time" size=18 bold=true, ui.Column children=[ui.Column children=(requests.map (fn (r) = RequestCard r=r))]] else (ui.Column children=[])), ui.Column children=[ui.Label text="Kids and Wi-Fi" size=18 bold=true, ui.Column children=[ui.Column children=(users.map _forfn95), ui.Label text="$_call100"], (if (_ca102.is_empty) == true then ui.Label text="No kids yet. Kids appear here once a computer checks in for them, or add one under Schedules." else (ui.Column children=[]))]]
+
+const WIFI_ICON: String = "M2 9a15 15 0 0 1 20 0M5 12.5a10 10 0 0 1 14 0M8.5 16a5 5 0 0 1 7 0M12 19.5h.01"
+## Ask before a change that would turn the Wi-Fi off right now.
+def confirm_wifi_off ctx:Ctx enabling:bool -> bool
+  _call107 = ctx.overview.with_untracked fn (o)
+    _call103 = o.and_then fn (o)
+      o.users.find (fn (u) = u.wifi)
+    _call103.is_none_or fn (u)
+      _ms104 = u.decision
+      mut _mr105: Option[bool] = Some false
+      mut _mm106 = false
+      if not _mm106
+        match _ms104
+          Decision.Allowed(_) ->
+            _mm106 = true
+            _mr105 = Some (true)
+          _ -> ()
+      _mr105 ?? false
+  allowed = _call107
+  ((not enabling) or allowed) or (confirm_action "Wi-Fi is out of time or in downtime, so this turns the Wi-Fi off now. Go ahead?")
+
+## The Wi-Fi's avatar.
+def WifiIcon -> ui.El
+  ui.Column children=[ui.Column children=[]]
+
+def kid_name ctx:Ctx username:String -> String
+  _call108 = ctx.overview.with_untracked fn (o)
+    o.and_then fn (o)
+      (o.users.find (fn (u) = u.username == username)).map (fn (u) = u.name)
+  _call108 ?? username
+
+def RequestCard r:RequestRow -> ui.El
+  ctx = ctx
+  (id, name) = (r.id, kid_name ctx r.username)
+  shown = name
+  _mv110 = do
+    _m109 = r.requested_minutes
+    match _m109
+      Some(m) -> "wants ${fmt_minutes (trunc_u32 m)} more"
+      None -> "wants more time"
+  asked = _mv110
+  _call111 = leptos.Callback.new fn (m:u32)
+    done = if (m == 0) == true then "Said no to $name" else "Gave $name $m more minutes"
+    ctx.act done (api.resolve_request id m)
+    ()
+  pick = _call111
+  _lv112 = "on ${r.host} · ${local_time r.created_at}"
+  ui.Column children=[ui.Column children=[ui.Column children=[ui.Label text="$shown" bold=true, ui.Label text=" ", ui.Label text="$asked", ui.Column children=[ui.Label text="$_lv112"]]], ui.Column children=(r.reason.map (fn (reason) = ui.Column children=[ui.Label text="$reason"])), MinutePicker on_pick=pick with_no=true highlight=((r.requested_minutes.map (fn (m) = trunc_u32 m)) ?? 0)]
+
+def KidCard u:UserOverview today:NaiveDate wifi:Option[Wifi] -> ui.El
+  ctx = ctx
+  is_wifi = wifi.is_some
+  (headline, _) = status u today
+  (username, shown) = (u.username, u.name)
+  _blk113 = do
+    mut (username, shown) = (username, shown)
+    fn (minutes:i64)
+      mut (username, shown) = (username, shown)
+      done = if (minutes > 0) == true then "Added $minutes minutes for $shown" else "Took time away from $shown"
+      ctx.act done (api.add_bonus username minutes)
+  adjust = _blk113
+  _blk114 = do
+    leptos.Callback.new (fn (m:u32) = adjust (trunc_i64 m))
+  add = _blk114
+  take = leptos.Callback.new (fn (m:u32) = adjust (-(trunc_i64 m)))
+  _mv118 = do
+    _ms115 = u.time_left
+    mut _mf116 = false
+    mut _mres117: Option[String] = None
+    if not _mf116
+      if ((_ms115.is_some) and ((_ms115.unwrap) == 0))
+        _mf116 = true
+        _mres117 = Some ("No time left")
+    if not _mf116
+      if (_ms115.is_some)
+        mut m = (_ms115.unwrap)
+        _mf116 = true
+        _mres117 = Some ("${fmt_minutes m} left")
+    if not _mf116
+      if (_ms115.is_none)
+        _mf116 = true
+        _mres117 = Some ("No daily limit")
+    _mres117.unwrap
+  left = _mv118
+  _mv122 = do
+    _ms119 = u.time_left
+    mut _mf120 = false
+    mut _mres121: Option[String] = None
+    if not _mf120
+      if ((_ms119.is_some) and ((_ms119.unwrap) == 0))
+        _mf120 = true
+        _mres121 = Some ("off")
+    if not _mf120
+      if (_ms119.is_some)
+        mut m = (_ms119.unwrap)
+        if (m <= 10)
+          _mf120 = true
+          _mres121 = Some ("warn")
+    if not _mf120
+      _mf120 = true
+      _mres121 = Some ("ok")
+    _mres121.unwrap
+  left_tone = _mv122
+  _mv127 = do
+    _ms123 = u.decision
+    mut _mf124 = false
+    mut _mres125: Option[Option[String]] = None
+    if not _mf124
+      match _ms123
+        Decision.Denied(_vf126) ->
+          if (_vf126 == DenyReason.OutOfTime)
+            _mf124 = true
+            _mres125 = Some (None)
+        _ -> ()
+    if not _mf124
+      match _ms123
+        Decision.Denied(_) ->
+          _mf124 = true
+          _mres125 = Some (Some headline)
+        _ -> ()
+    if not _mf124
+      match _ms123
+        Decision.Allowed(_) ->
+          _mf124 = true
+          _mres125 = Some (None)
+        _ -> ()
+    _mres125.unwrap
+  blocked = _mv127
+  used = if (wifi.is_some) == true then "On for ${fmt_minutes u.used_today} today" else "Used ${fmt_minutes u.used_today} today"
+  _tmp129 = fn ()
+    _fmt128 = u.locks.join ", "
+    "Locked on $_fmt128"
+  _fmt130 = u.locks.join ", "
+  mut details = [blocked, if (((wifi.is_none and (not u.locks.is_empty)) and (not (u.locks.any (fn (l) = l == "*"))))) == true then Some "Locked on $_fmt130" else None, Some used]
+  mut router_error = None
+  if let Some(_ifb131) = wifi
+    w = _ifb131
+    _mv135 = do
+      _ms132 = w.router.on
+      mut _mf133 = false
+      mut _mres134: Option[Option[String]] = None
+      if not _mf133
+        if ((_ms132.is_some) and ((_ms132.unwrap) == true))
+          _mf133 = true
+          _mres134 = Some (Some "Wi-Fi is on")
+      if not _mf133
+        if ((_ms132.is_some) and ((_ms132.unwrap) == false))
+          _mf133 = true
+          _mres134 = Some (Some "Wi-Fi is off")
+      if not _mf133
+        if (_ms132.is_none)
+          if (w.enabled and w.router.last_error.is_some)
+            _mf133 = true
+            _mres134 = Some (Some "Wi-Fi state unknown")
+      if not _mf133
+        if (_ms132.is_none)
+          if (w.enabled)
+            _mf133 = true
+            _mres134 = Some (Some "Checking the router\u{2026}")
+      if not _mf133
+        if (_ms132.is_none)
+          _mf133 = true
+          _mres134 = Some (None)
+      _mres134.unwrap
+    details.push _mv135
+    _mv140 = do
+      _ms136 = (w.wanted_on, w.router.on)
+      mut _mf137 = false
+      mut _mres138: Option[Option[String]] = None
+      if not _mf137
+        if ((_ms136.0.is_some) and (_ms136.1.is_some))
+          mut want = (_ms136.0.unwrap)
+          mut now = (_ms136.1.unwrap)
+          if ((now != want) and w.router.last_error.is_none)
+            _mf137 = true
+            _fmt139 = if (want) == true then "on" else "off"
+            _mres138 = Some (Some "Turning Wi-Fi $_fmt139\u{2026}")
+      if not _mf137
+        _mf137 = true
+        _mres138 = Some (None)
+      _mres138.unwrap
+    details.push _mv140
+    _ifv141 = do
+      if not w.password_set
+        Some "Not switching the router yet: set it up under Settings"
+      elif not w.enabled
+        Some "Paused: not switching the Wi-Fi"
+      else
+        None
+    details.push _ifv141
+    _call142 = w.router.last_error.map fn (e)
+      when = (w.router.last_error_at.map local_time) ?? ""
+      "Router: $e ($when)"
+    router_error = _call142
+  _call150 = wifi.map fn (w:Wifi)
+    enabled = w.enabled
+    _tmp143 = fn (_)
+      enabling = not enabled
+      if not (confirm_wifi_off ctx enabling)
+        return ()
+      done = if (enabling) == true then "Wi-Fi time is on" else "Wi-Fi time is paused"
+      ctx.act done (api.set_wifi (Some enabling) None None None)
+    toggle = _tmp143
+    _tmp145 = fn ()
+      _on_click144 = toggle
+      ui.Button text=(if (enabled) == true then "Pause Wi-Fi time" else "Start Wi-Fi time") action="button:click"
+    _on_click146 = toggle
+    _lv147 = if (w.password_set) == true then Some (ui.Button text=(if (enabled) == true then "Pause Wi-Fi time" else "Start Wi-Fi time") action="button:click") else None
+    _on_click148 = fn (_)
+      ctx.tab.set Tab.Settings
+    _on_click149 = fn (_)
+      ctx.tab.set Tab.Schedules
+    ui.Column children=[ui.Column children=[ui.Label text="Router"], ui.Column children=[ui.Label text="$_lv147", ui.Button text=(if (w.password_set) == true then "Router settings" else "Set up the router") action="button:click", ui.Button text="Schedule" action="button:click"]]
+  wifi_controls = _call150
+  locked_all = u.locks.any (fn (l) = l == "*")
+  locked_on = u.locks
+  _tmp151 = fn ()
+    ctx.overview.with fn (o)
+      (o.map (fn (o) = o.clients)) ?? ""
+  _blk152 = do
+    mut (username, shown) = (username, shown)
+    fn (computer:Option[String], locked:bool)
+      mut (username, shown) = (username, shown)
+      where_ = computer ?? (if (is_wifi) == true then "the router" else "all computers")
+      done = if (locked) == true then "Locked $shown on $where_" else "Unlocked $shown on $where_"
+      ctx.act done (api.set_lock username computer locked)
+  lock = _blk152
+  lock_all = lock
+  _blk153 = do
+    mut (username, shown) = (username, shown)
+    fn (computer:Option[String])
+      mut (username, shown) = (username, shown)
+      where_ = computer ?? "all computers"
+      done = "Locked $shown's screen on $where_ (once)"
+      ctx.act done (api.quick_lock username computer)
+  quick_lock = _blk153
+  quick_lock_all = quick_lock
+  _lt154 = if (is_wifi) == true then WifiIcon.into_any else ((_ben_utf8_chars u.name).next ?? "?").to_upper.into_any
+  _on_click155 = fn (_) = lock_all None (not locked_all)
+  _mv159 = do
+    _ms156 = (is_wifi, locked_all)
+    mut _mf157 = false
+    mut _mres158: Option[String] = None
+    if not _mf157
+      if ((_ms156.0 == true) and (_ms156.1 == true))
+        _mf157 = true
+        _mres158 = Some ("Unlock Wi-Fi")
+    if not _mf157
+      if ((_ms156.0 == true) and (_ms156.1 == false))
+        _mf157 = true
+        _mres158 = Some ("Lock Wi-Fi off")
+    if not _mf157
+      if ((_ms156.0 == false) and (_ms156.1 == true))
+        _mf157 = true
+        _mres158 = Some ("Unlock all")
+    if not _mf157
+      if ((_ms156.0 == false) and (_ms156.1 == false))
+        _mf157 = true
+        _mres158 = Some ("Lock all computers")
+    _mres158.unwrap
+  _tmp164 = fn ()
+    _ca160 = do
+      ctx.overview.with fn (o)
+        (o.map (fn (o) = o.clients)) ?? ""
+    _call163 = _ca160.map fn (c)
+      on = locked_on.any (fn (l) = l.eq_ignore_ascii_case c.hostname)
+      host = c.hostname
+      _on_click161 = fn (_) = lock (Some host) (not on)
+      _fmt162 = if (on) == true then "\u{1F512} " else ""
+      ui.Button text="$_fmt162${c.hostname}" action="button:click"
+    _call163
+  _blk169 = do
+    _ca165 = do
+      ctx.overview.with fn (o)
+        (o.map (fn (o) = o.clients)) ?? ""
+    _call168 = _ca165.map fn (c)
+      on = locked_on.any (fn (l) = l.eq_ignore_ascii_case c.hostname)
+      host = c.hostname
+      _on_click166 = fn (_) = lock (Some host) (not on)
+      _fmt167 = if (on) == true then "\u{1F512} " else ""
+      ui.Button text="$_fmt167${c.hostname}" action="button:click"
+    _call168
+  _lv170 = if (((not locked_all) and (not is_wifi))) == true then Some _blk169 else None
+  _tmp176 = fn ()
+    _on_click171 = fn (_) = quick_lock_all None
+    _blk175 = do
+      _ca172 = do
+        ctx.overview.with fn (o)
+          (o.map (fn (o) = o.clients)) ?? ""
+      _call174 = _ca172.map fn (c)
+        host = c.hostname
+        _on_click173 = fn (_) = quick_lock (Some host)
+        ui.Button text="${c.hostname}" action="button:click"
+      _call174
+    ui.Column children=[ui.Column children=[ui.Label text="Quick lock"], ui.Column children=[ui.Button text="All computers" action="button:click", _blk175]]
+  _on_click177 = fn (_) = quick_lock_all None
+  _blk181 = do
+    _ca178 = do
+      ctx.overview.with fn (o)
+        (o.map (fn (o) = o.clients)) ?? ""
+    _call180 = _ca178.map fn (c)
+      host = c.hostname
+      _on_click179 = fn (_) = quick_lock (Some host)
+      ui.Button text="${c.hostname}" action="button:click"
+    _call180
+  _lv182 = if (((not is_wifi) and (not locked_all))) == true then Some (ui.Column children=[ui.Column children=[ui.Label text="Quick lock"], ui.Column children=[ui.Button text="All computers" action="button:click", _blk181]]) else None
+  ui.Column children=[ui.Column children=[ui.Label text="$_lt154", ui.Column children=[ui.Label text="${u.name}" bold=true, ui.Column children=[ui.Label text="$left"]]], ui.Column children=[details.flatten.map (fn (d) = ui.Column children=[ui.Label text="$d"])], ui.Column children=(router_error.map (fn (e) = ui.Label text="$e")), ui.Column children=[ui.Label text="Add time"], MinutePicker on_pick=add, ui.Column children=[ui.Label text="Take time away"], MinutePicker on_pick=take minus=true, ui.Column children=[ui.Label text="Keep locked"], ui.Column children=[ui.Button text=_mv159 action="button:click", ui.Label text="$_lv170"], ui.Label text="$_lv182", ui.Label text="$wifi_controls"]
+
+@derive(Eq)
+enum Span
+  Day
+  Week
+  Month
+  Year
+
+impl Span
+  pub def ALL -> Array[Span] = [Span.Day, Span.Week, Span.Month, Span.Year]
+  def label self -> String
+    match self
+      Span.Day ->
+        "Day"
+      Span.Week ->
+        "Week"
+      Span.Month ->
+        "Month"
+      Span.Year ->
+        "Year"
+
+  def noun self -> String
+    match self
+      Span.Day ->
+        "day"
+      Span.Week ->
+        "week"
+      Span.Month ->
+        "month"
+      Span.Year ->
+        "year"
+
+
+## One bar: its axis label, what the tooltip line says about it, and its minutes (None: future).
+struct Bucket
+  axis: String
+  title: String
+  minutes: Option[u32]
+
+## What a period shows: its name, its bars, and the days it covers up to today.
+struct Period
+  name: String
+  ## Minutes in the whole period (a day's total even before hourly detail was kept).
+  total: u32
+  buckets: Array[Bucket]
+  days: Array[NaiveDate]
+
+def add_months d:NaiveDate months:i32 -> NaiveDate
+  m = ((d.year * 12) + (trunc_i32 d.month0)) + months
+  (datetime.NaiveDate.from_ymd_opt (m.div_euclid 12) ((trunc_u32 (((m % 12) + 12) % 12)) + 1) 1) ?? d
+
+def period span:Span offset:i32 today:NaiveDate by_day:Dict[NaiveDate, api.DayHistory] -> Period
+  mut p = period_buckets span offset today by_day
+  if span != Span.Day
+    p.total = (p.buckets.filter_map (fn (b:Bucket) = b.minutes)).sum
+  p
+
+def period_buckets span:Span offset:i32 today:NaiveDate by_day:Dict[NaiveDate, api.DayHistory] -> Period
+  _tmp184 = fn (d:NaiveDate)
+    _tmp183 = fn ()
+      (by_day.get d).map_or 0 (fn (h) = h.minutes)
+    if ((d <= today)) == true then Some ((by_day.get d).map_or 0 (fn (h) = h.minutes)) else None
+  _tmp185 = fn (start:NaiveDate, r_end:NaiveDate) -> Array[NaiveDate]
+    start.iter_days.take_while (fn (d) = (d < r_end) and (d <= today))
+  match span
+    Span.Day ->
+      day = today + (datetime.Duration.days (trunc_i64 offset))
+      hours = ((by_day.get day).map (fn (h:api.DayHistory) = h.hours)) ?? ""
+      now_hour = trunc_i64 (datetime.Timelike.hour datetime.Local.now)
+      _mv187 = do
+        match offset
+          0 -> "Today"
+          -1 -> "Yesterday"
+          _ ->
+            _ts186 = day.format "%A, %b %-d"
+            "$_ts186"
+      _ca188 = do
+        mut start: NaiveDate = day
+        mut r_end: NaiveDate = day + (datetime.Duration.days 1)
+        start.iter_days.take_while (fn (d) = (d < r_end) and (d <= today))
+      Period { total: (by_day.get day).map_or 0 (fn (h) = h.minutes), name: _mv187, buckets: (0..24).map (fn (h) = Bucket { axis: if ((h % 6) == 0) == true then (hour_short h) else "", title: "${hour_label h}\u{2013}${hour_label ((h + 1) % 24)}", minutes: if (((day < today) or (h <= now_hour))) == true then Some ((hours.get h) ?? 0) else None }), days: _ca188 }
+    Span.Week ->
+      start = (today - (datetime.Duration.days (trunc_i64 today.weekday.num_days_from_sunday))) + (datetime.Duration.days (7 * (trunc_i64 offset)))
+      r_end = start + (datetime.Duration.days 6)
+      _mv191 = do
+        match offset
+          0 -> "This week"
+          -1 -> "Last week"
+          _ ->
+            _fmt189 = start.format "%b %-d"
+            _fmt190 = r_end.format "%b %-d"
+            "$_fmt189 \u{2013} $_fmt190"
+      _call196 = (start.iter_days.take 7).map fn (d)
+        _ts192 = d.format "%a"
+        _ts193 = d.format "%A, %b %-d"
+        _ca195 = do
+          mut d: NaiveDate = d
+          _tmp194 = fn ()
+            (by_day.get d).map_or 0 (fn (h) = h.minutes)
+          if ((d <= today)) == true then Some ((by_day.get d).map_or 0 (fn (h) = h.minutes)) else None
+        Bucket { axis: "$_ts192", title: "$_ts193", minutes: _ca195 }
+      _ca197 = do
+        mut start: NaiveDate = start
+        mut r_end: NaiveDate = start + (datetime.Duration.days 7)
+        start.iter_days.take_while (fn (d) = (d < r_end) and (d <= today))
+      Period { total: 0, name: _mv191, buckets: _call196, days: _ca197 }
+    Span.Month ->
+      start = add_months ((today.with_day 1) ?? today) offset
+      next = add_months start 1
+      _ts198 = start.format "%B %Y"
+      _call202 = (start.iter_days.take_while (fn (d) = d < next)).map fn (d)
+        _ts199 = d.format "%a, %b %-d"
+        _ca201 = do
+          mut d: NaiveDate = d
+          _tmp200 = fn ()
+            (by_day.get d).map_or 0 (fn (h) = h.minutes)
+          if ((d <= today)) == true then Some ((by_day.get d).map_or 0 (fn (h) = h.minutes)) else None
+        Bucket { axis: if ((d.day == 1) or ((d.day % 7) == 0)) == true then "${d.day}" else "", title: "$_ts199", minutes: _ca201 }
+      _ca203 = do
+        mut start: NaiveDate = start
+        mut r_end: NaiveDate = next
+        start.iter_days.take_while (fn (d) = (d < r_end) and (d <= today))
+      Period { total: 0, name: "$_ts198", buckets: _call202, days: _ca203 }
+    Span.Year ->
+      year = today.year + offset
+      _call216 = (1..=12).map fn (m)
+        start = (datetime.NaiveDate.from_ymd_opt year m 1) ?? today
+        next = add_months start 1
+        _tmp208 = fn ()
+          _ca204 = do
+            mut start: NaiveDate = start
+            mut r_end: NaiveDate = next
+            start.iter_days.take_while (fn (d) = (d < r_end) and (d <= today))
+          _call207 = _ca204.filter_map fn (d:NaiveDate)
+            _ca206 = do
+              mut d: NaiveDate = d
+              _tmp205 = fn ()
+                (by_day.get d).map_or 0 (fn (h) = h.minutes)
+              if ((d <= today)) == true then Some ((by_day.get d).map_or 0 (fn (h) = h.minutes)) else None
+            _ca206
+          _call207.sum
+        _ca209 = do
+          mut start: NaiveDate = start
+          mut r_end: NaiveDate = next
+          start.iter_days.take_while (fn (d) = (d < r_end) and (d <= today))
+        _call212 = _ca209.filter_map fn (d:NaiveDate)
+          _ca211 = do
+            mut d: NaiveDate = d
+            _tmp210 = fn ()
+              (by_day.get d).map_or 0 (fn (h) = h.minutes)
+            if ((d <= today)) == true then Some ((by_day.get d).map_or 0 (fn (h) = h.minutes)) else None
+          _ca211
+        total = if ((start <= today)) == true then Some _call212.sum else None
+        _ts213 = start.format "%b"
+        _ts214 = "$_ts213"[:1]
+        _ts215 = start.format "%B %Y"
+        Bucket { axis: "$_ts214", title: "$_ts215", minutes: total }
+      _ca217 = do
+        mut start: NaiveDate = (datetime.NaiveDate.from_ymd_opt year 1 1) ?? today
+        mut r_end: NaiveDate = (datetime.NaiveDate.from_ymd_opt (year + 1) 1 1) ?? today
+        start.iter_days.take_while (fn (d) = (d < r_end) and (d <= today))
+      Period { total: 0, name: "$year", buckets: _call216, days: _ca217 }
+
+## A round axis top above `max` minutes, in steps a parent reads at a glance.
+def axis_top max:u32 -> u32
+  ([20, 30, 60, 90, 120, 180, 240, 360, 480, 600, 900, 1200, 1800, 2400, 3600, 6000, 9000, 12000, 18000].find (fn (t) = t >= max)) ?? max
+
+def HistoryView -> ui.El
+  ctx = ctx
+  mut _opt218: Option[Array[api.KidHistory]] = None
+  kids = leptos.RwSignal.new _opt218
+  kid = leptos.RwSignal.new 0
+  span = leptos.RwSignal.new Span.Week
+  offset = leptos.RwSignal.new 0
+  _sp224 = fn ()
+    _mv223 = do
+      _ms219 = api.history 800
+      mut _mf220 = false
+      mut _mres221: Option[ui.El] = None
+      if not _mf220
+        if (_ms219.is_ok)
+          mut h = (_ms219.unwrap)
+          _mf220 = true
+          _mres221 = Some (kids.set (Some h))
+      if not _mf220
+        match _ms219
+          Err(_vp222) ->
+            if (_vp222 == ApiError.Unauthorized)
+              _mf220 = true
+              _mres221 = Some (ctx.set_auth Auth.SignedOut)
+          _ -> ()
+      if not _mf220
+        match _ms219
+          Err(e) ->
+            _mf220 = true
+            _mres221 = Some (ctx.say "$e" false)
+          _ -> ()
+      _mres221.unwrap
+    _mv223
+  spawn _sp224
+  _mv242 = do
+    _ms225 = kids.get
+    mut _mf226 = false
+    mut _mres227 = None
+    if not _mf226
+      if (_ms225.is_none)
+        _mf226 = true
+        _mres227 = Some ((ui.Label text="Loading\u{2026}").into_any)
+    if not _mf226
+      if (_ms225.is_some)
+        mut k = (_ms225.unwrap)
+        if (k.is_empty)
+          _mf226 = true
+          _mres227 = Some ((ui.Label text="No kids yet.").into_any)
+    if not _mf226
+      if (_ms225.is_some)
+        mut k = (_ms225.unwrap)
+        _mf226 = true
+        _names228: Array[String] = k.map (fn (k) = k.name)
+        _tmp231 = fn ()
+          _call230 = _names228.enumerate.map fn (_cp0)
+            mut i = _cp0.0
+            mut n = _cp0.1
+            _on_click229 = fn (_)
+              kid.set i
+            ui.Button text="$n" action="button:click"
+          ui.Column children=[_call230]
+        _call233 = _names228.enumerate.map fn (_cp0)
+          mut i = _cp0.0
+          mut n = _cp0.1
+          _on_click232 = fn (_)
+            kid.set i
+          ui.Button text="$n" action="button:click"
+        _lv234 = if ((_names228.length > 1)) == true then Some (ui.Column children=[_call233]) else None
+        _call236 = Span.ALL.map fn (s)
+          _on_click235 = fn (_)
+            span.set s
+            offset.set 0
+            ()
+          ui.Button text="${s.label}" action="button:click"
+        _blk241 = do
+          k = kids.get ?? ""
+          _ss237 = k.length
+          _ss238 = 1
+          _mn239 = kid.get
+          _mn240 = if (_ss237 > _ss238) == true then (_ss237 - _ss238) else 0
+          (k.get (if (_mn239 < _mn240) == true then _mn239 else _mn240)).map (fn (kid) = HistoryPanel kid=kid span=span.get offset=offset span_signal=span)
+        _mres227 = Some ((ui.Column children=[ui.Column children=[ui.Label text="$_lv234", ui.Column children=[_call236]], ui.Label text="$_blk241"]).into_any)
+    _mres227.unwrap
+  ui.Column children=[ui.Row children=[ui.Label text="History" size=22 bold=true], _mv242]
+
+def HistoryPanel kid:api.KidHistory span:Span offset:RwSignal[i32] span_signal:RwSignal[Span] -> ui.El
+  today = (kid.days.last.map (fn (d) = d.day)) ?? ""
+  first_day = ((kid.days.find (fn (d) = d.minutes > 0)).map (fn (d) = d.day)) ?? today
+  by_day: Dict[_, _] = kid.days.map (fn (d) = (d.day, d))
+  mut _opt243: Option[i64] = None
+  hovered = leptos.RwSignal.new _opt243
+  fn ()
+    off = offset.get
+    p = period span off today by_day
+    prev = period span (off - 1) today by_day
+    (total, prev_total) = (p.total, prev.total)
+    _mx244 = p.days.length
+    _mx245 = 1
+    counted = trunc_u32 (if (_mx244 > _mx245) == true then _mx244 else _mx245)
+    average = total / counted
+    busiest = (p.buckets.filter (fn (b:Bucket) = (b.minutes ?? 0) > 0)).max_by_key (fn (b) = b.minutes)
+    can_go_back = (p.days.first.is_some_and (fn (d:NaiveDate) = d > first_day)) or p.days.is_empty
+    top = axis_top ((p.buckets.filter_map (fn (b:Bucket) = b.minutes)).max ?? 0)
+    change = if ((prev_total > 0)) == true then Some (((((trunc_i64 total) as f64) - ((trunc_i64 prev_total) as f64)) / ((trunc_i64 prev_total) as f64)) * 100.0) else None
+    _ifv246 = do
+      if span == Span.Day
+        busiest.map_or "\u{2014}" (fn (b) = b.title)
+      else
+        fmt_minutes average
+    _mv247 = do
+      match span
+        Span.Year -> "Busiest month"
+        Span.Day -> "Hours used"
+        _ -> "Busiest day"
+    _mv249 = do
+      match span
+        Span.Day -> "${(p.buckets.filter (fn (b:Bucket) = (b.minutes ?? 0) > 0)).length}"
+        Span.Year ->
+          busiest.map_or "\u{2014}" fn (b)
+            _ts248 = (b.title.split " ").next ?? []
+            "$_ts248"
+        _ -> busiest.map_or "\u{2014}" (fn (b) = b.title)
+    _call251 = change.map_or "\u{2014}" fn (c)
+      _fmt250 = if (c > 0.0) == true then "+" else ""
+      "$_fmt250${_ben_fmt_float c 0}%"
+    _mv255 = do
+      _ms252 = (span, off)
+      mut _mf253 = false
+      mut _mres254: Option[String] = None
+      if not _mf253
+        if ((_ms252.0 == Span.Day) and (_ms252.1 == 0))
+          _mf253 = true
+          _mres254 = Some ("yesterday")
+      if not _mf253
+        if ((_ms252.1 == 0))
+          _mf253 = true
+          _mres254 = Some ("last ${span.noun}")
+      if not _mf253
+        _mf253 = true
+        _mres254 = Some ("the ${span.noun} before")
+      _mres254.unwrap
+    tiles = [("Total", fmt_minutes total, None), (if (span == Span.Day) == true then "Busiest hour" else "Daily average", _ifv246, None), (_mv247, _mv249, None), ("vs previous", _call251, Some "${fmt_minutes prev_total} $_mv255")]
+    _call257 = p.buckets.map fn (b:Bucket)
+      _fmt256 = b.minutes.map_or "\u{2014}" fmt_minutes
+      "${b.title} \u{00b7} $_fmt256"
+    details: Array[String] = _call257
+    _tmp259 = fn ()
+      _opt258 = hovered.get.and_then (fn (i) = details.get i)
+      _opt258 ?? "Tap a bar for details"
+    hint_text = _tmp259
+    _tmp260 = fn (i:Option[i64])
+      if hovered.get_untracked != i
+        hovered.set i
+        ()
+      else
+        ()
+    dense = p.buckets.length > 14
+    _on_click261 = fn (_)
+      hovered.set None
+      offset.update fn (inout o)
+        o -= 1
+      ()
+    _on_click262 = fn (_)
+      hovered.set None
+      offset.update fn (inout o)
+        o += 1
+      ()
+    _call263 = tiles.map fn (_cp0)
+      mut label = _cp0.0
+      mut value = _cp0.1
+      mut sub = _cp0.2
+      ui.Column children=[ui.Label text="$label", ui.Label text="$value", ui.Column children=(sub.map (fn (s) = ui.Label text="$s"))]
+    _tmp269 = fn ()
+      first = add_months ((today.with_day 1) ?? today) off
+      blanks = trunc_i64 first.weekday.num_days_from_sunday
+      _mx264 = (p.buckets.filter_map (fn (b:Bucket) = b.minutes)).max ?? 0
+      _mx265 = 1
+      most = if (_mx264 > _mx265) == true then _mx264 else _mx265
+      _call268 = p.buckets.enumerate.map fn (_cp0)
+        mut i = _cp0.0
+        mut b = _cp0.1
+        day = first + (datetime.Duration.days (trunc_i64 i))
+        back = trunc_i32 (day - today).num_days
+        level = b.minutes.map_or 0 (fn (m) = if (m == 0) == true then 0 else (1 + (trunc_i64 ((m * 4) / (most + 1)))))
+        _fmt266 = b.minutes.map_or "not yet" fmt_minutes
+        label = "${b.title}: $_fmt266"
+        _on_click267 = fn (_)
+          offset.set back
+          span_signal.set Span.Day
+          ()
+        ui.Button text="" enabled=(not b.minutes.is_none) action="button:click"
+      ui.Column children=[ui.Column children=[(["S", "M", "T", "W", "T", "F", "S"].map (fn (d) = ui.Label text="$d")), (0..blanks).map (fn (_) = ui.Label text=""), _call268], ui.Label text="Tap a day to see its sessions"]
+    _blk275 = do
+      first = add_months ((today.with_day 1) ?? today) off
+      blanks = trunc_i64 first.weekday.num_days_from_sunday
+      _mx270 = (p.buckets.filter_map (fn (b:Bucket) = b.minutes)).max ?? 0
+      _mx271 = 1
+      most = if (_mx270 > _mx271) == true then _mx270 else _mx271
+      _call274 = p.buckets.enumerate.map fn (_cp0)
+        mut i = _cp0.0
+        mut b = _cp0.1
+        day = first + (datetime.Duration.days (trunc_i64 i))
+        back = trunc_i32 (day - today).num_days
+        level = b.minutes.map_or 0 (fn (m) = if (m == 0) == true then 0 else (1 + (trunc_i64 ((m * 4) / (most + 1)))))
+        _fmt272 = b.minutes.map_or "not yet" fmt_minutes
+        label = "${b.title}: $_fmt272"
+        _on_click273 = fn (_)
+          offset.set back
+          span_signal.set Span.Day
+          ()
+        ui.Button text="" enabled=(not b.minutes.is_none) action="button:click"
+      ui.Column children=[ui.Column children=[(["S", "M", "T", "W", "T", "F", "S"].map (fn (d) = ui.Label text="$d")), (0..blanks).map (fn (_) = ui.Label text=""), _call274], ui.Label text="Tap a day to see its sessions"]
+    _lv276 = if ((span == Span.Month)) == true then Some _blk275 else None
+    _tmp293 = fn ()
+      _on_pointerleave277 = fn (_)
+        _ca278 = do
+          mut i: Option[i64] = None
+          if hovered.get_untracked != i
+            hovered.set i
+            ()
+          else
+            ()
+        _ca278
+      _call292 = p.buckets.enumerate.map fn (_cp0)
+        mut i = _cp0.0
+        mut b = _cp0.1
+        _call286 = b.minutes.map_or 0 fn (m)
+          if m == 0
+            0
+          else
+            _mx282 = 1
+            _mx283 = (m * 100) / (if (top > _mx282) == true then top else _mx282)
+            _mx284 = 2
+            _tv285 = if (_mx283 > _mx284) == true then _mx283 else _mx284
+            _tv285
+        pct = _call286
+        _fmt287 = b.minutes.map_or "not yet" fmt_minutes
+        label = "${b.title}: $_fmt287"
+        _on_pointerenter288 = fn (_)
+          _ca289 = do
+            mut i: Option[i64] = Some i
+            if hovered.get_untracked != i
+              hovered.set i
+              ()
+            else
+              ()
+          _ca289
+        _on_click290 = fn (_)
+          _ca291 = do
+            mut i: Option[i64] = Some i
+            if hovered.get_untracked != i
+              hovered.set i
+              ()
+            else
+              ()
+          _ca291
+        ui.Button text="col" action="button:pointerenter"
+      ui.Column children=[ui.Column children=[ui.Column children=[ui.Label text=(), ui.Label text=(), ui.Label text=()], ui.Row action="div:pointerleave" children=[_call292], ui.Column children=[p.buckets.map (fn (b:Bucket) = ui.Label text=b.axis)]], ui.Label text="$hint_text"]
+    _on_pointerleave294 = fn (_)
+      _ca295 = do
+        mut i: Option[i64] = None
+        if hovered.get_untracked != i
+          hovered.set i
+          ()
+        else
+          ()
+      _ca295
+    _call309 = p.buckets.enumerate.map fn (_cp0)
+      mut i = _cp0.0
+      mut b = _cp0.1
+      _call303 = b.minutes.map_or 0 fn (m)
+        if m == 0
+          0
+        else
+          _mx299 = 1
+          _mx300 = (m * 100) / (if (top > _mx299) == true then top else _mx299)
+          _mx301 = 2
+          _tv302 = if (_mx300 > _mx301) == true then _mx300 else _mx301
+          _tv302
+      pct = _call303
+      _fmt304 = b.minutes.map_or "not yet" fmt_minutes
+      label = "${b.title}: $_fmt304"
+      _on_pointerenter305 = fn (_)
+        _ca306 = do
+          mut i: Option[i64] = Some i
+          if hovered.get_untracked != i
+            hovered.set i
+            ()
+          else
+            ()
+        _ca306
+      _on_click307 = fn (_)
+        _ca308 = do
+          mut i: Option[i64] = Some i
+          if hovered.get_untracked != i
+            hovered.set i
+            ()
+          else
+            ()
+        _ca308
+      ui.Button text="col" action="button:pointerenter"
+    _tmp310 = fn ()
+      sessions = ((by_day.get (today + (datetime.Duration.days (trunc_i64 off)))).map (fn (d) = d.sessions)) ?? ""
+      ui.Column children=[ui.Label text="Sessions" size=15 bold=true, if (sessions.is_empty) == true then (ui.Label text="No sessions recorded for this day.").into_any else (ui.Column children=[sessions.map (fn (s) = ui.Column children=[ui.Label text="${local_time s.started_at} \u{2013} ${local_time s.ended_at}", ui.Label text=(fmt_minutes s.minutes), ui.Label text="${s.host}"])]).into_any]
+    _blk311 = do
+      sessions = ((by_day.get (today + (datetime.Duration.days (trunc_i64 off)))).map (fn (d) = d.sessions)) ?? ""
+      ui.Column children=[ui.Label text="Sessions" size=15 bold=true, if (sessions.is_empty) == true then (ui.Label text="No sessions recorded for this day.").into_any else (ui.Column children=[sessions.map (fn (s) = ui.Column children=[ui.Label text="${local_time s.started_at} \u{2013} ${local_time s.ended_at}", ui.Label text=(fmt_minutes s.minutes), ui.Label text="${s.host}"])]).into_any]
+    _lv312 = if ((span == Span.Day)) == true then Some _blk311 else None
+    ui.Column children=[ui.Column children=[ui.Button text="\u{2039}" enabled=(not (not can_go_back)) action="button:click", ui.Label text=p.name size=15 bold=true, ui.Button text="\u{203a}" enabled=(not (off >= 0)) action="button:click"], ui.Column children=[_call263], ui.Label text="$_lv276", ui.Column children=(if ((span != Span.Month)) == true then Some (ui.Column children=[ui.Column children=[ui.Column children=[ui.Label text=(), ui.Label text=(), ui.Label text=()], ui.Row action="div:pointerleave" children=[_call309], ui.Column children=[p.buckets.map (fn (b:Bucket) = ui.Label text=b.axis)]], ui.Label text="$hint_text"]) else None), ui.Label text="$_lv312"]
+
+def short_minutes m:u32 -> String
+  _mv316 = do
+    _ms313 = m
+    mut _mf314 = false
+    mut _mres315: Option[String] = None
+    if not _mf314
+      if (_ms313 == 0)
+        _mf314 = true
+        _mres315 = Some ("0")
+    if not _mf314
+      mut m = _ms313
+      if (m < 60)
+        _mf314 = true
+        _mres315 = Some ("${m}m")
+    if not _mf314
+      mut m = _ms313
+      if ((m % 60) == 0)
+        _mf314 = true
+        _mres315 = Some ("${m / 60}h")
+    if not _mf314
+      mut m = _ms313
+      _mf314 = true
+      _mres315 = Some ("${_ben_fmt_float (((trunc_i64 m) as f32) / 60.0) 1}h")
+    _mres315.unwrap
+  _mv316
+
+def hour_short h:i64 -> String
+  _mv320 = do
+    _ms317 = h
+    mut _mf318 = false
+    mut _mres319: Option[String] = None
+    if not _mf318
+      if (_ms317 == 0)
+        _mf318 = true
+        _mres319 = Some ("12a")
+    if not _mf318
+      if (_ms317 == 12)
+        _mf318 = true
+        _mres319 = Some ("12p")
+    if not _mf318
+      mut h = _ms317
+      if (h < 12)
+        _mf318 = true
+        _mres319 = Some ("${h}a")
+    if not _mf318
+      mut h = _ms317
+      _mf318 = true
+      _mres319 = Some ("${h - 12}p")
+    _mres319.unwrap
+  _mv320
+
+def hour_label h:i64 -> String
+  _mv324 = do
+    _ms321 = h
+    mut _mf322 = false
+    mut _mres323: Option[String] = None
+    if not _mf322
+      if (_ms321 == 0)
+        _mf322 = true
+        _mres323 = Some ("12 AM")
+    if not _mf322
+      if (_ms321 == 12)
+        _mf322 = true
+        _mres323 = Some ("12 PM")
+    if not _mf322
+      mut h = _ms321
+      if (h < 12)
+        _mf322 = true
+        _mres323 = Some ("$h AM")
+    if not _mf322
+      mut h = _ms321
+      _mf322 = true
+      _mres323 = Some ("${h - 12} PM")
+    _mres323.unwrap
+  _mv324
+
+def SchedulesView -> ui.El
+  ctx = ctx
+  _tmp325 = fn ()
+    ctx.overview.with fn (o)
+      (o.map (fn (o) = o.users)) ?? ""
+  users = _tmp325
+  new_kid = leptos.RwSignal.new ""
+  _tmp326 = fn (ev:leptos.DomEvent)
+    ev.prevent_default
+    name = new_kid.get_untracked.trim.to_lower
+    if not name.is_empty
+      new_kid.set ""
+      ctx.act "Added $name" (api.add_user name)
+      ()
+    else
+      ()
+  add = _tmp326
+  _on_submit327 = add
+  _on_input328 = fn (ev)
+    new_kid.set (event_target_value ev)
+  ui.Column children=[ui.Row children=[ui.Label text="Schedules" size=22 bold=true], ui.Column children=[ui.Column children=(users.map (fn (u) = ScheduleEditor u=u))], ui.Row action="form:submit" children=[ui.Label text="Add a kid by their Linux user name", ui.Row children=[ui.TextField text=new_kid.get placeholder="e.g. sam" action="input:input", ui.Button text="Add" primary=true]]]
+
+def time_value t:NaiveTime -> String
+  _ts329 = t.format "%H:%M"
+  "$_ts329"
+
+def ScheduleEditor u:UserOverview -> ui.El
+  ctx = ctx
+  name = u.username
+  allowances = leptos.RwSignal.new u.allowances
+  downtime = leptos.RwSignal.new u.downtime
+  dirty = leptos.RwSignal.new false
+  _blk331 = do
+    fn (_)
+      mut (name, a, d) = (name, allowances.get_untracked, downtime.get_untracked)
+      if d.any (fn (w) = w.days.is_empty)
+        ctx.say "Each downtime needs at least one day." false
+        return ()
+      dirty.set false
+      _blk330 = do
+        (api.set_allowances name a)?
+        api.set_downtime name d
+      ctx.act "Saved $name's schedule" _blk330
+      ()
+  save = _blk331
+  _call342 = WEEKDAYS.enumerate.map fn (_cp0)
+    mut i = _cp0.0
+    mut day = _cp0.1
+    _tmp332 = fn ()
+      allowances.with (fn (a) = a[i].is_some)
+    on = _tmp332
+    _tmp333 = fn ()
+      allowances.with fn (a)
+        (a[i].map (fn (m) = "$m")) ?? ""
+    minutes = _tmp333
+    _on_change334 = fn (ev)
+      checked = event_target_checked ev
+      allowances.update fn (inout a)
+        a[i] = if (checked) == true then (Some 120) else None
+      dirty.set true
+      ()
+    _ca335 = do
+      allowances.with (fn (a) = a[i].is_some)
+    _on_input336 = fn (ev)
+      _prs337 = (event_target_value ev).parse[u32]
+      _ifl338 = if (_prs337.is_some) == true then Ok (_prs337.unwrap) else Err "parse error"
+      if (_ifl338.is_ok)
+        mut m = (_ifl338.unwrap)
+        allowances.update fn (inout a)
+          _mn340 = 1440
+          a[i] = Some (if (m < _mn340) == true then m else _mn340)
+        dirty.set true
+        ()
+      else
+        ()
+    _lt341 = allowances.with (fn (a) = (a[i].map fmt_minutes) ?? "")
+    ui.Row children=[ui.Label text="$day", ui.Row children=[ui.CheckBox checked=on action="input:change", ui.Label text=(if (_ca335) == true then "Limit" else "No limit")], (if (on) == true then ui.Column children=[ui.TextField text=minutes action="input:input", ui.Label text="$_lt341"] else (ui.Column children=[]))]
+  limit_rows = _call342
+  _tmp343 = fn ()
+    downtime.with (fn (d) = d.enumerate)
+  windows = _tmp343
+  _lt344 = if (u.wifi) == true then WifiIcon.into_any else ((_ben_utf8_chars u.name).next ?? "?").to_upper.into_any
+  _lv345 = if (u.wifi) == true then Some (ui.Label text="Wi-Fi" bold=true) else None
+  _blk347 = do
+    username = name
+    fn (ev)
+      mut (username, shown) = (username, event_target_value ev)
+      ctx.act "Renamed to $shown" (api.set_name username shown)
+      ()
+  _on_change346 = _blk347
+  _lv348 = if (u.wifi) == true then Some (ui.Label text="Minutes of Wi-Fi a day. When they run out the Wi-Fi turns off until you add time or the next day starts.") else None
+  _on_click349 = fn (_)
+    downtime.update fn (inout d)
+      d.push (DowntimeWindow { days: [Weekday.Sun, Weekday.Mon, Weekday.Tue, Weekday.Wed, Weekday.Thu], start: (datetime.NaiveTime.from_hms_opt 21 0 0).unwrap, r_end: (datetime.NaiveTime.from_hms_opt 7 0 0).unwrap })
+    dirty.set true
+    ()
+  _on_click350 = save
+  ui.Column children=[ui.Column children=[ui.Label text="$_lt344", ui.Label text="$_lv345", ui.TextField text=u.name action="input:change"], ui.Label text="Daily limit" size=15 bold=true, ui.Label text="$_lv348", ui.Column children=[ui.Label text="$limit_rows"], ui.Label text="Downtime" size=15 bold=true, ui.Label text=(if (u.wifi) == true then "The Wi-Fi is off during these times. A window that ends earlier than it starts runs overnight." else "Can't sign in during these times. A window that ends earlier than it starts runs overnight."), ui.Column children=[ui.Column children=(windows.map (fn (item) = DowntimeRow index=item.0 w=item.1 downtime=downtime dirty=dirty))], ui.Button text="+ Add downtime" action="button:click", ui.Row children=[ui.Button text="Save" primary=true enabled=(not (not dirty.get)) action="button:click"]]
+
+def DowntimeRow index:i64 w:DowntimeWindow downtime:RwSignal[Array[DowntimeWindow]] dirty:RwSignal[bool] -> ui.El
+  _tmp353 = fn (f:fn (inout DowntimeWindow) -> ())
+    downtime.update fn (inout d)
+      if let Some(_ifb352) = d.get_mut index
+        mut w = _ifb352
+        f w
+    dirty.set true
+    ()
+  _call359 = WEEKDAYS.map fn (day)
+    on = w.days.contains day
+    _on_click354 = fn (_)
+      _tmp356 = fn (w_in)
+        mut w = w_in
+        if let Some(_ifb355) = w.days.position (fn (d) = d == day)
+          p = _ifb355
+          w.days.remove p
+          ()
+        else
+          w.days.push day
+          w.days.sort_by_key (fn (d) = d.num_days_from_monday)
+          ()
+      _ca358 = do
+        mut f: fn (inout DowntimeWindow) -> () = _tmp356
+        downtime.update fn (inout d)
+          if let Some(_ifb357) = d.get_mut index
+            mut w = _ifb357
+            f w
+        dirty.set true
+        ()
+      _ca358
+    ui.Button text=((_ben_utf8_chars "$day").next ?? "?") action="button:click"
+  day_chips = _call359
+  _on_change360 = fn (ev)
+    _ca361 = do
+      mut ev: leptos.DomEvent = ev
+      (datetime.NaiveTime.parse_from_str (event_target_value ev) "%H:%M").ok
+    _ifl362 = _ca361
+    if (_ifl362.is_some)
+      mut t = (_ifl362.unwrap)
+      _tmp363 = fn (w_in)
+        mut w = w_in
+        w.start = t
+      _ca365 = do
+        mut f: fn (inout DowntimeWindow) -> () = _tmp363
+        downtime.update fn (inout d)
+          if let Some(_ifb364) = d.get_mut index
+            mut w = _ifb364
+            f w
+        dirty.set true
+        ()
+      _ca365
+    else
+      ()
+  _on_change366 = fn (ev)
+    _ca367 = do
+      mut ev: leptos.DomEvent = ev
+      (datetime.NaiveTime.parse_from_str (event_target_value ev) "%H:%M").ok
+    _ifl368 = _ca367
+    if (_ifl368.is_some)
+      mut t = (_ifl368.unwrap)
+      _tmp369 = fn (w_in)
+        mut w = w_in
+        w.r_end = t
+      _ca371 = do
+        mut f: fn (inout DowntimeWindow) -> () = _tmp369
+        downtime.update fn (inout d)
+          if let Some(_ifb370) = d.get_mut index
+            mut w = _ifb370
+            f w
+        dirty.set true
+        ()
+      _ca371
+    else
+      ()
+  _on_click372 = fn (_)
+    downtime.update fn (inout d)
+      if index < d.length
+        d.remove index
+    dirty.set true
+    ()
+  ui.Column children=[ui.Column children=[ui.Label text="$day_chips"], ui.Column children=[ui.TextField text=(time_value w.start) action="input:change", ui.Label text="to", ui.TextField text=(time_value w.r_end) action="input:change", ui.Button text="✕" action="button:click"]]
+
+## One local account on a computer, with who it counts as.
+def AccountRowView host:String a:api.AccountRow -> ui.El
+  ctx = ctx
+  _tmp374 = fn ()
+    ctx.overview.with fn (o)
+      _call373 = o.map fn (o)
+        o.users.filter (fn (u) = not u.wifi)
+      _call373 ?? ""
+  if a.admin
+    return (ui.Column children=[ui.Label text="${a.name}", ui.Label text="Administrator · never limited"]).into_any
+  current = a.kid ?? ""
+  account = a.name
+  _tmp376 = fn (ev:leptos.DomEvent)
+    value = event_target_value ev
+    mut (host, account) = (host, account)
+    kid = if ((not value.is_empty)) == true then Some value else None
+    _mv375 = do
+      match kid
+        Some(k) -> "$account now uses ${kid_name ctx k}'s time"
+        None -> "$account is not limited"
+    done = _mv375
+    ctx.act done (api.set_account host account kid)
+    ()
+  change = _tmp376
+  _lt377 = a.name
+  _lt378 = if (a.new) == true then Some (ui.Label text="New" bold=true) else None
+  _on_change379 = change
+  (ui.Column children=[ui.Label text=("$_lt377" + "$_lt378"), ui.ComboBox action="select:change"]).into_any
+
+def MachinesView -> ui.El
+  ctx = ctx
+  _tmp380 = fn ()
+    ctx.overview.with fn (o)
+      (o.map (fn (o) = o.clients)) ?? ""
+  clients = _tmp380
+  hostname = leptos.RwSignal.new ""
+  mut _opt381: Option[api.NewClientToken] = None
+  issued = leptos.RwSignal.new _opt381
+  _tmp388 = fn (ev:leptos.DomEvent)
+    ev.prevent_default
+    host = hostname.get_untracked.trim
+    if host.is_empty
+      return ()
+    _sp387 = fn ()
+      _mv386 = do
+        _ms382 = api.add_client host
+        mut _mf383 = false
+        mut _mres384: Option[ui.El] = None
+        if not _mf383
+          if (_ms382.is_ok)
+            mut t = (_ms382.unwrap)
+            _mf383 = true
+            hostname.set ""
+            issued.set (Some t)
+            ctx.refresh
+            _mres384 = Some ()
+        if not _mf383
+          match _ms382
+            Err(_vp385) ->
+              if (_vp385 == ApiError.Unauthorized)
+                _mf383 = true
+                _mres384 = Some (ctx.set_auth Auth.SignedOut)
+            _ -> ()
+        if not _mf383
+          match _ms382
+            Err(e) ->
+              _mf383 = true
+              _mres384 = Some (ctx.say "$e" false)
+            _ -> ()
+        _mres384.unwrap
+      _mv386
+    spawn _sp387
+    ()
+  add = _tmp388
+  _ca389 = do
+    ctx.overview.with fn (o)
+      (o.map (fn (o) = o.clients)) ?? ""
+  _forfn394 = fn (c)
+    _blk393 = do
+      host = c.hostname
+      accounts = c.accounts
+      host_for_accounts = c.hostname
+      _opt390 = c.last_seen.map (fn (t) = "Last check-in ${local_date_time t}")
+      _lv391 = _opt390 ?? "Never checked in"
+      _on_click392 = fn (_)
+        if confirm_action "Remove $host? It will stop getting schedules until you add it again."
+          ctx.act "Removed $host" (api.remove_client host)
+          ()
+        else
+          ()
+      ui.Column children=[ui.Row children=[ui.Column children=[ui.Label text="${c.hostname}" bold=true, ui.Column children=[ui.Label text="$_lv391"]], ui.Button text="Remove" action="button:click"], ui.Column children=[accounts.map (fn (a) = AccountRowView host=host_for_accounts a=a)]]
+    _blk393
+  _on_submit395 = add
+  _on_input396 = fn (ev)
+    hostname.set (event_target_value ev)
+  _call401 = issued.get.map fn (t)
+    token = t.token
+    _on_click397 = fn (_)
+      _sp399 = fn ()
+        _m398 = copy_text token
+        match _m398
+          Ok(_) ->
+            ctx.say "Copied" true
+          Err(e) ->
+            ctx.say (js_error e) false
+      spawn _sp399
+      ()
+    _on_click400 = fn (_)
+      issued.set None
+    ui.Column children=[ui.Label text="Token for ${t.hostname}" size=15 bold=true, ui.Label text="Shown only once. Put it in a file on that computer and point services.screentime.client.tokenFile at it.", ui.Label text="${t.token}" mono=true, ui.Row children=[ui.Button text="Copy" action="button:click", ui.Button text="Done" action="button:click"]]
+  ui.Column children=[ui.Row children=[ui.Label text="Computers" size=22 bold=true], ui.Column children=[(if (not _ca389.is_empty) == true then ui.Column children=(clients.map _forfn394) else ui.Label text="No computers yet.")], ui.Row action="form:submit" children=[ui.Label text="Add a computer", ui.Row children=[ui.TextField text=hostname.get placeholder="Its hostname, e.g. kids-pc" action="input:input", ui.Button text="Add" primary=true]], ui.Label text="$_call401"]
+
+def NotificationsCard -> ui.El
+  ctx = ctx
+  support = push_support
+  enabled = leptos.RwSignal.new false
+  mut _opt402: Option[i64] = None
+  devices = leptos.RwSignal.new _opt402
+  busy = leptos.RwSignal.new false
+  _tmp405 = fn ()
+    _sp404 = fn ()
+      enabled.set (push_enabled.as_bool ?? false)
+      if let Ok(_ifb403) = api.push_info
+        info = _ifb403
+        devices.set (Some info.subscriptions)
+        ()
+      else
+        ()
+    spawn _sp404
+  _ca408 = do
+    _sp407 = fn ()
+      enabled.set (push_enabled.as_bool ?? false)
+      if let Ok(_ifb406) = api.push_info
+        info = _ifb406
+        devices.set (Some info.subscriptions)
+        ()
+      else
+        ()
+    spawn _sp407
+  _ca408
+  _tmp418 = fn (_)
+    busy.set true
+    _sp417 = fn ()
+      _blk412 = do
+        info = (api.push_info.map_err (fn (e) = e))?
+        _sub409 = ((enable_push info.public_key).map_err js_error)?
+        _opt410 = _sub409.as_string
+        _sub411 = (if (_opt410.is_some) == true then Ok (_opt410.unwrap) else Err "No subscription came back.")?
+        (api.push_subscribe _sub411 device_label).map_err (fn (e) = e)
+      result = _blk412
+      mut _mf413 = false
+      if not _mf413
+        if ((result.is_ok) and ((result.unwrap) == ()))
+          _mf413 = true
+          ctx.say "Notifications are on for this device" true
+      if not _mf413
+        match result
+          Err(e) ->
+            _mf413 = true
+            ctx.say e false
+          _ -> ()
+      busy.set false
+      _ca416 = do
+        _sp415 = fn ()
+          enabled.set (push_enabled.as_bool ?? false)
+          if let Ok(_ifb414) = api.push_info
+            info = _ifb414
+            devices.set (Some info.subscriptions)
+            ()
+          else
+            ()
+        spawn _sp415
+      _ca416
+      ()
+    spawn _sp417
+    ()
+  enable = _tmp418
+  _tmp425 = fn (_)
+    _sp424 = fn ()
+      _mv423 = do
+        _ms419 = api.push_test
+        mut _mf420 = false
+        mut _mres421: Option[ui.El] = None
+        if not _mf420
+          if ((_ms419.is_ok) and ((_ms419.unwrap) == 0))
+            _mf420 = true
+            _mres421 = Some (ctx.say "No devices have notifications on yet." false)
+        if not _mf420
+          if (_ms419.is_ok)
+            mut n = (_ms419.unwrap)
+            _mf420 = true
+            _fmt422 = if (n == 1) == true then "" else "s"
+            _mres421 = Some (ctx.say "Sent to $n device$_fmt422" true)
+        if not _mf420
+          match _ms419
+            Err(e) ->
+              _mf420 = true
+              _mres421 = Some (ctx.say "$e" false)
+            _ -> ()
+        _mres421.unwrap
+      _mv423
+    spawn _sp424
+    ()
+  test = _tmp425
+  _mv429 = do
+    match support
+      "install" -> (ui.Column children=[ui.Label text="On iPhone and iPad, notifications only work from the Home Screen app:", ui.Column children=[ui.Column children=[ui.Label text="Tap the Share button in Safari."], ui.Column children=[ui.Label text="Choose “Add to Home Screen”."], ui.Column children=[ui.Label text="Open Screen time from your Home Screen and come back here."]]]).into_any
+      "insecure" -> (ui.Label text="Notifications need a secure (HTTPS) connection that this device trusts. If you use your own certificate, install its ca.pem on this device first.").into_any
+      "unsupported" -> (ui.Label text="This browser can't receive web notifications. Try Chrome on Android or Safari on iPhone.").into_any
+      _ ->
+        _on_click426 = enable
+        _ifv427 = do
+          if enabled.get
+            "On for this device"
+          elif busy.get
+            "Turning on…"
+          else
+            "Turn on notifications"
+        _on_click428 = test
+        (ui.Column children=[ui.Label text=(if (enabled.get) == true then "This device gets a notification whenever someone asks for more time." else "Turn on notifications to hear about time requests on this device, and answer them from the notification."), ui.Row children=[ui.Button text=_ifv427 primary=true enabled=(not (busy.get or enabled.get)) action="button:click", ui.Button text="Send a test" action="button:click"]]).into_any
+  body = _mv429
+  _call430 = devices.get.map fn (n)
+    match n
+      0 -> "No devices are signed up yet."
+      1 -> "1 device is signed up."
+      _ -> "$n devices are signed up."
+  ui.Column children=[ui.Label text="Notifications on this device" size=15 bold=true, ui.Label text="$body", ui.Label text="$_call430"]
+
+def AccountView -> ui.El
+  ctx = ctx
+  current = leptos.RwSignal.new ""
+  new = leptos.RwSignal.new ""
+  confirm = leptos.RwSignal.new ""
+  busy = leptos.RwSignal.new false
+  mut _opt431: Option[String] = None
+  error = leptos.RwSignal.new _opt431
+  _tmp436 = fn (ev:leptos.DomEvent)
+    ev.prevent_default
+    (cur, new_pw) = (current.get_untracked, new.get_untracked)
+    if new_pw != confirm.get_untracked
+      error.set (Some "The new passwords don't match.")
+      return ()
+    if (_ben_utf8_chars new_pw).length < 7
+      error.set (Some "Use at least 7 characters.")
+      return ()
+    error.set None
+    busy.set true
+    _sp435 = fn ()
+      _m432 = api.change_password cur new_pw
+      mut _mf433 = false
+      if not _mf433
+        if ((_m432.is_ok) and ((_m432.unwrap) == ()))
+          _mf433 = true
+          for field in [current, new, confirm]
+            field.set ""
+          ctx.say "Password changed. Other devices were signed out." true
+      if not _mf433
+        match _m432
+          Err(_vp434) ->
+            if (_vp434 == ApiError.Unauthorized)
+              _mf433 = true
+              ctx.set_auth Auth.SignedOut
+          _ -> ()
+      if not _mf433
+        match _m432
+          Err(e) ->
+            _mf433 = true
+            error.set (Some "$e")
+          _ -> ()
+      busy.set false
+      ()
+    spawn _sp435
+    ()
+  change = _tmp436
+  _tmp438 = fn (id:String, label:String, autocomplete:String, value:RwSignal[String])
+    _on_input437 = fn (ev)
+      value.set (event_target_value ev)
+    ui.Column children=[ui.Label text=label, ui.TextField text=value.get action="input:input"]
+  field = _tmp438
+  _on_submit439 = change
+  _ca441 = do
+    mut id: String = "pw-current"
+    mut label: String = "Current password"
+    mut autocomplete: String = "current-password"
+    mut value: RwSignal[String] = current
+    _on_input440 = fn (ev)
+      value.set (event_target_value ev)
+    ui.Column children=[ui.Label text=label, ui.TextField text=value.get action="input:input"]
+  _ca443 = do
+    mut id: String = "pw-new"
+    mut label: String = "New password"
+    mut autocomplete: String = "new-password"
+    mut value: RwSignal[String] = new
+    _on_input442 = fn (ev)
+      value.set (event_target_value ev)
+    ui.Column children=[ui.Label text=label, ui.TextField text=value.get action="input:input"]
+  _ca445 = do
+    mut id: String = "pw-confirm"
+    mut label: String = "New password again"
+    mut autocomplete: String = "new-password"
+    mut value: RwSignal[String] = confirm
+    _on_input444 = fn (ev)
+      value.set (event_target_value ev)
+    ui.Column children=[ui.Label text=label, ui.TextField text=value.get action="input:input"]
+  _on_click446 = fn (_) = sign_out ctx
+  ui.Column children=[ui.Row children=[ui.Label text="Account" size=22 bold=true], ui.Column children=[ui.Label text="Change password" size=15 bold=true, ui.TextField text="screentime", ui.Label text="$_ca441", ui.Label text="$_ca443", ui.Label text="$_ca445", ui.Label text="At least 7 characters. It's also what you type at a computer for \u{201c}My parent is here\u{201d}. Changing it signs out every other device, and the computers take the new one within a minute.", ui.Column children=(error.get.map (fn (e) = ui.Label text="$e")), ui.Row children=[ui.Button text=(if (busy.get) == true then "Changing…" else "Change password") primary=true enabled=(not busy.get)]], NotificationsCard, ui.Column children=[ui.Label text="Sign out" size=15 bold=true, ui.Label text="Signs out this device only.", ui.Button text="Sign out" action="button:click"]]
+
+## House-wide settings: the Wi-Fi router and its scripts.
+def SettingsView -> ui.El
+  ui.Column children=[ui.Row children=[ui.Label text="Settings" size=22 bold=true], WifiSettings, RouterScripts]
+
+def sign_out ctx:Ctx -> ()
+  _sp447 = fn ()
+    api.logout
+    ctx.overview.set None
+    ctx.set_auth Auth.SignedOut
+    ()
+  spawn _sp447
+
+## The router that Wi-Fi time switches. The password is write-only: the page only learns
+## whether one is saved.
+def WifiSettings -> ui.El
+  ctx = ctx
+  _tmp448 = fn ()
+    ctx.overview.with fn (o)
+      o.and_then (fn (o) = o.wifi)
+  _ca449 = do
+    ctx.overview.with fn (o)
+      o.and_then (fn (o) = o.wifi)
+  start = _ca449
+  _opt450 = start.map (fn (w) = w.router_url)
+  url = leptos.RwSignal.new (_opt450 ?? "http://192.168.1.1")
+  _opt451 = start.map (fn (w) = w.router_user)
+  user = leptos.RwSignal.new (_opt451 ?? "admin")
+  password = leptos.RwSignal.new ""
+  enabled = leptos.RwSignal.new (start.is_some_and (fn (w) = w.enabled))
+  busy = leptos.RwSignal.new false
+  mut _opt452: Option[String] = None
+  error = leptos.RwSignal.new _opt452
+  _tmp454 = fn ()
+    _ca453 = do
+      ctx.overview.with fn (o)
+        o.and_then (fn (o) = o.wifi)
+    _ca453.is_some_and (fn (w) = w.password_set)
+  password_set = _tmp454
+  _tmp461 = fn (ev:leptos.DomEvent)
+    ev.prevent_default
+    _ca455 = do
+      ctx.overview.with fn (o)
+        o.and_then (fn (o) = o.wifi)
+    _le456 = _ca455
+    if _le456.is_none
+      return ()
+    mut w = (_le456.unwrap)
+    pw = password.get_untracked
+    enabling = enabled.get_untracked
+    if (enabling and (not w.password_set)) and pw.is_empty
+      error.set (Some "Enter the router password first.")
+      return ()
+    if (enabling and (not w.enabled)) and (not (confirm_wifi_off ctx true))
+      return ()
+    error.set None
+    busy.set true
+    _sp460 = fn ()
+      _pw457 = if ((not pw.is_empty)) == true then Some pw else None
+      result = api.set_wifi (Some enabling) (Some url.get_untracked) (Some user.get_untracked) _pw457
+      mut _mf458 = false
+      if not _mf458
+        if ((result.is_ok) and ((result.unwrap) == ()))
+          _mf458 = true
+          password.set ""
+          ctx.say "Wi-Fi settings saved" true
+          ctx.refresh
+      if not _mf458
+        match result
+          Err(_vp459) ->
+            if (_vp459 == ApiError.Unauthorized)
+              _mf458 = true
+              ctx.set_auth Auth.SignedOut
+          _ -> ()
+      if not _mf458
+        match result
+          Err(e) ->
+            _mf458 = true
+            error.set (Some "$e")
+          _ -> ()
+      busy.set false
+      ()
+    spawn _sp460
+    ()
+  save = _tmp461
+  _tmp462 = fn (_)
+    if confirm_action "Forget the router password? Wi-Fi time stops switching the Wi-Fi."
+      enabled.set false
+      ctx.act "Router password forgotten" (api.set_wifi (Some false) None None (Some ""))
+      ()
+    else
+      ()
+  forget = _tmp462
+  _on_submit463 = save
+  _on_input464 = fn (ev)
+    url.set (event_target_value ev)
+  _on_input465 = fn (ev)
+    user.set (event_target_value ev)
+  _on_input466 = fn (ev)
+    password.set (event_target_value ev)
+  _ca468 = do
+    _ca467 = do
+      ctx.overview.with fn (o)
+        o.and_then (fn (o) = o.wifi)
+    _ca467.is_some_and (fn (w) = w.password_set)
+  _ca470 = do
+    _ca469 = do
+      ctx.overview.with fn (o)
+        o.and_then (fn (o) = o.wifi)
+    _ca469.is_some_and (fn (w) = w.password_set)
+  _on_change471 = fn (ev)
+    enabled.set (event_target_checked ev)
+  _on_click472 = forget
+  ui.Column children=[ui.Label text="Wi-Fi router" size=15 bold=true, ui.Label text="Wi-Fi has a schedule and time like a kid (see Today, Schedules and History). With this on, the server turns the router's 2.4 GHz and 5 GHz Wi-Fi off when Wi-Fi is out of time, in downtime or locked, and back on when it's allowed. Netgear Nighthawk RS200.", ui.Label text="Router address", ui.TextField text=url.get action="input:input", ui.Label text="Router username", ui.TextField text=user.get action="input:input", ui.Label text="Router password", ui.TextField text=password.get placeholder=(if (_ca468) == true then "Saved (leave blank to keep it)" else "Not set") action="input:input", ui.Label text=(if (_ca470) == true then "A router password is saved on the server." else "No router password saved yet."), ui.Row children=[ui.CheckBox checked=enabled.get action="input:change", ui.Label text="Switch the Wi-Fi by its schedule and time"], ui.Column children=(error.get.map (fn (e) = ui.Label text="$e")), ui.Row children=[ui.Button text=(if (busy.get) == true then "Saving…" else "Save") primary=true enabled=(not busy.get), (if (password_set) == true then ui.Button text="Forget password" action="button:click" else (ui.Column children=[]))]]
+
+## The JavaScript that switches the router, editable and testable here.
+def RouterScripts -> ui.El
+  ctx = ctx
+  KINDS: Array[(String, String, String)] = [("status", "Check", "Returns true when the Wi-Fi is on, false when it's off, null if unsure. Run when the server starts, so it doesn't re-apply a setting that's already there."), ("on", "Turn on", "Runs when Wi-Fi is allowed again. Throw an error to fail; its message shows on the Wi-Fi card."), ("off", "Turn off", "Runs when Wi-Fi is out of time, in downtime or locked.")]
+  mut _opt473: Option[api.Scripts] = None
+  scripts = leptos.RwSignal.new _opt473
+  which = leptos.RwSignal.new 0
+  edits = leptos.RwSignal.new ["", "", ""]
+  busy = leptos.RwSignal.new false
+  mut _opt474: Option[api.ScriptOutcome] = None
+  result = leptos.RwSignal.new _opt474
+  _sp480 = fn ()
+    _mv479 = do
+      _ms475 = api.wifi_scripts
+      mut _mf476 = false
+      mut _mres477: Option[ui.El] = None
+      if not _mf476
+        if (_ms475.is_ok)
+          mut s = (_ms475.unwrap)
+          _mf476 = true
+          edits.set [s.status, s.on, s.off]
+          scripts.set (Some s)
+          _mres477 = Some ()
+      if not _mf476
+        match _ms475
+          Err(_vp478) ->
+            if (_vp478 == ApiError.Unauthorized)
+              _mf476 = true
+              _mres477 = Some (ctx.set_auth Auth.SignedOut)
+          _ -> ()
+      if not _mf476
+        match _ms475
+          Err(e) ->
+            _mf476 = true
+            _mres477 = Some (ctx.say "$e" false)
+          _ -> ()
+      _mres477.unwrap
+    _mv479
+  spawn _sp480
+  _tmp481 = fn (i:i64)
+    scripts.with fn (s)
+      (s.map (fn (s) = [s.status, s.on, s.off][i])) ?? ""
+  _tmp482 = fn (i:i64)
+    scripts.with fn (s)
+      (s.map (fn (s) = [s.default_status, s.default_on, s.default_off][i])) ?? ui.El.default_val
+  _tmp484 = fn ()
+    edits.with fn (e)
+      _ca483 = do
+        mut i: i64 = which.get
+        scripts.with fn (s)
+          (s.map (fn (s) = [s.status, s.on, s.off][i])) ?? ""
+      e[which.get] != _ca483
+  _tmp499 = fn (_)
+    i = which.get_untracked
+    code = edits.with_untracked (fn (e) = e[i])
+    _ca485 = do
+      mut i: i64 = i
+      scripts.with fn (s)
+        (s.map (fn (s) = [s.default_status, s.default_on, s.default_off][i])) ?? ui.El.default_val
+    _code486 = if (code.trim == _ca485.trim) == true then "" else code
+    busy.set true
+    _sp498 = fn ()
+      _m487 = api.save_script KINDS[i].0 _code486
+      mut _mf488 = false
+      if not _mf488
+        if ((_m487.is_ok) and ((_m487.unwrap) == ()))
+          _mf488 = true
+          scripts.update fn (inout s)
+            if let Some(_ifb493) = s
+              mut s = _ifb493
+              _ifv496 = do
+                if _code486.is_empty
+                  _ca495 = do
+                    mut i: i64 = i
+                    scripts.with fn (s)
+                      (s.map (fn (s) = [s.default_status, s.default_on, s.default_off][i])) ?? ""
+                  _ca495
+                else
+                  _code486
+              text = _ifv496
+              match i
+                0 ->
+                  s.status = text
+                1 ->
+                  s.on = text
+                _ ->
+                  s.off = text
+          ctx.say "Script saved" true
+          ctx.refresh
+      if not _mf488
+        match _m487
+          Err(_vp497) ->
+            if (_vp497 == ApiError.Unauthorized)
+              _mf488 = true
+              ctx.set_auth Auth.SignedOut
+          _ -> ()
+      if not _mf488
+        match _m487
+          Err(e) ->
+            _mf488 = true
+            ctx.say "$e" false
+          _ -> ()
+      busy.set false
+      ()
+    spawn _sp498
+    ()
+  save = _tmp499
+  _tmp502 = fn (_)
+    i = which.get_untracked
+    edits.update fn (inout e)
+      _ca501 = do
+        mut i: i64 = i
+        scripts.with fn (s)
+          (s.map (fn (s) = [s.default_status, s.default_on, s.default_off][i])) ?? ui.El.default_val
+      e[i] = _ca501
+    ()
+  reset = _tmp502
+  _tmp507 = fn (_)
+    i = which.get_untracked
+    (kind, label, _) = KINDS[i]
+    if (kind != "status") and (not (confirm_action "$label: this runs the script now and changes the real Wi-Fi. Go ahead?"))
+      return ()
+    code = edits.with_untracked (fn (e) = e[i])
+    busy.set true
+    result.set None
+    _sp506 = fn ()
+      _m503 = api.test_script kind code
+      mut _mf504 = false
+      if not _mf504
+        if (_m503.is_ok)
+          mut o = (_m503.unwrap)
+          _mf504 = true
+          result.set (Some o)
+          ctx.refresh
+      if not _mf504
+        match _m503
+          Err(_vp505) ->
+            if (_vp505 == ApiError.Unauthorized)
+              _mf504 = true
+              ctx.set_auth Auth.SignedOut
+          _ -> ()
+      if not _mf504
+        match _m503
+          Err(e) ->
+            _mf504 = true
+            ctx.say "$e" false
+          _ -> ()
+      busy.set false
+      ()
+    spawn _sp506
+    ()
+  test = _tmp507
+  _call509 = KINDS.enumerate.map fn (_cp0)
+    mut i = _cp0.0
+    mut label = (_cp0.1).1
+    _on_click508 = fn (_)
+      which.set i
+      result.set None
+      ()
+    ui.Button text="$label" action="button:click"
+  _on_input510 = fn (ev)
+    v = event_target_value ev
+    edits.update fn (inout e)
+      e[which.get_untracked] = v
+    ()
+  _on_click511 = save
+  mut _sc514 = busy.get
+  if not _sc514
+    _ca513 = do
+      edits.with fn (e)
+        _ca512 = do
+          mut i: i64 = which.get
+          scripts.with fn (s)
+            (s.map (fn (s) = [s.status, s.on, s.off][i])) ?? ""
+        e[which.get] != _ca512
+    _sc514 = (not _ca513)
+  _on_click515 = test
+  _on_click516 = reset
+  _call518 = edits.with fn (e)
+    _ca517 = do
+      mut i: i64 = which.get
+      scripts.with fn (s)
+        (s.map (fn (s) = [s.default_status, s.default_on, s.default_off][i])) ?? ui.El.default_val
+    e[which.get] == _ca517
+  _call529 = result.get.map fn (o)
+    _ifv524 = do
+      if o.ok
+        _mv522 = do
+          _ms519 = o.value
+          mut _mf520 = false
+          mut _mres521: Option[String] = None
+          if not _mf520
+            if (_ms519.is_null)
+              _mf520 = true
+              _mres521 = Some ("Done")
+          if not _mf520
+            mut v = _ms519
+            _mf520 = true
+            _mres521 = Some ("Done: returned $v")
+          _mres521.unwrap
+        _mv522
+      else
+        _fmt523 = o.message ?? ""
+        "Failed: $_fmt523"
+    head = _ifv524
+    _tmp526 = fn ()
+      _lt525 = o.logs.join "\n"
+      ui.Label text="$_lt525" mono=true
+    _lt527 = o.logs.join "\n"
+    _lv528 = if ((not o.logs.is_empty)) == true then Some (ui.Label text="$_lt527" mono=true) else None
+    ui.Column children=[ui.Label text=head bold=true, ui.Label text="$_lv528"]
+  ui.Column children=[ui.Label text="Router scripts" size=15 bold=true, ui.Label text=("JavaScript that switches the router. The built-in ones drive a Netgear Nighthawk RS200; change them for another router. They get " + ", " + " and " + " from above, and " + " (cookies kept, URLs starting with / go to the router), " + ", " + ", " + " and " + ". Each run has a minute."), ui.Column children=[_call509], ui.Label text="${KINDS[which.get].2}", (if (scripts.with (fn (s) = s.is_some)) == true then ui.TextArea text=(edits.with (fn (e) = e[which.get])) action="textarea:input" else ui.Label text="Loading\u{2026}"), ui.Row children=[ui.Button text="Save" primary=true enabled=(not _sc514) action="button:click", ui.Button text=(if (busy.get) == true then "Running\u{2026}" else "Test ${KINDS[which.get].1.to_lower}") enabled=(not busy.get) action="button:click", ui.Button text="Reset to default" enabled=(not _call518) action="button:click"], ui.Label text="$_call529"]
+
+@test
+def test_every_period_is_built_quickly -> ()
+  today = (datetime.NaiveDate.from_ymd_opt 2026 11 8).unwrap
+  _call530 = (0..800).map fn (i)
+    day = today - (datetime.Duration.days i)
+    (day, api.DayHistory { day: day, minutes: trunc_u32 (i % 90), hours: [1; 24], sessions: [] })
+  by_day: Dict[_, _] = _call530
+  for span in Span.ALL
+    for offset in [-3, -1, 0]
+      p = period span offset today by_day
+      assert (not p.buckets.is_empty)
+  assert_eq (axis_top 0) 20
+
+test "every_period_is_built_quickly"
+  test_every_period_is_built_quickly
+

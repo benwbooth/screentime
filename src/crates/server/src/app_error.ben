@@ -1,0 +1,34 @@
+## Auto-ported from error.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import log
+import axum
+from axum import StatusCode
+from axum import Response
+
+@derive(Debug)
+pub enum AppError
+  NotFound
+  Unauthorized
+  TooManyAttempts
+  BadRequest(String)
+  Internal(String)
+
+pub type AppResult[T] = Result[T, AppError]
+impl[E] From[E] for AppError
+  def r_from e:E -> AppError
+    AppError.Internal e
+
+impl IntoResponse for AppError
+  def into_response self -> Response
+    match self
+      AppError.NotFound ->
+        axum.response_text "not found" StatusCode.NOT_FOUND.code
+      AppError.Unauthorized ->
+        axum.response_text "unauthorized" StatusCode.UNAUTHORIZED.code
+      AppError.TooManyAttempts ->
+        axum.response_text "too many attempts, try again later" StatusCode.TOO_MANY_REQUESTS.code
+      AppError.BadRequest(msg) ->
+        axum.response_text "" StatusCode.BAD_REQUEST.code
+      AppError.Internal(e) ->
+        log.error "internal error: $e"
+        axum.response_text "internal error" StatusCode.INTERNAL_SERVER_ERROR.code
+

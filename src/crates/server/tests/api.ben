@@ -1,0 +1,1237 @@
+## Auto-ported from api.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import string
+import json
+import fs
+import sync
+import datetime
+import sqlite
+import sqlx
+import axum
+import web_push_native
+import crypto
+import net
+import screentime_server.auth as auth
+import screentime_server.db as db
+import tower
+import screentime_server.notify
+import reqwest
+import base64ct
+import screentime_server.push
+import url
+import screentime_server.wifi
+from screentime_common import DowntimeWindow
+from screentime_common import Policy
+from screentime_common import UsageReport
+from screentime_server import AppState
+from screentime_server.config import Config
+from screentime_server import open_db
+from screentime_server import router
+from axum import Router
+from axum import Body
+from axum import Request
+from axum import StatusCode
+from datetime import Local
+from datetime import NaiveTime
+from datetime import Weekday
+from http_body_util import BodyExt
+from base64ct import Base64UrlUnpadded
+from axum import Request as AxRequest
+from base64ct import Base64
+from net import IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UnixStream, UnixListener, TcpStream, TcpListener
+
+def _ben_trim_start_matches s:String pat:String -> String
+  if pat.is_empty
+    return s
+  mut cur = s
+  while cur.starts_with pat
+    cur = cur[pat.length:]
+  cur
+type Received = Array[(Array[(String, String)], Array[u8])]
+
+struct TestServer
+  app: Router
+  state: AppState
+  _dir: fs.TempDir
+
+def server config:Config -> TestServer
+  dir = fs.TempDir.new.unwrap
+  _fmt0 = (dir.path.join "t.db").display
+  pool = (open_db "sqlite://$_fmt0").unwrap
+  mut _su1 = config
+  _su1.default_allowance_minutes = 120
+  state = AppState.new pool _su1
+  TestServer { app: router state, state: state, _dir: dir }
+
+impl TestServer
+  def call self method:String uri:String auth:Option[String] body:Option[json.Json] -> (StatusCode, Array[(String, String)], String)
+    mut req = (Request.builder.method method).uri uri
+    if let Some(_ifb2) = auth
+      a = _ifb2
+      req = if (a.starts_with "screentime_session=") == true then (req.r_header "cookie" a) else (req.r_header "authorization" "Bearer $a")
+    _mv3 = do
+      match body
+        Some(v) ->
+          req = req.r_header "content-type" "application/json"
+          Body.r_from "$v"
+        None -> Body.empty
+    _body4 = _mv3
+    resp = (self.app.oneshot (req.body _body4).unwrap).unwrap
+    status = resp.status
+    headers = resp.headers.map (fn (_cp0) = ("${_cp0.0}", _cp0.1.to_str ?? ""))
+    bytes = resp.into_body.unwrap.to_bytes
+    (status, headers, bytes)
+
+  def policy self token:String user:String -> Policy
+    (status, _, body) = self.call "GET" "/api/client/policy/$user" (Some token) None
+    assert_eq status StatusCode.OK
+    (json.try_parse body).unwrap
+
+  def admin_cookie self -> String
+    (status, headers, _) = self.call "POST" "/api/login" None (Some (Dict { "password": "correct horse" }))
+    assert_eq status StatusCode.NO_CONTENT
+    cookie = (headers.find (fn (_cp0) = _cp0.0 == "set-cookie")).unwrap.1
+    assert ((cookie.contains "HttpOnly") and (cookie.contains "SameSite=Strict"))
+    (cookie.split ";").next.unwrap
+
+
+def with_password -> Config
+  mut _su5 = Config.default
+  _su5.admin_password_hash = Some (auth.hash_password "correct horse").unwrap
+  _su5
+
+@test
+def test_client_api_needs_a_valid_token -> ()
+  s = server Config.default_val
+  assert_eq (s.call "GET" "/api/client/policy/kid" None None).0 StatusCode.UNAUTHORIZED
+  assert_eq (s.call "GET" "/api/client/policy/kid" (Some "nope") None).0 StatusCode.UNAUTHORIZED
+  token = (db.add_client s.state.db "pc1").unwrap
+  assert_eq (s.call "GET" "/api/client/policy/kid" (Some token) None).0 StatusCode.OK
+  assert_eq (s.call "GET" "/api/client/policy/..%2Fx" (Some token) None).0 StatusCode.BAD_REQUEST
+  new = (db.add_client s.state.db "pc1").unwrap
+  assert_eq (s.call "GET" "/api/client/policy/kid" (Some token) None).0 StatusCode.UNAUTHORIZED
+  assert_eq (s.call "GET" "/api/client/policy/kid" (Some new) None).0 StatusCode.OK
+
+test "client_api_needs_a_valid_token"
+  test_client_api_needs_a_valid_token
+
+@test
+def test_allowance_is_shared_across_machines -> ()
+  s = server Config.default_val
+  pc1 = (db.add_client s.state.db "pc1").unwrap
+  pc2 = (db.add_client s.state.db "pc2").unwrap
+  today = datetime.Local.now.date_naive
+  p = s.policy pc1 "kid"
+  assert_eq (p.daily_allowance_minutes, p.bonus_minutes, p.day) (Some 120, 0, today)
+  report = UsageReport { username: "kid", host: "ignored", day: today, active_minutes: 50, local_bonus_minutes: 0 }
+  (status, _, _) = s.call "POST" "/api/client/usage" (Some pc1) (Some (json.try_parse (report.to_json)).unwrap)
+  assert_eq status StatusCode.NO_CONTENT
+  assert_eq (s.policy pc1 "kid").daily_allowance_minutes (Some 120)
+  assert_eq (s.policy pc2 "kid").daily_allowance_minutes (Some 70)
+
+test "allowance_is_shared_across_machines"
+  test_allowance_is_shared_across_machines
+
+@test
+def test_earned_bonus_time_is_shared_across_machines_too -> ()
+  s = server Config.default_val
+  pc1 = (db.add_client s.state.db "pc1").unwrap
+  pc2 = (db.add_client s.state.db "pc2").unwrap
+  today = datetime.Local.now.date_naive
+  uid = (db.ensure_user s.state.db "kid" 0).unwrap
+  (db.add_bonus s.state.db uid today 30 "web").unwrap
+  report = UsageReport { username: "kid", host: "x", day: today, active_minutes: 20, local_bonus_minutes: 0 }
+  s.call "POST" "/api/client/usage" (Some pc1) (Some (json.try_parse (report.to_json)).unwrap)
+  p2 = s.policy pc2 "kid"
+  assert_eq (p2.daily_allowance_minutes.unwrap + p2.bonus_minutes) 10
+  p1 = s.policy pc1 "kid"
+  assert_eq (p1.daily_allowance_minutes.unwrap + p1.bonus_minutes) 30
+
+test "earned_bonus_time_is_shared_across_machines_too"
+  test_earned_bonus_time_is_shared_across_machines_too
+
+@test
+def test_time_a_parent_added_at_a_computer_counts_everywhere -> ()
+  mut _su6 = with_password
+  _su6.default_allowance_minutes = 0
+  s = server _su6
+  pc1 = (db.add_client s.state.db "pc1").unwrap
+  pc2 = (db.add_client s.state.db "pc2").unwrap
+  today = datetime.Local.now.date_naive
+  uid = (db.ensure_user s.state.db "kid" 0).unwrap
+  report = UsageReport { username: "kid", host: "x", day: today, active_minutes: 11, local_bonus_minutes: 15 }
+  s.call "POST" "/api/client/usage" (Some pc1) (Some (json.try_parse (report.to_json)).unwrap)
+  (db.add_bonus s.state.db uid today 45 "web").unwrap
+  _ca7 = do
+    mut p: Policy = s.policy pc1 "kid"
+    p.daily_allowance_minutes.unwrap + p.bonus_minutes
+  assert_eq _ca7 45
+  _ca8 = do
+    mut p: Policy = s.policy pc2 "kid"
+    p.daily_allowance_minutes.unwrap + p.bonus_minutes
+  assert_eq _ca8 ((45 + 15) - 11)
+  me = s.admin_cookie
+  overview: json.Json = (json.try_parse (s.call "GET" "/api/overview" (Some me) None).2).unwrap
+  kid = (overview["users"].as_array.unwrap.find (fn (u:json.Json) = u["username"] == "kid")).unwrap
+  assert_eq kid["decision"]["remaining_minutes"] 49
+
+test "time_a_parent_added_at_a_computer_counts_everywhere"
+  test_time_a_parent_added_at_a_computer_counts_everywhere
+
+@test
+def test_notification_link_grants_once -> ()
+  s = server Config.default_val
+  pc1 = (db.add_client s.state.db "pc1").unwrap
+  uid = (db.ensure_user s.state.db "kid" 120).unwrap
+  (row, token) = (db.create_request s.state.db uid "pc1" (Some 30) (Some "<b>homework</b>")).unwrap
+  (status, _, page) = s.call "GET" "/r/${row.id}/$token" None None
+  assert_eq status StatusCode.OK
+  assert ((page.contains "&lt;b&gt;homework&lt;/b&gt;") and (not (page.contains "<b>homework")))
+  assert ((page.contains "+45 min") and (page.contains "Custom minutes"))
+  assert (page.contains "href=\"/\">Open Screen time")
+  assert_eq (s.call "GET" "/r/${row.id}/wrong" None None).0 StatusCode.NOT_FOUND
+  assert_eq (s.call "POST" "/act/${row.id}/wrong/30" None None).0 StatusCode.NOT_FOUND
+  mut (status, _, body) = s.call "POST" "/act/${row.id}/$token/30" None None
+  assert_eq status StatusCode.OK
+  assert (body.contains "Added 30 minutes")
+  assert_eq (s.policy pc1 "kid").bonus_minutes 30
+  mut (_, _, body) = s.call "POST" "/act/${row.id}/$token/60" None None
+  assert (body.contains "already answered")
+  assert_eq (s.policy pc1 "kid").bonus_minutes 30
+
+test "notification_link_grants_once"
+  test_notification_link_grants_once
+
+@test
+def test_admin_login_and_settings -> ()
+  s = server with_password
+  assert_eq (s.call "GET" "/api/overview" None None).0 StatusCode.UNAUTHORIZED
+  assert_eq (s.call "GET" "/api/overview" (Some "screentime_session=forged") None).0 StatusCode.UNAUTHORIZED
+  assert_eq (s.call "POST" "/api/login" None (Some (Dict { "password": "wrong" }))).0 StatusCode.UNAUTHORIZED
+  cookie = s.admin_cookie
+  admin = Some cookie
+  assert_eq (s.call "POST" "/api/users" admin (Some (Dict { "username": "kid" }))).0 StatusCode.CREATED
+  allowances = [60, 60, 60, 60, 90, 180, "null"]
+  assert_eq (s.call "PUT" "/api/users/kid/allowances" admin (Some allowances)).0 StatusCode.NO_CONTENT
+  downtime = [DowntimeWindow { days: [Weekday.Mon, Weekday.Tue, Weekday.Wed, Weekday.Thu, Weekday.Sun], start: (datetime.NaiveTime.from_hms_opt 21 0 0).unwrap, r_end: (datetime.NaiveTime.from_hms_opt 7 0 0).unwrap }]
+  (status, _, _) = s.call "PUT" "/api/users/kid/downtime" admin (Some (json.try_parse (downtime.to_json)).unwrap)
+  assert_eq status StatusCode.NO_CONTENT
+  assert_eq (s.call "POST" "/api/users/kid/bonus" admin (Some (Dict { "minutes": 45 }))).0 StatusCode.NO_CONTENT
+  pc1 = (db.add_client s.state.db "pc1").unwrap
+  p = s.policy pc1 "kid"
+  expected = [Some 60, Some 60, Some 60, Some 60, Some 90, Some 180, None]
+  assert_eq p.daily_allowance_minutes expected[trunc_i64 datetime.Local.now.weekday.num_days_from_monday]
+  assert_eq p.bonus_minutes 45
+  assert_eq p.downtime downtime
+  mut (status, _, _) = s.call "POST" "/api/client/requests" (Some pc1) (Some (Dict { "username": "kid", "host": "x", "requested_minutes": 15, "reason": "null" }))
+  assert_eq status StatusCode.CREATED
+  (_, _, body) = s.call "GET" "/api/overview" admin None
+  overview: json.Json = (json.try_parse body).unwrap
+  pending = overview["pending_requests"][0]
+  assert_eq (pending["username"].as_str, pending["host"].as_str) (Some "kid", Some "pc1")
+  id = pending["id"].as_i64.unwrap
+  mut (status, _, _) = s.call "POST" "/api/requests/$id/resolve" admin (Some (Dict { "minutes": 0 }))
+  assert_eq status StatusCode.OK
+  assert_eq (s.call "POST" "/api/requests/$id/resolve" admin (Some (Dict { "minutes": 15 }))).0 StatusCode.CONFLICT
+  assert_eq (s.policy pc1 "kid").bonus_minutes 45
+  mut (status, _, body) = s.call "POST" "/api/clients" admin (Some (Dict { "hostname": "pc2" }))
+  assert_eq status StatusCode.OK
+  token: json.Json = (json.try_parse body).unwrap
+  assert_eq (s.policy token["token"].as_str.unwrap "kid").username "kid"
+  assert_eq (s.call "POST" "/api/logout" admin None).0 StatusCode.NO_CONTENT
+  assert_eq (s.call "GET" "/api/overview" admin None).0 StatusCode.UNAUTHORIZED
+
+test "admin_login_and_settings"
+  test_admin_login_and_settings
+
+@test
+def test_login_is_throttled -> ()
+  s = server with_password
+  for _ in 0..5
+    assert_eq (s.call "POST" "/api/login" None (Some (Dict { "password": "nope" }))).0 StatusCode.UNAUTHORIZED
+  assert_eq (s.call "POST" "/api/login" None (Some (Dict { "password": "correct horse" }))).0 StatusCode.TOO_MANY_REQUESTS
+
+test "login_is_throttled"
+  test_login_is_throttled
+
+@test
+def test_no_password_means_no_login -> ()
+  s = server Config.default_val
+  assert_eq (s.call "POST" "/api/login" None (Some (Dict { "password": "" }))).0 StatusCode.SERVICE_UNAVAILABLE
+
+test "no_password_means_no_login"
+  test_no_password_means_no_login
+
+## A stand-in ntfy server: publishing stores a message on a topic, and `/{topic}/json` returns
+## the stored messages as JSON lines and closes, which the server treats as a reconnect.
+## (topic, headers, body) for each published message.
+type Published = Array[(String, Array[(String, String)], String)]
+@derive(Default)
+struct FakeNtfy
+  topics: Mutex[Published]
+
+impl FakeNtfy
+  pub def default -> FakeNtfy
+    FakeNtfy
+      topics: Mutex.new ([])
+  pub def default_val -> FakeNtfy = FakeNtfy.default
+
+impl FakeNtfy
+  def start self -> SocketAddr
+    publish = self
+    subscribe = self
+    _call10 = axum.post fn (_cp0:axum.AxumPath[String], headers:HeaderMap, body:String)
+      mut topic = _cp0._0
+      me = publish
+      h = headers.map (fn (_cp0) = ("${_cp0.0}", _cp0.1.to_str ?? ""))
+      me.topics.with_lock (fn (_mg9) = _mg9.push (topic, h, body))
+      "{}"
+    _call16 = axum.get fn (_cp0:axum.AxumPath[String])
+      mut topic = _cp0._0
+      me = subscribe
+      _mtx11 = me.topics
+      mut topics = _mtx11.raw_lock
+      mut _held12 = true
+      defer
+        if _held12
+          _mtx11.raw_store topics
+          _mtx11.unlock
+      _call13 = topics.enumerate.filter fn (_cp0)
+        mut t = (_cp0.1).0
+        t == topic
+      _call15 = _call13.map fn (_cp0)
+        mut i = _cp0.0
+        mut body = (_cp0.1).2
+        _ts14 = Dict { "id": "m$i", "event": "message", "message": body }
+        "$_ts14" + "\n"
+      _call15.string.join ""
+    app = (Router.new.route "/{topic}" _call10).route "/{topic}/json" _call16
+    listener = (net.TcpListener.bind "127.0.0.1:0").unwrap
+    addr = listener.local_addr.unwrap
+    _sp17 = fn ()
+      _ = (axum.serve listener app).with_graceful_shutdown (())
+      ()
+    spawn _sp17
+    addr
+
+  def on self topic:String -> Array[(Array[(String, String)], String)]
+    (self.topics.get.filter (fn (_cp0) = _cp0.0 == topic)).map (fn (_cp0) = (_cp0.1, _cp0.2))
+
+  def wait_for self topic:String count:i64 -> ()
+    for _ in 0..200
+      if (self.on topic).length >= count
+        return ()
+      sync.sleep_ms 20
+    panic "timed out waiting for $count message(s) on $topic"
+
+
+@test
+def test_ntfy_buttons_answer_through_ntfy -> ()
+  ntfy = FakeNtfy.default_val
+  addr = ntfy.start
+  mut _su18 = Config.default
+  _su18.ntfy_url = Some "http://$addr/topic"
+  _su18.ntfy_token = Some "tk"
+  _su18.public_url = "https://screentime.example"
+  s = server _su18
+  _sp19 = fn ()
+    screentime_server.notify_loop.follow_replies s.state
+  spawn _sp19
+  pc1 = (db.add_client s.state.db "pc1").unwrap
+  (status, _, _) = s.call "POST" "/api/client/requests" (Some pc1) (Some (Dict { "username": "kid", "host": "pc1", "requested_minutes": 45, "reason": "finish the level" }))
+  assert_eq status StatusCode.CREATED
+  ntfy.wait_for "topic" 1
+  (headers, body) = (ntfy.on "topic")[0]
+  _tmp20 = fn (k:String)
+    ((headers.find (fn (_cp0) = _cp0.0 == k)).map (fn (_cp0) = _cp0.1)) ?? ""
+  _ca21 = do
+    mut k: String = "title"
+    ((headers.find (fn (_cp0) = _cp0.0 == k)).map (fn (_cp0) = _cp0.1)) ?? ""
+  assert_eq _ca21 "kid wants more screen time"
+  _ca22 = do
+    mut k: String = "authorization"
+    ((headers.find (fn (_cp0) = _cp0.0 == k)).map (fn (_cp0) = _cp0.1)) ?? ""
+  assert_eq _ca22 "Bearer tk"
+  assert ((body.contains "45 more minutes on pc1") and (body.contains "finish the level"))
+  _ca23 = do
+    mut k: String = "click"
+    ((headers.find (fn (_cp0) = _cp0.0 == k)).map (fn (_cp0) = _cp0.1)) ?? ""
+  assert (_ca23.starts_with "https://screentime.example/r/1/")
+  _ca24 = do
+    mut k: String = "actions"
+    ((headers.find (fn (_cp0) = _cp0.0 == k)).map (fn (_cp0) = _cp0.1)) ?? ""
+  actions = _ca24
+  buttons: Array[String] = actions.split "; "
+  assert_eq buttons.length 3
+  assert (buttons[0].starts_with "http, +45 min, http://$addr/topic-answers, method=POST, body=grant:1:")
+  assert ((buttons[0].contains "headers.Authorization=Bearer tk") and (not (actions.contains "screentime.example")))
+  real = (((buttons[0].split "body=").nth 1).unwrap.split ",").next.unwrap
+  client = reqwest.Client.new
+  ((client.post "http://$addr/topic-answers").body "grant:1:not-the-token:600").send.unwrap
+  ((client.post "http://$addr/topic-answers").body real).send.unwrap
+  ntfy.wait_for "topic" 2
+  assert_eq (s.policy pc1 "kid").bonus_minutes 45
+  (confirm_headers, _) = (ntfy.on "topic")[1]
+  assert (confirm_headers.any (fn (_cp0) = (_cp0.0 == "title") and (_cp0.1 == "Gave kid 45 more minutes")))
+  ((client.post "http://$addr/topic-answers").body real).send.unwrap
+  sync.sleep_ms 1500
+  assert_eq (s.policy pc1 "kid").bonus_minutes 45
+  assert_eq (ntfy.on "topic").length 2
+
+test "ntfy_buttons_answer_through_ntfy"
+  test_ntfy_buttons_answer_through_ntfy
+
+@test
+def test_request_sends_encrypted_web_push_with_grant_buttons -> ()
+  seen: Mutex[Received] = Mutex.new []
+  record = seen
+  _call26 = axum.post fn (headers:HeaderMap, body:Bytes)
+    h = headers.map (fn (_cp0) = ("${_cp0.0}", _cp0.1.to_str ?? ""))
+    record.with_lock (fn (_mg25) = _mg25.push (h, body.to_vec))
+    StatusCode.CREATED
+  fake = Router.new.route "/push/{id}" _call26
+  listener = (net.TcpListener.bind "127.0.0.1:0").unwrap
+  addr = listener.local_addr.unwrap
+  _sp27 = fn ()
+    _ = (axum.serve listener fake).with_graceful_shutdown (())
+    ()
+  spawn _sp27
+  mut _su28 = with_password
+  _su28.public_url = "https://screentime.example"
+  s = server _su28
+  ua_secret = web_push_native.ES256KeyPair.generate
+  auth: Array[u8] = crypto.random_bytes 32 ?? []
+  p256dh = Base64UrlUnpadded.encode_string ua_secret.public_key.sec1
+  (((((sqlx.query "INSERT INTO push_subscriptions (endpoint, p256dh, auth, created_at) VALUES (?, ?, ?, 'now')").bind "http://$addr/push/1").bind p256dh).bind (Base64UrlUnpadded.encode_string auth)).execute s.state.db).unwrap
+  pc1 = (db.add_client s.state.db "pc1").unwrap
+  (status, _, _) = s.call "POST" "/api/client/requests" (Some pc1) (Some (Dict { "username": "kid", "host": "pc1", "requested_minutes": 30, "reason": "null" }))
+  assert_eq status StatusCode.CREATED
+  for _ in 0..50
+    if not (seen.with_lock (fn (_mg29) = _mg29.is_empty))
+      break
+    sync.sleep_ms 20
+  (headers, body) = seen.get[0]
+  _tmp30 = fn (k:String)
+    ((headers.find (fn (_cp0) = _cp0.0 == k)).map (fn (_cp0) = _cp0.1)) ?? ""
+  _ca31 = do
+    mut k: String = "content-encoding"
+    ((headers.find (fn (_cp0) = _cp0.0 == k)).map (fn (_cp0) = _cp0.1)) ?? ""
+  assert_eq _ca31 "aes128gcm"
+  cookie = s.admin_cookie
+  (_, _, info) = s.call "GET" "/api/push" (Some cookie) None
+  key: json.Json = (json.try_parse info).unwrap
+  _ca32 = do
+    mut k: String = "authorization"
+    ((headers.find (fn (_cp0) = _cp0.0 == k)).map (fn (_cp0) = _cp0.1)) ?? ""
+  _fmt33 = key["public_key"].as_str.unwrap
+  assert (_ca32.contains "k=$_fmt33")
+  assert (body.length > 86)
+  reqs_res = (s.call "GET" "/api/requests" (Some cookie) None)
+  reqs_json: json.Json = (json.try_parse reqs_res.2).unwrap
+  req_id = reqs_json[0]["id"].as_i64.unwrap
+  tok: String = (((sqlx.query_scalar "SELECT action_token FROM requests WHERE id = ?").bind req_id).fetch_one_as s.state.db (fn (_row:sqlite.Row) = Ok (_row.get_text 0))).unwrap
+  path = "/act/$req_id/$tok/30"
+  assert_eq (s.call "POST" path None None).0 StatusCode.OK
+  assert_eq (s.policy pc1 "kid").bonus_minutes 30
+
+test "request_sends_encrypted_web_push_with_grant_buttons"
+  test_request_sends_encrypted_web_push_with_grant_buttons
+
+@test
+def test_change_password_from_the_ui -> ()
+  s = server with_password
+  old_session = s.admin_cookie
+  other_session = s.admin_cookie
+  me = Some old_session
+  _ca34 = do
+    mut current: String = "correct horse"
+    mut new: String = "new pass"
+    Dict { "current": current, "new": new }
+  assert_eq (s.call "POST" "/api/password" None (Some _ca34)).0 StatusCode.UNAUTHORIZED
+  _ca35 = do
+    mut current: String = "correct horse"
+    mut new: String = "short"
+    Dict { "current": current, "new": new }
+  (status, _, body) = s.call "POST" "/api/password" me (Some _ca35)
+  assert_eq (status, body) (StatusCode.BAD_REQUEST, "Use at least 7 characters.")
+  _ca36 = do
+    mut current: String = "wrong"
+    mut new: String = "new pass"
+    Dict { "current": current, "new": new }
+  mut (status, _, body) = s.call "POST" "/api/password" me (Some _ca36)
+  assert_eq (status, body) (StatusCode.BAD_REQUEST, "The current password isn't right.")
+  _ca37 = do
+    mut current: String = "correct horse"
+    mut new: String = "new pass"
+    Dict { "current": current, "new": new }
+  mut (status, headers, _) = s.call "POST" "/api/password" me (Some _ca37)
+  assert_eq status StatusCode.NO_CONTENT
+  fresh = ((headers.find (fn (_cp0) = _cp0.0 == "set-cookie")).unwrap.1.split ";").next.unwrap
+  assert_eq (s.call "GET" "/api/overview" (Some other_session) None).0 StatusCode.UNAUTHORIZED
+  assert_eq (s.call "GET" "/api/overview" me None).0 StatusCode.UNAUTHORIZED
+  assert_eq (s.call "GET" "/api/overview" (Some fresh) None).0 StatusCode.OK
+  assert_eq (s.call "POST" "/api/login" None (Some (Dict { "password": "correct horse" }))).0 StatusCode.UNAUTHORIZED
+  assert_eq (s.call "POST" "/api/login" None (Some (Dict { "password": "new pass" }))).0 StatusCode.NO_CONTENT
+
+test "change_password_from_the_ui"
+  test_change_password_from_the_ui
+
+@test
+def test_computers_report_accounts_and_parents_assign_them -> ()
+  s = server with_password
+  pc1 = (db.add_client s.state.db "Ryan-PC").unwrap
+  report = Dict { "accounts": [Dict { "name": "ryany", "admin": false, "configured_kid": "ryan" }, Dict { "name": "chloe", "admin": false }, Dict { "name": "benbo", "admin": true, "configured_kid": "ryan" }] }
+  (status, _, body) = s.call "POST" "/api/client/accounts" (Some pc1) (Some report)
+  assert_eq status StatusCode.OK
+  reply: json.Json = (json.try_parse body).unwrap
+  assert_eq reply["limited"] [Dict { "account": "ryany", "kid": "ryan" }]
+  cookie = s.admin_cookie
+  me = Some cookie
+  mut (_, _, body) = s.call "GET" "/api/overview" me None
+  overview: json.Json = (json.try_parse body).unwrap
+  accounts = overview["clients"][0]["accounts"]
+  assert_eq accounts.as_array.unwrap.length 3
+  chloe = (accounts.as_array.unwrap.find (fn (a:json.Json) = a["name"] == "chloe")).unwrap
+  assert_eq (chloe["kid"], chloe["new"]) (json.null_val, true)
+  assert_eq (s.call "POST" "/api/users" me (Some (Dict { "username": "chloe" }))).0 StatusCode.CREATED
+  mut (status, _, _) = s.call "PUT" "/api/clients/Ryan-PC/accounts/chloe" me (Some (Dict { "kid": "chloe" }))
+  assert_eq status StatusCode.NO_CONTENT
+  assert_eq (s.call "PUT" "/api/clients/Ryan-PC/accounts/benbo" me (Some (Dict { "kid": "chloe" }))).0 StatusCode.NOT_FOUND
+  assert_eq (s.call "PUT" "/api/users/ryan/name" me (Some (Dict { "name": "Ryan" }))).0 StatusCode.NO_CONTENT
+  mut (_, _, body) = s.call "POST" "/api/client/accounts" (Some pc1) (Some report)
+  _reply38: json.Json = (json.try_parse body).unwrap
+  assert_eq _reply38["limited"] [Dict { "account": "chloe", "kid": "chloe" }, Dict { "account": "ryany", "kid": "ryan" }]
+  s.call "PUT" "/api/clients/Ryan-PC/accounts/ryany" me (Some (Dict { "kid": "null" }))
+  mut (_, _, body) = s.call "POST" "/api/client/accounts" (Some pc1) (Some report)
+  _reply39: json.Json = (json.try_parse body).unwrap
+  assert_eq _reply39["limited"] [Dict { "account": "chloe", "kid": "chloe" }]
+  mut (_, _, body) = s.call "GET" "/api/overview" me None
+  _overview40: json.Json = (json.try_parse body).unwrap
+  ryan = (_overview40["users"].as_array.unwrap.find (fn (u:json.Json) = u["username"] == "ryan")).unwrap
+  assert_eq ryan["name"] "Ryan"
+
+test "computers_report_accounts_and_parents_assign_them"
+  test_computers_report_accounts_and_parents_assign_them
+
+@test
+def test_an_undecided_account_follows_a_later_install_setting -> ()
+  s = server with_password
+  mac = (db.add_client s.state.db "m1").unwrap
+  first = Dict { "accounts": [Dict { "name": "bbooth", "admin": true }] }
+  s.call "POST" "/api/client/accounts" (Some mac) (Some first)
+  later = Dict { "accounts": [Dict { "name": "bbooth", "admin": false, "configured_kid": "adrian" }] }
+  (_, _, body) = s.call "POST" "/api/client/accounts" (Some mac) (Some later)
+  reply: json.Json = (json.try_parse body).unwrap
+  assert_eq reply["limited"] [Dict { "account": "bbooth", "kid": "adrian" }]
+  cookie = s.admin_cookie
+  s.call "PUT" "/api/clients/m1/accounts/bbooth" (Some cookie) (Some (Dict { "kid": "null" }))
+  mut (_, _, body) = s.call "POST" "/api/client/accounts" (Some mac) (Some later)
+  _reply41: json.Json = (json.try_parse body).unwrap
+  assert_eq _reply41["limited"] []
+
+test "an_undecided_account_follows_a_later_install_setting"
+  test_an_undecided_account_follows_a_later_install_setting
+
+@test
+def test_parents_can_lock_and_take_time_away -> ()
+  s = server with_password
+  pc1 = (db.add_client s.state.db "Ryan-PC").unwrap
+  pc2 = (db.add_client s.state.db "Chloe-PC").unwrap
+  cookie = s.admin_cookie
+  me = Some cookie
+  s.call "POST" "/api/users" me (Some (Dict { "username": "ryan" }))
+  s.call "PUT" "/api/users/ryan/allowances" me (Some [60, 60, 60, 60, 60, 60, 60])
+  assert_eq (s.call "POST" "/api/users/ryan/bonus" me (Some (Dict { "minutes": -45 }))).0 StatusCode.NO_CONTENT
+  p = s.policy pc1 "ryan"
+  assert_eq (p.daily_allowance_minutes, p.bonus_minutes) (Some 15, 0)
+  s.call "POST" "/api/users/ryan/bonus" me (Some (Dict { "minutes": -30 }))
+  assert_eq (s.policy pc1 "ryan").daily_allowance_minutes (Some 0)
+  assert_eq (s.call "POST" "/api/users/ryan/bonus" me (Some (Dict { "minutes": -2000 }))).0 StatusCode.BAD_REQUEST
+  _ca42 = do
+    mut computer: Option[String] = Some "Ryan-PC"
+    mut locked: bool = true
+    Dict { "computer": computer, "locked": locked }
+  assert_eq (s.call "PUT" "/api/users/ryan/lock" me (Some _ca42)).0 StatusCode.NO_CONTENT
+  assert (s.policy pc1 "ryan").locked
+  assert (not (s.policy pc2 "ryan").locked)
+  _ca43 = do
+    mut computer: Option[String] = Some "Nope-PC"
+    mut locked: bool = true
+    Dict { "computer": computer, "locked": locked }
+  assert_eq (s.call "PUT" "/api/users/ryan/lock" me (Some _ca43)).0 StatusCode.NOT_FOUND
+  _ca44 = do
+    mut computer: Option[String] = None
+    mut locked: bool = true
+    Dict { "computer": computer, "locked": locked }
+  s.call "PUT" "/api/users/ryan/lock" me (Some _ca44)
+  assert (s.policy pc2 "ryan").locked
+  (_, _, body) = s.call "GET" "/api/overview" me None
+  overview: json.Json = (json.try_parse body).unwrap
+  assert_eq overview["users"][0]["locks"] ["*", "Ryan-PC"]
+  assert_eq overview["users"][0]["decision"] (Dict { "decision": "denied", "reason": Dict { "kind": "locked" } })
+  _ca45 = do
+    mut computer: Option[String] = None
+    mut locked: bool = false
+    Dict { "computer": computer, "locked": locked }
+  s.call "PUT" "/api/users/ryan/lock" me (Some _ca45)
+  assert ((not (s.policy pc1 "ryan").locked) and (not (s.policy pc2 "ryan").locked))
+
+test "parents_can_lock_and_take_time_away"
+  test_parents_can_lock_and_take_time_away
+
+@test
+def test_a_quick_lock_is_offered_once_per_computer_and_expires -> ()
+  s = server with_password
+  pc1 = (db.add_client s.state.db "Ryan-PC").unwrap
+  pc2 = (db.add_client s.state.db "Chloe-PC").unwrap
+  cookie = s.admin_cookie
+  me = Some cookie
+  s.call "POST" "/api/users" me (Some (Dict { "username": "ryan" }))
+  assert_eq (s.policy pc1 "ryan").quick_lock None
+  one = Dict { "computer": "Ryan-PC" }
+  assert_eq (s.call "POST" "/api/users/ryan/quick-lock" me (Some one)).0 StatusCode.NO_CONTENT
+  p = s.policy pc1 "ryan"
+  id = p.quick_lock.expect "offered to Ryan-PC"
+  assert (not p.locked)
+  assert_eq (s.policy pc2 "ryan").quick_lock None
+  ack = "/api/client/quick-lock/ryan/$id"
+  assert_eq (s.call "POST" ack (Some pc1) None).0 StatusCode.NO_CONTENT
+  assert_eq (s.policy pc1 "ryan").quick_lock None
+  s.call "POST" "/api/users/ryan/quick-lock" me (Some (Dict { "computer": "null" }))
+  _id46 = (s.policy pc1 "ryan").quick_lock.unwrap
+  assert_eq (s.policy pc2 "ryan").quick_lock (Some _id46)
+  s.call "POST" "/api/client/quick-lock/ryan/$_id46" (Some pc2) None
+  assert_eq (s.policy pc2 "ryan").quick_lock None
+  assert_eq (s.policy pc1 "ryan").quick_lock (Some _id46)
+  (((sqlx.query "UPDATE quick_locks SET created_at = created_at - ?").bind (db.QUICK_LOCK_TTL_SECS + 1)).execute s.state.db).unwrap
+  assert_eq (s.policy pc1 "ryan").quick_lock None
+  bad = Dict { "computer": "Nope-PC" }
+  assert_eq (s.call "POST" "/api/users/ryan/quick-lock" me (Some bad)).0 StatusCode.NOT_FOUND
+  assert_eq (s.call "POST" "/api/users/wifi/quick-lock" me (Some (Dict {}))).0 StatusCode.BAD_REQUEST
+
+test "a_quick_lock_is_offered_once_per_computer_and_expires"
+  test_a_quick_lock_is_offered_once_per_computer_and_expires
+
+@test
+def test_the_web_password_approves_time_at_the_computers -> ()
+  s = server with_password
+  pc1 = (db.add_client s.state.db "Ryan-PC").unwrap
+  me = s.admin_cookie
+  report = Dict { "accounts": [Dict { "name": "ryany", "admin": false }] }
+  _ca47 = do
+    mut body: String = (s.call "POST" "/api/client/accounts" (Some pc1) (Some report)).2
+    (json.try_parse body).unwrap["parent_pin_hash"].as_str.unwrap
+  first = _ca47
+  assert (auth.verify_password first "correct horse")
+  change = Dict { "current": "correct horse", "new": "battery staple" }
+  (status, headers, _) = s.call "POST" "/api/password" (Some me) (Some change)
+  assert_eq status StatusCode.NO_CONTENT
+  _ca48 = do
+    mut body: String = (s.call "POST" "/api/client/accounts" (Some pc1) (Some report)).2
+    (json.try_parse body).unwrap["parent_pin_hash"].as_str.unwrap
+  second = _ca48
+  assert ((auth.verify_password second "battery staple") and (not (auth.verify_password second "correct horse")))
+
+test "the_web_password_approves_time_at_the_computers"
+  test_the_web_password_approves_time_at_the_computers
+
+@test
+def test_history_has_daily_totals_and_hours -> ()
+  s = server with_password
+  me = s.admin_cookie
+  pc1 = (db.add_client s.state.db "pc1").unwrap
+  pc2 = (db.add_client s.state.db "pc2").unwrap
+  today = datetime.Local.now.date_naive
+  for _for49 in [(pc1, 10), (pc1, 25), (pc2, 5)]
+    mut pc = _for49.0
+    mut minutes = _for49.1
+    report = UsageReport { username: "kid", host: "x", day: today, active_minutes: minutes, local_bonus_minutes: 0 }
+    s.call "POST" "/api/client/usage" (Some pc) (Some (json.try_parse (report.to_json)).unwrap)
+  body: json.Json = (json.try_parse (s.call "GET" "/api/history?days=7" (Some me) None).2).unwrap
+  days = body[0]["days"].as_array.unwrap
+  assert_eq days.length 7
+  last = days[6]
+  assert_eq last["day"] "$today"
+  assert_eq last["minutes"] 30
+  hour = trunc_i64 (datetime.Timelike.hour datetime.Local.now)
+  assert_eq last["hours"][hour] 30
+  assert_eq days[0]["minutes"] 0
+  sessions = last["sessions"].as_array.unwrap
+  assert_eq sessions.length 2
+  pc1_session = (sessions.find (fn (s:json.Json) = s["host"] == "pc1")).unwrap
+  assert_eq pc1_session["minutes"] 25
+
+test "history_has_daily_totals_and_hours"
+  test_history_has_daily_totals_and_hours
+
+@test
+def test_web_ui_revalidates_by_content_not_date -> ()
+  web = fs.TempDir.new.unwrap
+  (fs.write_text (web.path.join "index.html") "<html>v1</html>").unwrap
+  mut _su50 = Config.default
+  _su50.web_dir = Some web.path
+  s = server _su50
+  _tmp52 = fn (headers:Array[(r_header.HeaderName, String)])
+    mut req = Request.get "/index.html"
+    for _for51 in headers
+      mut k = _for51.0
+      mut v = _for51.1
+      req = req.r_header k v
+    s.app.oneshot (req.body Body.empty).unwrap
+  _ca54 = do
+    mut headers: Array[(r_header.HeaderName, String)] = []
+    mut req = Request.get "/index.html"
+    for _for53 in headers
+      mut k = _for53.0
+      mut v = _for53.1
+      req = req.r_header k v
+    s.app.oneshot (req.body Body.empty).unwrap
+  first = _ca54.unwrap
+  assert_eq first.status StatusCode.OK
+  assert (first.headers.get "last-modified").is_none
+  etag = first.headers["etag"].to_str.unwrap
+  _ca56 = do
+    mut headers: Array[(r_header.HeaderName, String)] = [("if-none-match", etag)]
+    mut req = Request.get "/index.html"
+    for _for55 in headers
+      mut k = _for55.0
+      mut v = _for55.1
+      req = req.r_header k v
+    s.app.oneshot (req.body Body.empty).unwrap
+  assert_eq _ca56.unwrap.status StatusCode.NOT_MODIFIED
+  since = ("if-modified-since", "Thu, 01 Jan 2099 00:00:00 GMT")
+  _ca58 = do
+    mut headers: Array[(r_header.HeaderName, String)] = [since]
+    mut req = Request.get "/index.html"
+    for _for57 in headers
+      mut k = _for57.0
+      mut v = _for57.1
+      req = req.r_header k v
+    s.app.oneshot (req.body Body.empty).unwrap
+  assert_eq _ca58.unwrap.status StatusCode.OK
+  (fs.write_text (web.path.join "index.html") "<html>v2</html>").unwrap
+  mut _su59 = Config.default
+  _su59.web_dir = Some web.path
+  s2 = server _su59
+  req = (((Request.get "/").r_header "if-none-match" etag).body Body.empty).unwrap
+  assert_eq (s2.app.oneshot req).unwrap.status StatusCode.OK
+  _ca60 = do
+    mut s: TestServer = s
+    s.app.oneshot ((Request.get "/api/overview").body Body.empty).unwrap
+  v1 = _ca60.unwrap.headers["x-screentime-ui"].to_str.unwrap
+  _ca61 = do
+    mut s: TestServer = s2
+    s.app.oneshot ((Request.get "/api/overview").body Body.empty).unwrap
+  v2 = _ca61.unwrap.headers["x-screentime-ui"].to_str.unwrap
+  assert_eq v1 etag
+  assert_ne v1 v2
+
+test "web_ui_revalidates_by_content_not_date"
+  test_web_ui_revalidates_by_content_not_date
+
+@test
+def test_sessions_end_after_five_idle_minutes -> ()
+  s = server with_password
+  cookie = s.admin_cookie
+  _tmp62 = fn ()
+    ((sqlx.query_scalar "SELECT expires_at FROM sessions").fetch_one_as s.state.db (fn (_row:sqlite.Row) = Ok (_row.get_text 0))).unwrap
+  db = s.state.db
+  _tmp63 = fn (at:String)
+    (((sqlx.query "UPDATE sessions SET expires_at = ?").bind at).execute db).unwrap
+    ()
+  _tmp64 = fn ()
+    req = ((((Request.get "/api/overview").r_header "cookie" cookie).r_header "X-Screentime-Background" "1").body Body.empty).unwrap
+    s.app.oneshot req
+  _ca65 = do
+    ((sqlx.query_scalar "SELECT expires_at FROM sessions").fetch_one_as s.state.db (fn (_row:sqlite.Row) = Ok (_row.get_text 0))).unwrap
+  _ca66 = do
+    mut m: i64 = 5
+    (datetime.Utc.now.add_duration (datetime.TimeDelta.minutes m)).to_rfc3339
+  assert (_ca65 <= _ca66)
+  _ca67 = do
+    mut m: i64 = 1
+    (datetime.Utc.now.add_duration (datetime.TimeDelta.minutes m)).to_rfc3339
+  _ca68 = do
+    mut at: String = _ca67
+    (((sqlx.query "UPDATE sessions SET expires_at = ?").bind at).execute db).unwrap
+    ()
+  _ca68
+  _ca69 = do
+    req = ((((Request.get "/api/overview").r_header "cookie" cookie).r_header "X-Screentime-Background" "1").body Body.empty).unwrap
+    s.app.oneshot req
+  assert_eq _ca69.unwrap.status StatusCode.OK
+  _ca70 = do
+    ((sqlx.query_scalar "SELECT expires_at FROM sessions").fetch_one_as s.state.db (fn (_row:sqlite.Row) = Ok (_row.get_text 0))).unwrap
+  _ca71 = do
+    mut m: i64 = 1
+    (datetime.Utc.now.add_duration (datetime.TimeDelta.minutes m)).to_rfc3339
+  assert (_ca70 <= _ca71)
+  assert_eq (s.call "POST" "/api/keepalive" (Some cookie) None).0 StatusCode.NO_CONTENT
+  _ca72 = do
+    ((sqlx.query_scalar "SELECT expires_at FROM sessions").fetch_one_as s.state.db (fn (_row:sqlite.Row) = Ok (_row.get_text 0))).unwrap
+  _ca73 = do
+    mut m: i64 = 4
+    (datetime.Utc.now.add_duration (datetime.TimeDelta.minutes m)).to_rfc3339
+  assert (_ca72 > _ca73)
+  _ca74 = do
+    mut m: i64 = -1
+    (datetime.Utc.now.add_duration (datetime.TimeDelta.minutes m)).to_rfc3339
+  _ca75 = do
+    mut at: String = _ca74
+    (((sqlx.query "UPDATE sessions SET expires_at = ?").bind at).execute db).unwrap
+    ()
+  _ca75
+  assert_eq (s.call "POST" "/api/keepalive" (Some cookie) None).0 StatusCode.UNAUTHORIZED
+  _ca76 = do
+    req = ((((Request.get "/api/overview").r_header "cookie" cookie).r_header "X-Screentime-Background" "1").body Body.empty).unwrap
+    s.app.oneshot req
+  assert_eq _ca76.unwrap.status StatusCode.UNAUTHORIZED
+
+test "sessions_end_after_five_idle_minutes"
+  test_sessions_end_after_five_idle_minutes
+
+@test
+def test_taking_time_away_comes_off_time_approved_at_the_computer -> ()
+  s = server Config.default_val
+  pc1 = (db.add_client s.state.db "pc1").unwrap
+  pc2 = (db.add_client s.state.db "pc2").unwrap
+  today = datetime.Local.now.date_naive
+  uid = (db.ensure_user s.state.db "kid" 0).unwrap
+  report = UsageReport { username: "kid", host: "x", day: today, active_minutes: 30, local_bonus_minutes: 120 }
+  s.call "POST" "/api/client/usage" (Some pc1) (Some (json.try_parse (report.to_json)).unwrap)
+  (db.add_bonus s.state.db uid today -100 "web").unwrap
+  p1 = s.policy pc1 "kid"
+  assert_eq (p1.daily_allowance_minutes, p1.bonus_minutes, p1.taken_minutes) (Some 0, 0, 100)
+  p2 = s.policy pc2 "kid"
+  assert_eq (p2.daily_allowance_minutes.unwrap + p2.bonus_minutes) 0
+
+test "taking_time_away_comes_off_time_approved_at_the_computer"
+  test_taking_time_away_comes_off_time_approved_at_the_computer
+
+@test
+def test_time_left_stops_at_zero -> ()
+  mut _su77 = with_password
+  _su77.default_allowance_minutes = 0
+  s = server _su77
+  me = s.admin_cookie
+  today = datetime.Local.now.date_naive
+  uid = (db.ensure_user s.state.db "kid" 0).unwrap
+  _ca78 = do
+    mut m: i64 = 30
+    s.call "POST" "/api/users/kid/bonus" (Some me) (Some (Dict { "minutes": m }))
+  _ca78
+  _ca79 = do
+    mut m: i64 = -120
+    s.call "POST" "/api/users/kid/bonus" (Some me) (Some (Dict { "minutes": m }))
+  _ca79
+  assert_eq (db.time_left s.state.db uid today).unwrap (Some 0)
+  _ca80 = do
+    mut m: i64 = 15
+    s.call "POST" "/api/users/kid/bonus" (Some me) (Some (Dict { "minutes": m }))
+  _ca80
+  assert_eq (db.time_left s.state.db uid today).unwrap (Some 15)
+  overview: json.Json = (json.try_parse (s.call "GET" "/api/overview" (Some me) None).2).unwrap
+  assert_eq overview["users"][0]["time_left"] 15
+
+test "time_left_stops_at_zero"
+  test_time_left_stops_at_zero
+
+@test
+def test_a_new_request_replaces_the_kids_older_one -> ()
+  s = server with_password
+  me = s.admin_cookie
+  kid = (db.ensure_user s.state.db "kid" 0).unwrap
+  other = (db.ensure_user s.state.db "other" 0).unwrap
+  (old, old_token) = (db.create_request s.state.db kid "pc1" None None).unwrap
+  (db.create_request s.state.db other "pc1" None None).unwrap
+  (new, _) = (db.create_request s.state.db kid "pc2" None None).unwrap
+  overview: json.Json = (json.try_parse (s.call "GET" "/api/overview" (Some me) None).2).unwrap
+  ids: Array[i64] = overview["pending_requests"].as_array.unwrap.map (fn (r:json.Json) = r["id"].as_i64.unwrap)
+  assert (((ids.contains new.id) and (not (ids.contains old.id))) and (ids.length == 2))
+  assert_eq (s.call "POST" "/act/${old.id}/$old_token/30" None None).0 StatusCode.CONFLICT
+  assert_eq (db.bonus s.state.db kid datetime.Local.now.date_naive).unwrap 0
+  tag = (screentime_server.push.request_payload new "" []).tag
+  assert_eq tag (Some "request-kid")
+
+test "a_new_request_replaces_the_kids_older_one"
+  test_a_new_request_replaces_the_kids_older_one
+
+## A stand-in for the Netgear router's web admin: one password, a session cookie, the Advanced
+## Wireless page with its one-time token, and the form post that switches the radios.
+@derive(Default)
+struct FakeRouter
+  ## wl_enable_router of each accepted change, in order.
+  changes: Array[String]
+  logins: u32
+  logouts: u32
+  ## What the radios are set to now. The real router starts with them on.
+  radios_on: bool
+
+impl FakeRouter
+  pub def default -> FakeRouter
+    FakeRouter
+      changes: []
+      logins: 0
+      logouts: 0
+      radios_on: false
+  pub def default_val -> FakeRouter = FakeRouter.default
+
+def fake_router password:String -> (String, Mutex[FakeRouter])
+  seen = Mutex.new (FakeRouter { changes: [], logins: 0, logouts: 0, radios_on: true })
+  state = seen
+  _tmp114 = fn (req:AxRequest)
+    _seen81 = state
+    path = req.uri.path
+    query = req.uri.query ?? ""
+    cookie = ((req.headers.get "cookie").and_then (fn (v) = v.to_str.ok)) ?? ""
+    browser = (req.headers.get "user-agent").is_some_and (fn (v) = v.bytes.starts_with [77, 111, 122, 105, 108, 108, 97, 47])
+    signed_in = (cookie.contains "sess=good") and browser
+    body = (String.from_utf8 req.into_body.unwrap.to_bytes.to_vec).unwrap
+    form: Array[(String, String)] = (url.form_decode_pairs body) ?? []
+    _tmp82 = fn (k:String)
+      ((form.find (fn (_cp0) = _cp0.0 == k)).map (fn (_cp0) = _cp0.1)) ?? ""
+    _tmp84 = fn (extra:Option[String], html:String)
+      mut r = axum.builder.status 200
+      if let Some(_ifb83) = extra
+        c = _ifb83
+        r = r.r_header "set-cookie" c
+      (r.body (Body.r_from html)).unwrap
+    _mv113 = do
+      _ms85 = (path, query)
+      mut _mf86 = false
+      mut _mres87: Option[(String, Mutex[FakeRouter])] = None
+      if not _mf86
+        if ((_ms85.0 == "/apply.cgi") and (_ms85.1 == "%20timestamp=undefined"))
+          _mf86 = true
+          _seen81.get.logins += 1
+          _ca88 = do
+            mut k: String = "password"
+            ((form.find (fn (_cp0) = _cp0.0 == k)).map (fn (_cp0) = _cp0.1)) ?? ""
+          outer = (String.from_utf8 (Base64.decode_vec _ca88).unwrap).unwrap
+          _inner89 = (Base64.decode_vec outer[1:outer.length - 1]).unwrap
+          _ca90 = do
+            mut k: String = "submit_flag"
+            ((form.find (fn (_cp0) = _cp0.0 == k)).map (fn (_cp0) = _cp0.1)) ?? ""
+          mut _sc92 = (_ca90 == "admin_login")
+          if _sc92
+            _ca91 = do
+              mut k: String = "username"
+              ((form.find (fn (_cp0) = _cp0.0 == k)).map (fn (_cp0) = _cp0.1)) ?? ""
+            _sc92 = (_ca91 == "admin")
+          _good93 = _sc92 and (_inner89 == password.bytes)
+          _ca95 = do
+            mut extra: Option[String] = if (_good93) == true then Some "sess=good;Path=/;HttpOnly;SameSite=Lax;" else None
+            mut html: String = ""
+            mut r = axum.builder.status 200
+            if let Some(_ifb94) = extra
+              c = _ifb94
+              r = r.r_header "set-cookie" c
+            (r.body (Body.r_from html)).unwrap
+          _mres87 = Some (_ca95)
+      if not _mf86
+        if ((_ms85.0 == "/WLG_adv.htm"))
+          if (signed_in)
+            _mf86 = true
+            _on96 = if (_seen81.get.radios_on) == true then "1" else "0"
+            _page97 = "var con_endis_wl_radio='$_on96';\nvar con_endis_wla_radio='$_on96';\n<form action=\"/apply.cgi?/WLG_adv.htm timestamp=99887766\" method=\"post\">"
+            _ca99 = do
+              mut extra: Option[String] = None
+              mut html: String = _page97
+              mut r = axum.builder.status 200
+              if let Some(_ifb98) = extra
+                c = _ifb98
+                r = r.r_header "set-cookie" c
+              (r.body (Body.r_from html)).unwrap
+            _mres87 = Some (_ca99)
+      if not _mf86
+        if ((_ms85.0 == "/WLG_adv.htm"))
+          _mf86 = true
+          _ca101 = do
+            mut extra: Option[String] = None
+            mut html: String = "else if(result == 3) top.location.href=\"multi_login.html\"; <input type=\"password\" name=\"password\">"
+            mut r = axum.builder.status 200
+            if let Some(_ifb100) = extra
+              c = _ifb100
+              r = r.r_header "set-cookie" c
+            (r.body (Body.r_from html)).unwrap
+          _mres87 = Some (_ca101)
+      if not _mf86
+        if ((_ms85.0 == "/apply.cgi") and (_ms85.1 == "/WLG_adv.htm%20timestamp=99887766"))
+          if (signed_in)
+            _mf86 = true
+            _ca102 = do
+              mut k: String = "wla_enable_router"
+              ((form.find (fn (_cp0) = _cp0.0 == k)).map (fn (_cp0) = _cp0.1)) ?? ""
+            _ca103 = do
+              mut k: String = "wl_enable_router"
+              ((form.find (fn (_cp0) = _cp0.0 == k)).map (fn (_cp0) = _cp0.1)) ?? ""
+            assert_eq _ca102 _ca103
+            _ca104 = do
+              mut k: String = "wla_6g_enable_router"
+              ((form.find (fn (_cp0) = _cp0.0 == k)).map (fn (_cp0) = _cp0.1)) ?? ""
+            assert_eq _ca104 "1"
+            _mtx105 = _seen81
+            mut r = _mtx105.raw_lock
+            mut _held106 = true
+            defer
+              if _held106
+                _mtx105.raw_store r
+                _mtx105.unlock
+            _ca107 = do
+              mut k: String = "wl_enable_router"
+              ((form.find (fn (_cp0) = _cp0.0 == k)).map (fn (_cp0) = _cp0.1)) ?? ""
+            r.radios_on = _ca107 == "1"
+            _ca108 = do
+              mut k: String = "wl_enable_router"
+              ((form.find (fn (_cp0) = _cp0.0 == k)).map (fn (_cp0) = _cp0.1)) ?? ""
+            r.changes.push _ca108
+            _ca110 = do
+              mut extra: Option[String] = None
+              mut html: String = "<html>applied</html>"
+              mut r = axum.builder.status 200
+              if let Some(_ifb109) = extra
+                c = _ifb109
+                r = r.r_header "set-cookie" c
+              (r.body (Body.r_from html)).unwrap
+            _mres87 = Some (_ca110)
+      if not _mf86
+        if ((_ms85.0 == "/LGO_logout.htm"))
+          _mf86 = true
+          _seen81.get.logouts += 1
+          _ca112 = do
+            mut extra: Option[String] = None
+            mut html: String = ""
+            mut r = axum.builder.status 200
+            if let Some(_ifb111) = extra
+              c = _ifb111
+              r = r.r_header "set-cookie" c
+            (r.body (Body.r_from html)).unwrap
+          _mres87 = Some (_ca112)
+      if not _mf86
+        _mf86 = true
+        _mres87 = Some (((axum.builder.status 400).body Body.empty).unwrap)
+      _mres87.unwrap
+    _mv113
+  handler = _tmp114
+  app = Router.new.fallback handler
+  listener = (net.TcpListener.bind "127.0.0.1:0").unwrap
+  addr = listener.local_addr.unwrap
+  _sp115 = fn ()
+    _ = (axum.serve listener app).with_graceful_shutdown (())
+    ()
+  spawn _sp115
+  ("http://$addr", seen)
+
+def wait_for done_in:fn () -> bool -> ()
+  mut done = done_in
+  for _ in 0..200
+    if (done and true)
+      return ()
+    sync.sleep_ms 25
+  panic "timed out"
+
+@test
+def test_wifi_is_a_built_in_user_that_switches_the_router -> ()
+  s = server with_password
+  me = s.admin_cookie
+  _me116 = Some me
+  (url, router) = fake_router "router secret"
+  _sp117 = fn ()
+    screentime_server.wifi.run s.state
+  spawn _sp117
+  s.call "POST" "/api/users" _me116 (Some (Dict { "username": "ryan" }))
+  o: json.Json = (json.try_parse (s.call "GET" "/api/overview" _me116 None).2).unwrap
+  users = o["users"].as_array.unwrap
+  assert_eq users.last.unwrap["username"] "wifi"
+  assert_eq users.last.unwrap["name"] "Wi-Fi"
+  assert_eq users.last.unwrap["wifi"] true
+  assert_eq users[0]["wifi"] false
+  assert_eq o["wifi"]["enabled"] false
+  assert_eq o["wifi"]["wanted_on"] json.null_val
+  pc = (db.add_client s.state.db "pc1").unwrap
+  assert_eq (s.call "GET" "/api/client/policy/wifi" (Some pc) None).0 StatusCode.BAD_REQUEST
+  assert_eq (s.call "POST" "/api/users" _me116 (Some (Dict { "username": "wifi" }))).0 StatusCode.BAD_REQUEST
+  h: json.Json = (json.try_parse (s.call "GET" "/api/history?days=3" _me116 None).2).unwrap
+  assert (h.as_array.unwrap.any (fn (k:json.Json) = (k["username"] == "wifi") and (k["wifi"] == true)))
+  assert_eq (s.call "PUT" "/api/wifi/settings" _me116 (Some (Dict { "enabled": true }))).0 StatusCode.BAD_REQUEST
+  assert_eq (s.call "PUT" "/api/wifi/settings" _me116 (Some (Dict { "router_url": "ftp://x" }))).0 StatusCode.BAD_REQUEST
+  settings = Dict { "router_url": url, "router_user": "admin", "router_password": "router secret" }
+  (status, _, body) = s.call "PUT" "/api/wifi/settings" _me116 (Some settings)
+  assert_eq status StatusCode.OK
+  assert (not (body.contains "router secret"))
+  assert (not ((s.call "GET" "/api/overview" _me116 None).2.contains "router secret"))
+  assert (router.get.logins == 0)
+  s.call "PUT" "/api/users/wifi/allowances" _me116 (Some [0, 0, 0, 0, 0, 0, 0])
+  s.call "PUT" "/api/wifi/settings" _me116 (Some (Dict { "enabled": true }))
+  wait_for (fn () = router.get.changes == ["0"])
+  s.call "POST" "/api/users/wifi/bonus" _me116 (Some (Dict { "minutes": 30 }))
+  wait_for (fn () = (router.get.changes == ["0", "1"]))
+  _o118: json.Json = (json.try_parse (s.call "GET" "/api/overview" _me116 None).2).unwrap
+  assert_eq _o118["wifi"]["router"]["on"] true
+  assert_eq _o118["users"].as_array.unwrap.last.unwrap["time_left"] 30
+  s.call "POST" "/api/users/wifi/bonus" _me116 (Some (Dict { "minutes": -45 }))
+  wait_for (fn () = (router.get.changes == ["0", "1", "0"]))
+  s.call "POST" "/api/users/wifi/bonus" _me116 (Some (Dict { "minutes": 15 }))
+  wait_for (fn () = router.get.changes.length == 4)
+  s.call "PUT" "/api/users/wifi/lock" _me116 (Some (Dict { "computer": "null", "locked": true }))
+  wait_for (fn () = (router.get.changes == ["0", "1", "0", "1", "0"]))
+  s.call "PUT" "/api/users/wifi/lock" _me116 (Some (Dict { "computer": "null", "locked": false }))
+  wait_for (fn () = router.get.changes.length == 6)
+  all_day = [Dict { "days": ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"], "start": "00:00:00", "end": "00:00:00" }]
+  mut (status, _, body) = s.call "PUT" "/api/users/wifi/downtime" _me116 (Some all_day)
+  assert_eq status StatusCode.NO_CONTENT
+  wait_for (fn () = router.get.changes.length == 7)
+  assert_eq router.get.changes.last.unwrap "0"
+  s.call "PUT" "/api/users/wifi/downtime" _me116 (Some [])
+  wait_for (fn () = router.get.changes.length == 8)
+  wait_for fn ()
+    _mtx119 = router
+    mut r = _mtx119.raw_lock
+    mut _held120 = true
+    defer
+      if _held120
+        _mtx119.raw_store r
+        _mtx119.unlock
+    r.logins == r.logouts
+  w: json.Json = (json.try_parse (s.call "GET" "/api/wifi" _me116 None).2).unwrap
+  assert_eq w["router"]["last_error"] json.null_val
+  s.call "PUT" "/api/users/wifi/lock" _me116 (Some (Dict { "computer": "null", "locked": true }))
+  wait_for (fn () = router.get.changes.length == 9)
+  s.call "PUT" "/api/wifi/settings" _me116 (Some (Dict { "enabled": false }))
+  wait_for (fn () = router.get.changes.length == 10)
+  assert_eq router.get.changes.last.unwrap "1"
+
+test "wifi_is_a_built_in_user_that_switches_the_router"
+  test_wifi_is_a_built_in_user_that_switches_the_router
+
+@test
+def test_wifi_minutes_count_while_it_is_on -> ()
+  s = server with_password
+  id = (db.user_id s.state.db "wifi").unwrap.unwrap
+  today = datetime.Local.now.date_naive
+  report = UsageReport { username: "wifi", host: "router", day: today, active_minutes: 5, local_bonus_minutes: 0 }
+  (db.record_usage s.state.db id "router" report).unwrap
+  (db.add_bonus s.state.db id today 10 "web").unwrap
+  (db.set_allowances s.state.db id [Some 0; 7]).unwrap
+  assert_eq (db.time_left s.state.db id today).unwrap (Some 5)
+  h = (db.history s.state.db id today 1).unwrap
+  assert_eq h[0].minutes 5
+
+test "wifi_minutes_count_while_it_is_on"
+  test_wifi_minutes_count_while_it_is_on
+
+@test
+def test_wifi_reports_a_refused_router_login -> ()
+  s = server with_password
+  me = s.admin_cookie
+  _me121 = Some me
+  (url, router) = fake_router "router secret"
+  _sp122 = fn ()
+    screentime_server.wifi.run s.state
+  spawn _sp122
+  settings = Dict { "router_url": url, "router_password": "wrong", "enabled": true }
+  assert_eq (s.call "PUT" "/api/wifi/settings" _me121 (Some settings)).0 StatusCode.OK
+  mut error = json.null_val
+  for _ in 0..200
+    w: json.Json = (json.try_parse (s.call "GET" "/api/wifi" _me121 None).2).unwrap
+    error = w["router"]["last_error"]
+    if not error.is_null
+      break
+    sync.sleep_ms 25
+  assert (error.as_str.unwrap.contains "refused the login")
+  sync.sleep_ms 300
+  _mtx123 = router
+  mut r = _mtx123.raw_lock
+  mut _held124 = true
+  defer
+    if _held124
+      _mtx123.raw_store r
+      _mtx123.unlock
+  assert_eq (r.logins, r.logouts, r.changes.length) (1, 1, 0)
+
+test "wifi_reports_a_refused_router_login"
+  test_wifi_reports_a_refused_router_login
+
+@test
+def test_wifi_already_on_is_left_alone -> ()
+  s = server with_password
+  me = s.admin_cookie
+  _me125 = Some me
+  (url, router) = fake_router "router secret"
+  _sp126 = fn ()
+    screentime_server.wifi.run s.state
+  spawn _sp126
+  settings = Dict { "router_url": url, "router_password": "router secret", "enabled": true }
+  assert_eq (s.call "PUT" "/api/wifi/settings" _me125 (Some settings)).0 StatusCode.OK
+  mut on = json.null_val
+  for _ in 0..200
+    w: json.Json = (json.try_parse (s.call "GET" "/api/wifi" _me125 None).2).unwrap
+    on = w["router"]["on"]
+    if not on.is_null
+      break
+    sync.sleep_ms 25
+  assert_eq on true
+  _mtx127 = router
+  mut r = _mtx127.raw_lock
+  mut _held128 = true
+  defer
+    if _held128
+      _mtx127.raw_store r
+      _mtx127.unlock
+  assert_eq (r.logins, r.logouts, r.changes.length) (1, 1, 0)
+
+test "wifi_already_on_is_left_alone"
+  test_wifi_already_on_is_left_alone
+
+@test
+def test_router_scripts_can_be_edited_and_tested -> ()
+  s = server with_password
+  me = s.admin_cookie
+  _me129 = Some me
+  (url, router) = fake_router "router secret"
+  settings = Dict { "router_url": url, "router_password": "router secret" }
+  assert_eq (s.call "PUT" "/api/wifi/settings" _me129 (Some settings)).0 StatusCode.OK
+  (status, _, body) = s.call "GET" "/api/wifi/scripts" _me129 None
+  assert_eq status StatusCode.OK
+  assert (not (body.contains "router secret"))
+  scripts: json.Json = (json.try_parse body).unwrap
+  assert_eq scripts["on"] scripts["default_on"]
+  assert (scripts["off"].as_str.unwrap.contains "const WANT = \"off\"")
+  mut (_, _, body) = s.call "POST" "/api/wifi/test" _me129 (Some (Dict { "script": "status" }))
+  o: json.Json = (json.try_parse body).unwrap
+  assert_eq (o["ok"].as_bool, o["value"].as_bool) (Some true, Some true)
+  assert router.get.changes.is_empty
+  w: json.Json = (json.try_parse (s.call "GET" "/api/wifi" _me129 None).2).unwrap
+  assert_eq w["router"]["on"] true
+  code = "console.log('user is', router.user); throw new Error('custom failure')"
+  mut (_, _, body) = s.call "POST" "/api/wifi/test" _me129 (Some (Dict { "script": "off", "code": code }))
+  _o130: json.Json = (json.try_parse body).unwrap
+  assert_eq _o130["ok"] false
+  assert_eq _o130["message"] "custom failure"
+  assert_eq _o130["logs"] ["user is admin"]
+  custom = Dict { "script_off": "throw new Error('my off script broke')" }
+  assert_eq (s.call "PUT" "/api/wifi/settings" _me129 (Some custom)).0 StatusCode.OK
+  _w131: json.Json = (json.try_parse (s.call "GET" "/api/wifi" _me129 None).2).unwrap
+  assert_eq _w131["custom_scripts"] ["off"]
+  _sp132 = fn ()
+    screentime_server.wifi.run s.state
+  spawn _sp132
+  s.call "PUT" "/api/users/wifi/lock" _me129 (Some (Dict { "computer": "null", "locked": true }))
+  s.call "PUT" "/api/wifi/settings" _me129 (Some (Dict { "enabled": true }))
+  mut error = json.null_val
+  for _ in 0..200
+    _w133: json.Json = (json.try_parse (s.call "GET" "/api/wifi" _me129 None).2).unwrap
+    error = _w133["router"]["last_error"]
+    if not error.is_null
+      break
+    sync.sleep_ms 25
+  assert_eq error "my off script broke"
+  assert router.get.changes.is_empty
+  s.call "PUT" "/api/wifi/settings" _me129 (Some (Dict { "script_off": "" }))
+  _w134: json.Json = (json.try_parse (s.call "GET" "/api/wifi" _me129 None).2).unwrap
+  assert_eq _w134["custom_scripts"] []
+  too_long = "x".string.repeat 70000
+  assert_eq (s.call "PUT" "/api/wifi/settings" _me129 (Some (Dict { "script_on": too_long }))).0 StatusCode.BAD_REQUEST
+
+test "router_scripts_can_be_edited_and_tested"
+  test_router_scripts_can_be_edited_and_tested
+

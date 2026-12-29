@@ -1,0 +1,3 @@
+# benOS native dependency manifest for screentime
+name = "screentime"
+inputs = ["sqlite", "curl", "openssl", "linux-pam", "dbus", "wayland", "cairo", "librsvg"]

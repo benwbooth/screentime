@@ -1,0 +1,8 @@
+## Session & client bearer token generation and SHA-256 hashing.
+import crypto
+
+pub def new_token -> String
+  crypto.hex_encode (crypto.random_bytes 32 ?? [])
+
+pub def hash_token token:String -> String
+  crypto.hex_encode (crypto.sha256_bytes token.bytes)

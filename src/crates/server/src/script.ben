@@ -1,0 +1,584 @@
+## Pure BenLang router script engine (zero Duktape, zero C).
+## Built-in Netgear Nighthawk RS200v2 scripts execute natively via `router_netgear.ben`.
+## Custom user scripts run in a lightweight pure-BenLang evaluator with `router`, `http`, `btoa`, `atob`, `sleep`, `console.log`, `Error`, and `RouterError`.
+import encoding
+import http
+import json
+import log
+import router_netgear
+import string
+import sync
+from router_netgear import RouterConfig
+from router_netgear import Outcome
+from router_netgear import RouterSession
+
+## Longest a script may run.
+pub const TIME_LIMIT: i64 = 60 * 1000
+pub const MAX_SCRIPT_BYTES: i64 = 64 * 1024
+
+pub const DEFAULT_ON: String = "// Built-in Netgear Nighthawk RS200v2 controller (pure BenLang)\nconst WANT = \"on\";\n// Runs native router_netgear.turn_on(router)\n"
+pub const DEFAULT_OFF: String = "// Built-in Netgear Nighthawk RS200v2 controller (pure BenLang)\nconst WANT = \"off\";\n// Runs native router_netgear.turn_off(router)\n"
+pub const DEFAULT_STATUS: String = "// Built-in Netgear Nighthawk RS200v2 controller (pure BenLang)\n// Runs native router_netgear.check_status(router)\n"
+
+## ── Lightweight Pure-BenLang Custom Script Evaluator ─────────────────────────
+
+struct Tok
+  kind: String
+  text: String
+
+def _is_ident_start b:i64 -> bool
+  (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 95 or b == 36
+
+def _is_ident_char b:i64 -> bool
+  (_is_ident_start b) or (b >= 48 and b <= 57)
+
+def _is_digit b:i64 -> bool
+  b >= 48 and b <= 57
+
+def _tokenize src:String -> Result[Array[Tok], String]
+  mut out: Array[Tok] = []
+  n = src.length
+  mut i: i64 = 0
+  while i < n
+    b = str_byte_at src i
+    if b == 32 or b == 9 or b == 10 or b == 13
+      i += 1
+      continue
+    ## Line comment //
+    if b == 47 and i + 1 < n and (str_byte_at src (i + 1)) == 47
+      i += 2
+      while i < n and (str_byte_at src i) != 10
+        i += 1
+      continue
+    ## Block comment /* ... */
+    if b == 47 and i + 1 < n and (str_byte_at src (i + 1)) == 42
+      i += 2
+      while i + 1 < n and (not ((str_byte_at src i) == 42 and (str_byte_at src (i + 1)) == 47))
+        i += 1
+      i += 2
+      continue
+    ## String literal '...' or "..."
+    if b == 34 or b == 39
+      q = b
+      i += 1
+      mut s = ""
+      mut closed = false
+      while i < n
+        c = str_byte_at src i
+        i += 1
+        if c == 92 and i < n
+          esc = str_byte_at src i
+          i += 1
+          if esc == 110
+            s += "\n"
+          elif esc == 114
+            s += "\r"
+          elif esc == 116
+            s += "\t"
+          else
+            s += str_from_byte esc
+        elif c == q
+          closed = true
+          break
+        else
+          s += str_from_byte c
+      if not closed
+        return Err "syntax error: unterminated string literal"
+      out.push (Tok { kind: "str", text: s })
+      continue
+    ## Number literal
+    if _is_digit b
+      start = i
+      while i < n and ((_is_digit (str_byte_at src i)) or (str_byte_at src i) == 46)
+        i += 1
+      out.push (Tok { kind: "num", text: src[start:i] })
+      continue
+    ## Identifier / keyword
+    if _is_ident_start b
+      start = i
+      while i < n and (_is_ident_char (str_byte_at src i))
+        i += 1
+      out.push (Tok { kind: "id", text: src[start:i] })
+      continue
+    ## 3-char ops
+    if i + 2 < n
+      t3 = src[i:(i + 3)]
+      if t3 == "===" or t3 == "!=="
+        out.push (Tok { kind: "op", text: t3 })
+        i += 3
+        continue
+    ## 2-char ops
+    if i + 1 < n
+      t2 = src[i:(i + 2)]
+      if t2 == "==" or t2 == "!=" or t2 == "<=" or t2 == ">=" or t2 == "&&" or t2 == "||"
+        out.push (Tok { kind: "op", text: t2 })
+        i += 2
+        continue
+    ## 1-char punctuation/op
+    ch = str_from_byte b
+    if "(){}[];:,.=<>!+-*/?".contains ch
+      out.push (Tok { kind: "op", text: ch })
+      i += 1
+      continue
+    return Err "syntax error: unexpected character '$ch'"
+  out.push (Tok { kind: "eof", text: "" })
+  Ok out
+
+struct EvalCtx
+  toks: Array[Tok]
+  pos: i64
+  router: RouterConfig
+  sess: RouterSession
+  vars: Dict[String, json.Json]
+  returned: bool
+  ret_val: json.Json
+  failed: bool
+  err_msg: String
+  bad_pw: bool
+
+impl EvalCtx
+  def peek self -> Tok
+    if self.pos < self.toks.length
+      return self.toks[self.pos]
+    Tok { kind: "eof", text: "" }
+
+  def next inout self -> Tok
+    t = self.peek
+    if self.pos < self.toks.length
+      self.pos += 1
+    t
+
+  def match_op inout self s:String -> bool
+    t = self.peek
+    if t.kind == "op" and t.text == s
+      self.pos += 1
+      return true
+    false
+
+  def match_id inout self s:String -> bool
+    t = self.peek
+    if t.kind == "id" and t.text == s
+      self.pos += 1
+      return true
+    false
+
+  def set_err inout self msg:String bad_pw:bool -> ()
+    if not self.failed
+      self.failed = true
+      self.err_msg = msg
+      self.bad_pw = bad_pw
+
+def _val_to_str v:json.Json -> String
+  if v.is_null
+    return "null"
+  if let Some(s) = v.as_str
+    return s
+  if let Some(b) = v.as_bool
+    return if b then "true" else "false"
+  if let Some(n) = v.as_i64
+    return "$n"
+  v.raw
+
+def _val_truthy v:json.Json -> bool
+  v.is_truthy
+
+def _val_eq a:json.Json b:json.Json -> bool
+  if a.is_null and b.is_null
+    return true
+  if a.kind != b.kind
+    return false
+  a.raw == b.raw
+
+def _eval_http inout ctx:EvalCtx arg:json.Json -> json.Json
+  method = (arg.get "method").as_str ?? "GET"
+  raw_url = (arg.get "url").as_str ?? ""
+  timeout_s = (arg.get "timeout").as_i64 ?? 10
+  mut hdrs: Array[String] = []
+  hval = arg.get "headers"
+  if hval.is_object
+    for k in hval.keys
+      hdrs.push "$k: ${_val_to_str (hval.get k)}"
+  mut form: Array[(String, String)] = []
+  fval = arg.get "form"
+  if fval.is_object
+    for k in fval.keys
+      form.push (k, _val_to_str (fval.get k))
+  raw_body = (arg.get "body").as_str ?? ""
+  match ctx.sess.request method raw_url hdrs form raw_body (timeout_s * 1000)
+    Err(e) ->
+      ctx.set_err e false
+      json.null_val
+    Ok(r) ->
+      mut hentries: Array[(String, json.Json)] = []
+      for hh in r.headers
+        hentries.push (hh.name.to_ascii_lower, json.from_str hh.value)
+      json.from_entries [
+        ("status", json.from_i64 r.status),
+        ("headers", json.from_entries hentries),
+        ("body", json.from_str r.body),
+      ]
+
+def _parse_expr inout ctx:EvalCtx -> json.Json
+  _parse_or ctx
+
+def _parse_or inout ctx:EvalCtx -> json.Json
+  mut left = _parse_and ctx
+  while (not ctx.failed) and (ctx.match_op "||")
+    right = _parse_and ctx
+    left = if _val_truthy left then left else right
+  left
+
+def _parse_and inout ctx:EvalCtx -> json.Json
+  mut left = _parse_eq ctx
+  while (not ctx.failed) and (ctx.match_op "&&")
+    right = _parse_eq ctx
+    left = if _val_truthy left then right else left
+  left
+
+def _parse_eq inout ctx:EvalCtx -> json.Json
+  mut left = _parse_rel ctx
+  while not ctx.failed
+    if (ctx.match_op "===") or (ctx.match_op "==")
+      right = _parse_rel ctx
+      left = json.from_bool (_val_eq left right)
+    elif (ctx.match_op "!==") or (ctx.match_op "!=")
+      right = _parse_rel ctx
+      left = json.from_bool (not (_val_eq left right))
+    else
+      break
+  left
+
+def _parse_rel inout ctx:EvalCtx -> json.Json
+  mut left = _parse_add ctx
+  while not ctx.failed
+    t = ctx.peek
+    if t.kind == "op" and (t.text == "<" or t.text == "<=" or t.text == ">" or t.text == ">=")
+      _ = ctx.next
+      right = _parse_add ctx
+      li = left.as_i64 ?? 0
+      ri = right.as_i64 ?? 0
+      if t.text == "<"
+        left = json.from_bool (li < ri)
+      elif t.text == "<="
+        left = json.from_bool (li <= ri)
+      elif t.text == ">"
+        left = json.from_bool (li > ri)
+      else
+        left = json.from_bool (li >= ri)
+    else
+      break
+  left
+
+def _parse_add inout ctx:EvalCtx -> json.Json
+  mut left = _parse_unary ctx
+  while not ctx.failed
+    if ctx.match_op "+"
+      right = _parse_unary ctx
+      if left.as_str.is_some or right.as_str.is_some
+        left = json.from_str "${_val_to_str left}${_val_to_str right}"
+      else
+        left = json.from_i64 ((left.as_i64 ?? 0) + (right.as_i64 ?? 0))
+    elif ctx.match_op "-"
+      right = _parse_unary ctx
+      left = json.from_i64 ((left.as_i64 ?? 0) - (right.as_i64 ?? 0))
+    else
+      break
+  left
+
+def _parse_unary inout ctx:EvalCtx -> json.Json
+  if ctx.match_id "await"
+    return _parse_unary ctx
+  if ctx.match_op "!"
+    v = _parse_unary ctx
+    return json.from_bool (not (_val_truthy v))
+  if ctx.match_op "-"
+    v = _parse_unary ctx
+    return json.from_i64 (-(v.as_i64 ?? 0))
+  _parse_postfix ctx
+
+def _parse_call_args inout ctx:EvalCtx -> Array[json.Json]
+  mut args: Array[json.Json] = []
+  if not (ctx.match_op ")")
+    while not ctx.failed
+      args.push (_parse_expr ctx)
+      if ctx.match_op ")"
+        break
+      if not (ctx.match_op ",")
+        ctx.set_err "syntax error: expected ',' or ')' in call arguments" false
+        break
+  args
+
+def _parse_postfix inout ctx:EvalCtx -> json.Json
+  ## Handle `new Error(...)` and `new RouterError(...)`
+  if ctx.match_id "new"
+    cls = ctx.next
+    if cls.kind != "id"
+      ctx.set_err "syntax error: expected constructor name after 'new'" false
+      return json.null_val
+    if not (ctx.match_op "(")
+      ctx.set_err "syntax error: expected '(' after constructor '${cls.text}'" false
+      return json.null_val
+    args = _parse_call_args ctx
+    msg = if not args.is_empty then _val_to_str args[0] else ""
+    bp = if cls.text == "RouterError" and args.length >= 2 then _val_truthy args[1] else false
+    return json.from_entries [
+      ("__err__", json.from_bool true),
+      ("name", json.from_str cls.text),
+      ("message", json.from_str msg),
+      ("badPassword", json.from_bool bp),
+    ]
+
+  ## Handle built-in direct calls & console.<method>(...)
+  t0 = ctx.peek
+  if t0.kind == "id"
+    ## console.log / info / warn / error / debug
+    if t0.text == "console"
+      _ = ctx.next
+      if (ctx.match_op ".")
+        meth = ctx.next
+        if ctx.match_op "("
+          args = _parse_call_args ctx
+          mut parts: Array[String] = []
+          for a in args
+            parts.push (_val_to_str a)
+          ctx.sess.log (parts.join " ")
+          return json.null_val
+      ctx.set_err "syntax error: invalid console expression" false
+      return json.null_val
+
+    if (t0.text == "btoa" or t0.text == "atob" or t0.text == "sleep" or t0.text == "http") and (ctx.pos + 1 < ctx.toks.length) and ctx.toks[ctx.pos + 1].kind == "op" and ctx.toks[ctx.pos + 1].text == "("
+      _ = ctx.next
+      _ = ctx.next
+      args = _parse_call_args ctx
+      if ctx.failed
+        return json.null_val
+      if t0.text == "btoa"
+        s = if not args.is_empty then _val_to_str args[0] else ""
+        return json.from_str (encoding.base64_encode s)
+      if t0.text == "atob"
+        s = if not args.is_empty then _val_to_str args[0] else ""
+        res = encoding.base64_decode s
+        match res
+          Ok(dec) -> return json.from_str dec
+          Err(e) ->
+            ctx.set_err "invalid base64: $e" false
+            return json.null_val
+      if t0.text == "sleep"
+        mut ms = if not args.is_empty then (args[0].as_i64 ?? 0) else 0
+        if ms > 10000
+          ms = 10000
+        if ms > 0
+          sync.sleep_ms ms
+        return json.null_val
+      if t0.text == "http"
+        req = if not args.is_empty then args[0] else json.null_val
+        return _eval_http ctx req
+
+  mut val = _parse_primary ctx
+  while not ctx.failed
+    if ctx.match_op "."
+      prop = ctx.next
+      if prop.kind != "id"
+        ctx.set_err "syntax error: expected property name after '.'" false
+        break
+      if prop.text == "trim" and (ctx.match_op "(")
+        _ = _parse_call_args ctx
+        val = json.from_str (_val_to_str val).trim
+      else
+        val = val.get prop.text
+    else
+      break
+  val
+
+def _parse_primary inout ctx:EvalCtx -> json.Json
+  t = ctx.next
+  if t.kind == "str"
+    return json.from_str t.text
+  if t.kind == "num"
+    return json.from_i64 (t.text.string.parse_i64 0)
+  if t.kind == "id"
+    if t.text == "true"
+      return json.from_bool true
+    if t.text == "false"
+      return json.from_bool false
+    if t.text == "null" or t.text == "undefined"
+      return json.null_val
+    if t.text == "router"
+      return json.from_entries [
+        ("url", json.from_str ctx.router.url),
+        ("user", json.from_str ctx.router.user),
+        ("password", json.from_str ctx.router.password),
+      ]
+    if let Some(v) = ctx.vars.get t.text
+      return v
+    ctx.set_err "ReferenceError: '${t.text}' is not defined" false
+    return json.null_val
+  if t.kind == "op" and t.text == "("
+    v = _parse_expr ctx
+    if not (ctx.match_op ")")
+      ctx.set_err "syntax error: expected ')'" false
+    return v
+  if t.kind == "op" and t.text == "["
+    mut arr: Array[json.Json] = []
+    if not (ctx.match_op "]")
+      while not ctx.failed
+        arr.push (_parse_expr ctx)
+        if ctx.match_op "]"
+          break
+        if not (ctx.match_op ",")
+          ctx.set_err "syntax error: expected ',' or ']'" false
+          break
+    return json.from_array arr
+  if t.kind == "op" and t.text == "{"
+    mut entries: Array[(String, json.Json)] = []
+    if not (ctx.match_op "}")
+      while not ctx.failed
+        kt = ctx.next
+        if kt.kind != "id" and kt.kind != "str"
+          ctx.set_err "syntax error: expected object property key" false
+          break
+        if not (ctx.match_op ":")
+          ctx.set_err "syntax error: expected ':' after property '${kt.text}'" false
+          break
+        entries.push (kt.text, _parse_expr ctx)
+        if ctx.match_op "}"
+          break
+        if not (ctx.match_op ",")
+          ctx.set_err "syntax error: expected ',' or '}'" false
+          break
+        if ctx.match_op "}"
+          break
+    return json.from_entries entries
+  ctx.set_err "syntax error: unexpected token '${t.text}'" false
+  json.null_val
+
+def _exec_stmt inout ctx:EvalCtx -> ()
+  while ctx.match_op ";"
+    ()
+  t = ctx.peek
+  if t.kind == "eof"
+    return ()
+  if t.kind == "id" and (t.text == "const" or t.text == "let" or t.text == "var")
+    _ = ctx.next
+    nm = ctx.next
+    if nm.kind != "id"
+      ctx.set_err "syntax error: expected variable name" false
+      return ()
+    if not (ctx.match_op "=")
+      ctx.set_err "syntax error: expected '=' in declaration of '${nm.text}'" false
+      return ()
+    val = _parse_expr ctx
+    ctx.vars[nm.text] = val
+    _ = ctx.match_op ";"
+    return ()
+  if t.kind == "id" and t.text == "return"
+    _ = ctx.next
+    if ctx.peek.kind == "eof" or (ctx.peek.kind == "op" and ctx.peek.text == ";")
+      ctx.ret_val = json.null_val
+    else
+      ctx.ret_val = _parse_expr ctx
+    ctx.returned = true
+    _ = ctx.match_op ";"
+    return ()
+  if t.kind == "id" and t.text == "throw"
+    _ = ctx.next
+    val = _parse_expr ctx
+    if not ctx.failed
+      if ((val.get "__err__").as_bool ?? false)
+        msg = (val.get "message").as_str ?? ""
+        bp = (val.get "badPassword").as_bool ?? false
+        ctx.set_err msg bp
+      else
+        ctx.set_err (_val_to_str val) false
+    _ = ctx.match_op ";"
+    return ()
+  _ = _parse_expr ctx
+  if not ctx.failed
+    nxt = ctx.peek
+    if nxt.kind != "eof" and (not (nxt.kind == "op" and nxt.text == ";"))
+      ctx.set_err "syntax error: unexpected token '${nxt.text}'" false
+      return ()
+    _ = ctx.match_op ";"
+
+def _eval_custom_script code:String router:RouterConfig -> Outcome
+  toks = match _tokenize code
+    Ok(ts) -> ts
+    Err(e) -> return Outcome.failed e []
+  mut ctx = EvalCtx
+    toks
+    pos: 0
+    router
+    sess: RouterSession.new router.url
+    vars: Dict.new ()
+    returned: false
+    ret_val: json.null_val
+    failed: false
+    err_msg: ""
+    bad_pw: false
+  while (not ctx.failed) and (not ctx.returned) and ctx.peek.kind != "eof"
+    _exec_stmt ctx
+  if ctx.failed
+    return Outcome { ok: false, value: json.null_val, message: Some ctx.err_msg, bad_password: ctx.bad_pw, logs: ctx.sess.logs }
+  Outcome.succeeded ctx.ret_val ctx.sess.logs
+
+pub def run_blocking code:String router:RouterConfig _time_limit_ms:i64 -> Outcome
+  if code.length > MAX_SCRIPT_BYTES
+    return Outcome.failed "script exceeds size limit" []
+  tr = code.trim
+  if tr == DEFAULT_ON.trim
+    return router_netgear.turn_on router
+  if tr == DEFAULT_OFF.trim
+    return router_netgear.turn_off router
+  if tr == DEFAULT_STATUS.trim
+    return router_netgear.check_status router
+  _eval_custom_script code router
+
+## Run a script on its own thread (the HTTP helper blocks) and wait for it.
+pub def run code:String router:RouterConfig -> Outcome
+  t = spawn fn () -> Outcome
+    run_blocking code router TIME_LIMIT
+  t.join
+
+@test
+def test_returns_values_and_logs -> ()
+  cfg = RouterConfig { url: "http://127.0.0.1:9", user: "admin", password: "pw" }
+  o = run_blocking "console.log('hi', 1, {a: 2}); return router.user === 'admin' && btoa('pw') === 'cHc=';" cfg TIME_LIMIT
+  assert o.ok
+  assert_eq o.value.as_bool (Some true)
+  assert_eq o.logs ["hi 1 {\"a\":2}"]
+  o2 = run_blocking "return atob(btoa('hello'))" cfg TIME_LIMIT
+  assert o2.ok
+  assert_eq o2.value.as_str (Some "hello")
+  o3 = run_blocking "await sleep(1); return null;" cfg TIME_LIMIT
+  assert o3.ok
+
+test "returns_values_and_logs"
+  test_returns_values_and_logs
+
+@test
+def test_errors_come_back_as_messages -> ()
+  cfg = RouterConfig { url: "http://127.0.0.1:9", user: "admin", password: "pw" }
+  o = run_blocking "throw new Error('nope')" cfg TIME_LIMIT
+  assert (not o.ok)
+  assert_eq o.message (Some "nope")
+  assert (not o.bad_password)
+  o2 = run_blocking "throw new RouterError('refused', true)" cfg TIME_LIMIT
+  assert (not o2.ok)
+  assert_eq o2.message (Some "refused")
+  assert o2.bad_password
+  o3 = run_blocking "this is not javascript" cfg TIME_LIMIT
+  assert ((not o3.ok) and o3.message.is_some)
+
+test "errors_come_back_as_messages"
+  test_errors_come_back_as_messages
+
+@test
+def test_default_scripts_compile -> ()
+  cfg = RouterConfig { url: "http://127.0.0.1:9", user: "admin", password: "pw" }
+  for code in [DEFAULT_ON, DEFAULT_OFF, DEFAULT_STATUS]
+    o = run_blocking code cfg 2000
+    assert (not o.ok)
+    assert o.message.is_some
+
+test "default_scripts_compile"
+  test_default_scripts_compile

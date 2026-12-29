@@ -1,0 +1,284 @@
+## "My parent is here": checking an administrator's password through PAM and POSIX passwd/group (pure BenLang FFI).
+import ffi
+import fs
+import libc
+import string
+
+const PAM_SUCCESS: i64 = 0
+const PAM_BUF_ERR: i64 = 5
+const PAM_CONV_ERR: i64 = 19
+const PAM_PROMPT_ECHO_OFF: i64 = 1
+const PAM_PROMPT_ECHO_ON: i64 = 2
+
+def _open_libpam -> i64
+  unsafe
+    mut h = ffi.dlopen ""
+    if h != 0 and (ffi.dlsym h "pam_start") != 0
+      return h
+    h = ffi.dlopen "libpam.so.0"
+    if h != 0
+      return h
+    ffi.dlopen "libpam.so"
+
+def _open_libc -> i64
+  unsafe
+    mut h = ffi.dlopen ""
+    if h != 0 and (ffi.dlsym h "getpwnam_r") != 0
+      return h
+    ffi.dlopen "libc.so.6"
+
+## C ABI callback for `struct pam_conv.conv`.
+def _pam_pw_conv num_msg_raw:i64 msg:i64 resp:i64 appdata_ptr:i64 -> i64
+  num_msg = libc.c_i32 num_msg_raw
+  if num_msg <= 0 or msg == 0 or resp == 0
+    return PAM_CONV_ERR
+  replies = libc.calloc num_msg 16
+  if replies == 0
+    return PAM_BUF_ERR
+  unsafe
+    mut i: i64 = 0
+    while i < num_msg
+      mp = ffi.read_i64 msg (i * 8)
+      if mp != 0
+        style = ffi.read_i32 mp 0
+        if style == PAM_PROMPT_ECHO_OFF or style == PAM_PROMPT_ECHO_ON
+          dup = if appdata_ptr != 0 then libc.strdup appdata_ptr else ffi.cstr ""
+          ffi.write_i64 replies (i * 16) dup
+      i += 1
+    ffi.write_i64 resp 0 replies
+  PAM_SUCCESS
+
+## Check `user`'s password with the PAM `service`. `confdir` replaces /etc/pam.d, for tests.
+pub def authenticate service:String confdir:Option[String] user:String password:String -> Result[(), String]
+  hp = _open_libpam
+  if hp == 0
+    return Err "libpam unavailable"
+  cd_s = confdir ?? ""
+  mut err = ""
+  unsafe
+    fn_start = ffi.dlsym hp "pam_start"
+    fn_start_cd = ffi.dlsym hp "pam_start_confdir"
+    fn_auth = ffi.dlsym hp "pam_authenticate"
+    fn_acct = ffi.dlsym hp "pam_acct_mgmt"
+    fn_end = ffi.dlsym hp "pam_end"
+    fn_err = ffi.dlsym hp "pam_strerror"
+    if fn_start == 0 or fn_auth == 0 or fn_acct == 0 or fn_end == 0
+      return Err "libpam symbols unavailable"
+
+    cs = ffi.cstr service
+    cc = ffi.cstr cd_s
+    cu = ffi.cstr user
+    cp = ffi.cstr password
+    conv = ffi.alloc 16
+    pamh_box = ffi.alloc 8
+    if cs != 0 and cc != 0 and cu != 0 and cp != 0 and conv != 0 and pamh_box != 0
+      ffi.write_i64 conv 0 (ffi.fn_ptr _pam_pw_conv)
+      ffi.write_i64 conv 8 cp
+      ffi.write_i64 pamh_box 0 0
+      mut rc: i64 = 0
+      if (not cd_s.is_empty) and fn_start_cd != 0
+        rc = libc.c_i32 (ffi.call5 fn_start_cd cs cu conv cc pamh_box)
+      else
+        rc = libc.c_i32 (ffi.call4 fn_start cs cu conv pamh_box)
+      if rc != PAM_SUCCESS
+        err = "pam_start failed ($rc)"
+      else
+        pamh = ffi.read_i64 pamh_box 0
+        rc = libc.c_i32 (ffi.call2 fn_auth pamh 0)
+        if rc == PAM_SUCCESS
+          rc = libc.c_i32 (ffi.call2 fn_acct pamh 0)
+        if rc != PAM_SUCCESS
+          if fn_err != 0
+            mp = ffi.call2 fn_err pamh rc
+            if mp != 0
+              err = ffi.read_cstr mp
+          if err.is_empty
+            err = "authentication failed"
+          _ = ffi.call2 fn_end pamh rc
+        else
+          _ = ffi.call2 fn_end pamh PAM_SUCCESS
+    else
+      err = "out of memory"
+    if pamh_box != 0
+      ffi.free pamh_box
+    if conv != 0
+      ffi.free conv
+    if cp != 0
+      ffi.free cp
+    if cu != 0
+      ffi.free cu
+    if cc != 0
+      ffi.free cc
+    if cs != 0
+      ffi.free cs
+  if not err.is_empty
+    return Err err
+  Ok ()
+
+## The members listed for `group` in the group database (supplementary + primary GID).
+pub def group_members group:String -> Array[String]
+  mut out: Array[String] = []
+  if group.is_empty
+    return out
+  lc = _open_libc
+  if lc == 0
+    return out
+  unsafe
+    fn_getgrnam_r = ffi.dlsym lc "getgrnam_r"
+    fn_setpwent = ffi.dlsym lc "setpwent"
+    fn_getpwent = ffi.dlsym lc "getpwent"
+    fn_endpwent = ffi.dlsym lc "endpwent"
+    if fn_getgrnam_r == 0
+      return out
+    cg = ffi.cstr group
+    gr_buf = ffi.alloc 64
+    str_buf = ffi.alloc 16384
+    out_ptr = ffi.alloc 8
+    mut found = false
+    mut wanted_gid: i64 = 0
+    if cg != 0 and gr_buf != 0 and str_buf != 0 and out_ptr != 0
+      ffi.memset gr_buf 0 64
+      ffi.write_i64 out_ptr 0 0
+      rc = libc.c_i32 (ffi.call5 fn_getgrnam_r cg gr_buf str_buf 16384 out_ptr)
+      res_p = ffi.read_i64 out_ptr 0
+      if rc == 0 and res_p != 0
+        found = true
+        wanted_gid = ffi.read_u32 gr_buf 16
+        gr_mem = ffi.read_i64 gr_buf 24
+        if gr_mem != 0
+          mut idx: i64 = 0
+          while true
+            mp = ffi.read_i64 gr_mem (idx * 8)
+            if mp == 0
+              break
+            mname = (ffi.read_cstr mp).trim
+            if not mname.is_empty
+              out.push mname
+            idx += 1
+    if out_ptr != 0
+      ffi.free out_ptr
+    if str_buf != 0
+      ffi.free str_buf
+    if gr_buf != 0
+      ffi.free gr_buf
+    if cg != 0
+      ffi.free cg
+    if found and fn_setpwent != 0 and fn_getpwent != 0 and fn_endpwent != 0
+      _ = ffi.call0 fn_setpwent
+      while true
+        pw = ffi.call0 fn_getpwent
+        if pw == 0
+          break
+        pw_gid = ffi.read_u32 pw 20
+        if pw_gid == wanted_gid
+          np = ffi.read_i64 pw 0
+          if np != 0
+            uname = (ffi.read_cstr np).trim
+            if not uname.is_empty
+              out.push uname
+      _ = ffi.call0 fn_endpwent
+  out
+
+## Accounts people sign in to: regular UIDs with a real login shell.
+pub def human_accounts -> Array[String]
+  mut out: Array[String] = []
+  lc = _open_libc
+  if lc == 0
+    return out
+  unsafe
+    fn_setpwent = ffi.dlsym lc "setpwent"
+    fn_getpwent = ffi.dlsym lc "getpwent"
+    fn_endpwent = ffi.dlsym lc "endpwent"
+    if fn_setpwent == 0 or fn_getpwent == 0 or fn_endpwent == 0
+      return out
+    _ = ffi.call0 fn_setpwent
+    while true
+      pw = ffi.call0 fn_getpwent
+      if pw == 0
+        break
+      uid = ffi.read_u32 pw 16
+      if uid >= 1000 and uid < 65534
+        sh_p = ffi.read_i64 pw 40
+        sh = if sh_p != 0 then ffi.read_cstr sh_p else ""
+        nologin = (sh.ends_with "nologin") or (sh.ends_with "false")
+        if not nologin
+          np = ffi.read_i64 pw 0
+          if np != 0
+            uname = (ffi.read_cstr np).trim
+            if not uname.is_empty
+              out.push uname
+    _ = ffi.call0 fn_endpwent
+  out
+
+## Whether `user` belongs to `group`, as a primary or supplementary group.
+pub def in_group user:String group:String -> bool
+  if user.is_empty or group.is_empty
+    return false
+  mut pw = libc.passwd {}
+  mut pw_res: i64 = 0
+  if (libc.getpwnam_r user pw 0 16384 pw_res) != 0 or pw_res == 0
+    return false
+  primary = pw.pw_gid
+
+  mut gr = libc.group {}
+  mut gr_res: i64 = 0
+  if (libc.getgrnam_r group gr 0 16384 gr_res) != 0 or gr_res == 0
+    return false
+  wanted = gr.gr_gid
+
+  mut found = false
+  mut n: i64 = 256
+  unsafe
+    mut gbuf = ffi.alloc (n * 4)
+    if gbuf == 0
+      return false
+    ffi.memset gbuf 0 (n * 4)
+    mut rc = libc.getgrouplist user primary gbuf n
+    if rc < 0
+      ffi.free gbuf
+      alloc_n = if n > 0 then n else 1
+      gbuf = ffi.alloc (alloc_n * 4)
+      if gbuf == 0
+        return false
+      ffi.memset gbuf 0 (alloc_n * 4)
+      rc = libc.getgrouplist user primary gbuf n
+      if rc < 0
+        ffi.free gbuf
+        return false
+    mut i: i64 = 0
+    while i < n
+      if (ffi.read_u32 gbuf (i * 4)) == wanted
+        found = true
+        break
+      i += 1
+    ffi.free gbuf
+  found
+
+@test
+def test_group_lookup -> ()
+  assert (in_group "root" "root")
+  assert (not (in_group "root" "no-such-group-screentime"))
+  assert (not (in_group "no-such-user-screentime" "root"))
+
+test "group_lookup"
+  test_group_lookup
+
+@test
+def test_group_members_and_human_accounts -> ()
+  root_members = group_members "root"
+  assert (root_members.any (fn (u) = u == "root"))
+  assert (group_members "no-such-group-screentime").is_empty
+  humans = human_accounts
+  assert (not (humans.any (fn (u) = u == "root")))
+
+test "group_members_and_human_accounts"
+  test_group_members_and_human_accounts
+
+@test
+def test_pam_authenticate_bad_user -> ()
+  dir = fs.TempDir.new.unwrap
+  res = authenticate "screentime-test-nonexistent" (Some dir.path.display) "no-such-user-screentime" "wrong-pass"
+  assert res.is_err
+
+test "pam_authenticate_bad_user"
+  test_pam_authenticate_bad_user

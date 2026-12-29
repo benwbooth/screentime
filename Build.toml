@@ -1,10 +1,34 @@
 [package]
 name = "screentime_ben"
 version = "1.0.0"
-entry = "src/main.ben"
+entry = "src/crates/server/src/main.ben"
 
 [build]
-backend = "cpp26"
-compiler = "g++"
+backend = "llvm"
+compiler = "clang"
 
 [dependencies]
+
+[link]
+libs = [
+  "/ben/store/curl-curl-8_23_0-sgpmfq3dgp0yyxsrn6yy8nwsj5fj77xv/lib/libcurl.so.4",
+  "/ben/store/openssl-openssl-4.1.1-l955dfc7ck07lgg87l9s09y827jlpsa1/lib/libcrypto.so.4",
+  "/ben/store/openssl-openssl-4.1.1-l955dfc7ck07lgg87l9s09y827jlpsa1/lib/libssl.so.4",
+  "/ben/store/linux-pam-1.7.4-2x35r81j5ywp6h71vnwajq5fb95jgh2l/lib/libpam.so.0"
+]
+
+# ── Apps: `ben dev` watches, builds, installs and launches these (see `ben dev help`) ──
+
+[[app]]
+id = "screentime"
+name = "Screen Time"
+comment = "Screen time limits and requests (deployed after every build, opens in the browser)"
+bin = "screentime-server"
+entry = "src/crates/server/src/main.ben"
+icon = "icons/screentime.svg"
+desktop_id = "screentime-dev"
+categories = "Utility;"
+url = "https://screentime.benwbooth-nixos.duckdns.org/"
+build_only = true
+autostart = true
+env = ["SCREENTIME_WEB_DIR=/home/ben/src/screentime/web"]
