@@ -160,16 +160,23 @@ def _is_space b:i64 -> bool
   b == 32 or b == 9 or b == 10 or b == 13
 
 ## Extracts the digits after `/apply.cgi?/WLG_adv.htm timestamp=` or `%20timestamp=`.
+## Loops over all occurrences because Netgear's inline JS contains
+## `"/apply.cgi?/WLG_adv.htm timestamp="+ts` before the real `<form>` action.
 pub def extract_form_token html:String -> Option[String]
+  n = html.length
   for pat in ["/apply.cgi?/WLG_adv.htm timestamp=", "/apply.cgi?/WLG_adv.htm%20timestamp="]
-    idx = str_index_of html pat
-    if idx >= 0
-      start = idx + pat.length
+    mut search_from: i64 = 0
+    while search_from < n
+      rel = str_index_of html[search_from:] pat
+      if rel < 0
+        break
+      start = search_from + rel + pat.length
       mut end = start
-      while end < html.length and (_is_digit (str_byte_at html end))
+      while end < n and (_is_digit (str_byte_at html end))
         end += 1
       if end > start
         return Some html[start:end]
+      search_from = start
   None
 
 ## Extracts single-digit radio flag from `var <name> = '1'` / `"0"`.
@@ -431,6 +438,8 @@ def test_encode_twice_and_parsers -> ()
   assert_eq (extract_radio_var html "con_endis_wla_radio") "0"
   html2 = "<form action=\"/apply.cgi?/WLG_adv.htm%20timestamp=12345\">"
   assert_eq (extract_form_token html2) (Some "12345")
+  html_js_first = "cf.action=\"/apply.cgi?/WLG_adv.htm timestamp=\"+ts; <form action=\"/apply.cgi?/WLG_adv.htm timestamp=4078033424485\">"
+  assert_eq (extract_form_token html_js_first) (Some "4078033424485")
   assert_eq (extract_form_token "<input type=\"password\">") None
 
 test "encode_twice_and_parsers"
