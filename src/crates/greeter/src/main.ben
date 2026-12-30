@@ -1,6 +1,298 @@
-## Auto-ported from main.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+## Screentime greetd greeter: greetd_ipc login flow over $GREETD_SOCK
+## and screentime daemon status / "Request more time" / parent override over CLIENT_SOCKET.
+import env
+import fs
+import json
+import net
+import os
+import process
+import rpassword
+import screentime_common
+from net import UnixListener
+from net import UnixStream
+from screentime_common import CLIENT_SOCKET
+from screentime_common import Decision
+from screentime_common import SocketRequest
+from screentime_common import SocketResponse
 
-def main -> Result[(), String]
-  print "screentime greeter (stub)"
+const USAGE: String = "usage:\n  screentime-greeter                       interactive login with screentime check & time request\n  screentime-greeter --users               list limited accounts and status\n  screentime-greeter --status USER         check login status for USER\n  screentime-greeter --request USER [MINUTES] [REASON...]  request more time\n  screentime-greeter --login USER [CMD...] log in USER via $GREETD_SOCK"
+
+def screentime_socket_path -> String
+  (env.get "SCREENTIME_SOCKET") ?? CLIENT_SOCKET
+
+def send_screentime_at sock_path:String request:SocketRequest -> Result[SocketResponse, String]
+  stream_r = UnixStream.connect sock_path
+  if stream_r.is_err
+    return Err "connecting to $sock_path: ${stream_r.unwrap_err}"
+  mut stream = stream_r.unwrap
+  mut line = "${request.to_json}\n"
+  (stream.write_all line)?
+  mut reply = ""
+  (stream.read_line reply)?
+  res: Result[SocketResponse, String] = json.try_parse reply
+  res
+
+def send_screentime request:SocketRequest -> Result[SocketResponse, String]
+  send_screentime_at (screentime_socket_path ()) request
+
+## ── greetd_ipc sync-codec framing (4-byte native LE u32 length + UTF-8 JSON) ─
+
+pub def greetd_encode_frame payload:String -> Array[u8]
+  n = payload.length
+  mut out: Array[u8] = [
+    (n & 255) as u8,
+    ((n >> 8) & 255) as u8,
+    ((n >> 16) & 255) as u8,
+    ((n >> 24) & 255) as u8
+  ]
+  mut i: i64 = 0
+  while i < n
+    out.push ((str_byte_at payload i) as u8)
+    i += 1
+  out
+
+pub def greetd_read_frame stream:UnixStream -> Result[String, String]
+  mut hdr: Array[u8] = [0 as u8, 0 as u8, 0 as u8, 0 as u8]
+  (stream.read_exact hdr)?
+  len = (hdr[0] as i64) | ((hdr[1] as i64) << 8) | ((hdr[2] as i64) << 16) | ((hdr[3] as i64) << 24)
+  if len < 0 or len > 1048576
+    return Err "invalid greetd IPC frame length: $len"
+  if len == 0
+    return Ok ""
+  mut body: Array[u8] = [0 as u8; len]
+  (stream.read_exact body)?
+  mut out = ""
+  mut i: i64 = 0
+  while i < len
+    out += str_from_byte (body[i] as i64)
+    i += 1
+  Ok out
+
+pub def greetd_roundtrip stream:UnixStream req_json:String -> Result[json.Json, String]
+  frame = greetd_encode_frame req_json
+  (stream.write_bytes frame)?
+  raw = (greetd_read_frame stream)?
+  json.try_parse raw
+
+def greetd_cancel stream:UnixStream -> ()
+  _ = greetd_roundtrip stream "{\"type\":\"cancel_session\"}"
+
+def prompt_line label:String -> Result[String, String]
+  print "$label"
+  mut s = ""
+  (fs.stdin.read_line s)?
+  Ok s.trim
+
+def build_cmd_json cmd:Array[String] -> String
+  mut parts: Array[String] = []
+  for c in cmd
+    parts.push (json.quote c)
+  "[${parts.join ","}]"
+
+def run_greetd_login sock_path:String username:String cmd:Array[String] -> Result[(), String]
+  stream_r = UnixStream.connect sock_path
+  if stream_r.is_err
+    return Err "connecting to greetd socket $sock_path: ${stream_r.unwrap_err}"
+  stream = stream_r.unwrap
+  mut resp = (greetd_roundtrip stream "{\"type\":\"create_session\",\"username\":${json.quote username}}")?
+
+  mut done = false
+  while not done
+    rtype = (resp.get "type").to_str
+    if rtype == "success"
+      done = true
+    elif rtype == "auth_message"
+      mtype = (resp.get "auth_message_type").to_str
+      msg = (resp.get "auth_message").to_str
+      mut answer_json = "null"
+      if mtype == "visible"
+        ans = (prompt_line "$msg ")?
+        answer_json = json.quote ans
+      elif mtype == "secret"
+        ans = (rpassword.prompt_password "$msg ")?
+        answer_json = json.quote ans
+      elif mtype == "info"
+        print "$msg"
+      elif mtype == "error"
+        eprint "$msg"
+      resp = (greetd_roundtrip stream "{\"type\":\"post_auth_message_response\",\"response\":$answer_json}")?
+    elif rtype == "error"
+      desc = (resp.get "description").to_str
+      greetd_cancel stream
+      return Err "greetd authentication error: $desc"
+    else
+      greetd_cancel stream
+      return Err "unexpected greetd response: $rtype"
+
+  session_cmd = if cmd.is_empty then ["sh", "-l"] else cmd
+  start_req = "{\"type\":\"start_session\",\"cmd\":${build_cmd_json session_cmd},\"env\":[]}"
+  sresp = (greetd_roundtrip stream start_req)?
+  stype = (sresp.get "type").to_str
+  if stype != "success"
+    desc = (sresp.get "description").to_str
+    greetd_cancel stream
+    return Err "greetd start_session failed: $desc"
   Ok ()
 
+def handle_denied_user username:String reason:String -> Result[bool, String]
+  print "Screen time limit for $username: $reason"
+  print "Options: [r] Request more time, [p] Parent override, [q] Cancel"
+  choice = (prompt_line "Choice [r/p/q]: ")?
+  lo = choice.to_lower
+  if lo == "r" or lo == "request"
+    mins_s = (prompt_line "Minutes requested (optional): ")?
+    mut mins: Option[u32] = None
+    if not mins_s.is_empty
+      mins = mins_s.parse[u32]
+    why_s = (prompt_line "Reason (optional): ")?
+    why: Option[String] = if why_s.is_empty then None else (Some why_s)
+    rep = (send_screentime (SocketRequest.RequestTime username mins why))?
+    match rep
+      SocketResponse.RequestSent -> print "Request sent to parent."
+      SocketResponse.RequestQueued -> print "Request saved; it will be sent when the server is reachable."
+      SocketResponse.Error(msg) -> return Err msg
+      _ -> print "Request submitted."
+    return Ok false
+  if lo == "p" or lo == "parent"
+    mins_s = (prompt_line "Minutes to grant: ")?
+    mp = mins_s.parse[u32]
+    if mp.is_none
+      return Err "minutes must be a positive number"
+    admin = (prompt_line "Parent account: ")?
+    pw = (rpassword.prompt_password "Parent password: ")?
+    rep = (send_screentime (SocketRequest.ParentGrant username mp.unwrap admin pw))?
+    match rep
+      SocketResponse.Granted(m) ->
+        print "Approved $m additional minutes."
+        return Ok true
+      SocketResponse.Error(msg) -> return Err msg
+      _ -> return Err "unexpected response to parent override"
+  Ok false
+
+def check_before_login username:String -> Result[bool, String]
+  rep_r = send_screentime (SocketRequest.CheckLogin username)
+  if rep_r.is_err
+    ## If screentime daemon is unreachable, fail open to PAM/greetd so PAM enforces policy.
+    return Ok true
+  rep = rep_r.unwrap
+  match rep
+    SocketResponse.Decision(decision, _used) ->
+      match decision
+        Decision.Allowed(_) -> Ok true
+        Decision.Denied(reason) -> handle_denied_user username "$reason"
+    SocketResponse.Unmanaged -> Ok true
+    SocketResponse.Error(msg) -> Err msg
+    _ -> Ok true
+
+def print_users -> Result[(), String]
+  rep = (send_screentime SocketRequest.ListUsers)?
+  match rep
+    SocketResponse.Users(users) ->
+      for u in users
+        print "${u.username}: ${u.used_minutes}m used (${u.decision})"
+      Ok ()
+    SocketResponse.Error(msg) -> Err msg
+    _ -> Ok ()
+
+def main -> Result[(), String]
+  args = env.args.skip 1
+  if args.length >= 1 and (args[0] == "--help" or args[0] == "-h")
+    print USAGE
+    return Ok ()
+  if args.length == 1 and args[0] == "--users"
+    return print_users ()
+  if args.length == 2 and args[0] == "--status"
+    rep = (send_screentime (SocketRequest.Status args[1]))?
+    match rep
+      SocketResponse.Decision(decision, used) ->
+        print "${args[1]}: $decision ($used minutes used today)"
+      SocketResponse.Unmanaged ->
+        print "${args[1]}: unmanaged"
+      SocketResponse.Error(msg) ->
+        return Err msg
+      _ -> ()
+    return Ok ()
+  if args.length >= 2 and args[0] == "--request"
+    user = args[1]
+    mut mins: Option[u32] = None
+    mut reason_parts: Array[String] = []
+    if args.length >= 3
+      mp = args[2].parse[u32]
+      if mp.is_some
+        mins = mp
+        mut i: i64 = 3
+        while i < args.length
+          reason_parts.push args[i]
+          i += 1
+      else
+        mut i: i64 = 2
+        while i < args.length
+          reason_parts.push args[i]
+          i += 1
+    reason: Option[String] = if reason_parts.is_empty then None else (Some (reason_parts.join " "))
+    rep = (send_screentime (SocketRequest.RequestTime user mins reason))?
+    match rep
+      SocketResponse.RequestSent -> print "Request sent."
+      SocketResponse.RequestQueued -> print "Request queued."
+      SocketResponse.Error(msg) -> return Err msg
+      _ -> ()
+    return Ok ()
+
+  mut username = ""
+  mut cmd: Array[String] = []
+  if args.length >= 2 and args[0] == "--login"
+    username = args[1]
+    mut i: i64 = 2
+    while i < args.length
+      cmd.push args[i]
+      i += 1
+  else
+    _ = print_users ()
+    username = (prompt_line "Username: ")?
+    if username.is_empty
+      return Err "username is required"
+
+  allowed = (check_before_login username)?
+  if not allowed
+    return Ok ()
+
+  sock_opt = env.get "GREETD_SOCK"
+  if sock_opt.is_none
+    return Err "GREETD_SOCK is not set"
+  run_greetd_login sock_opt.unwrap username cmd
+
+@test
+def _test_greetd_ipc_framing -> ()
+  payload = "{\"type\":\"create_session\",\"username\":\"alice\"}"
+  frame = greetd_encode_frame payload
+  assert_eq frame.length (4 + payload.length)
+  assert_eq (frame[0] as i64) (payload.length & 255)
+  assert_eq (frame[1] as i64) ((payload.length >> 8) & 255)
+  assert_eq (frame[2] as i64) 0
+  assert_eq (frame[3] as i64) 0
+
+@test
+def _test_greetd_ipc_socket_roundtrip -> ()
+  sock = "/tmp/screentime-greeter-test-${os.getpid}.sock"
+  _ = fs.remove_file sock
+  listener = (UnixListener.bind sock).unwrap
+  spawn fn ()
+    if let Ok(conn) = listener.accept
+      req_s = (greetd_read_frame conn).unwrap
+      req_j = json.parse req_s
+      assert_eq ((req_j.get "type").to_str) "create_session"
+      assert_eq ((req_j.get "username").to_str) "alice"
+      _ = conn.write_bytes (greetd_encode_frame "{\"type\":\"success\"}")
+      req2_s = (greetd_read_frame conn).unwrap
+      req2_j = json.parse req2_s
+      assert_eq ((req2_j.get "type").to_str) "start_session"
+      _ = conn.write_bytes (greetd_encode_frame "{\"type\":\"success\"}")
+  res = run_greetd_login sock "alice" ["arbor"]
+  _ = fs.remove_file sock
+  assert res.is_ok
+
+test "greetd_ipc_framing"
+  _test_greetd_ipc_framing
+
+test "greetd_ipc_socket_roundtrip"
+  _test_greetd_ipc_socket_roundtrip

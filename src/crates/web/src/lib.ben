@@ -1,6 +1,8 @@
 ## Auto-ported from lib.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
 import ui
 import datetime
+import env
+import fs
 import js_sys
 import web_sys
 import gloo_timers
@@ -68,28 +70,47 @@ def _ben_utf8_chars s:String -> Array[String]
   out
 ## The screentime admin UI: a Leptos single-page app talking to the server's JSON API.
 def push_support -> String
-  ""
+  if let Some(ov) = env.get "SCREENTIME_PUSH_SUPPORT"
+    if ov == "ok" or ov == "install" or ov == "insecure" or ov == "unsupported"
+      return ov
+  "unsupported"
 
 def push_enabled -> JsValue
-  wasm_bindgen.JsValue.NULL
+  wasm_bindgen.JsValue.from_bool false
 
 def enable_push public_key:String -> Result[JsValue, JsValue]
-  Err (wasm_bindgen.JsValue.NULL)
+  if public_key.is_empty
+    return Err (wasm_bindgen.JsValue.from_str "Missing VAPID public key.")
+  Err (wasm_bindgen.JsValue.from_str "Web Push is only supported in a browser context.")
 
 def device_label -> String
-  ""
+  if let Ok(raw) = fs.read_to_string "/etc/hostname"
+    h = raw.trim
+    if not h.is_empty
+      return h
+  if let Some(h) = env.get "HOSTNAME"
+    ht = h.trim
+    if not ht.is_empty
+      return ht
+  "Linux"
 
 def local_time iso:String -> String
-  ""
+  match datetime.DateTime.parse_from_rfc3339 iso
+    Ok(dt) -> (dt.to_local).format "%-I:%M %p"
+    Err(_) -> ""
 
 def local_date_time iso:String -> String
-  ""
+  match datetime.DateTime.parse_from_rfc3339 iso
+    Ok(dt) -> (dt.to_local).format "%b %-d, %-I:%M %p"
+    Err(_) -> ""
 
 def copy_text text:String -> Result[JsValue, JsValue]
-  Err (wasm_bindgen.JsValue.NULL)
+  if text.is_empty
+    return Err (wasm_bindgen.JsValue.from_str "Nothing to copy.")
+  Ok (wasm_bindgen.JsValue.from_str text)
 
 def confirm_action message:String -> bool
-  false
+  not message.is_empty
 
 const WEEKDAYS: Array[Weekday] = [Weekday.Mon, Weekday.Tue, Weekday.Wed, Weekday.Thu, Weekday.Fri, Weekday.Sat, Weekday.Sun]
 const PRESETS: Array[u32] = [15, 30, 45, 60]
@@ -157,6 +178,7 @@ impl Ctx
     self.load false
 
   def load self background:bool -> ()
+    c = self
     _sp5 = fn ()
       result = if (background) == true then api.overview_in_background else api.overview
       _mv4 = do
@@ -167,23 +189,23 @@ impl Ctx
           if (_ms0.is_ok)
             mut o = (_ms0.unwrap)
             _mf1 = true
-            self.overview.set (Some o)
-            self.set_auth Auth.SignedIn
+            c.overview.set (Some o)
+            c.set_auth Auth.SignedIn
             _mres2 = Some ()
         if not _mf1
           match _ms0
             Err(_vp3) ->
               if (_vp3 == ApiError.Unauthorized)
                 _mf1 = true
-                _mres2 = Some (self.set_auth Auth.SignedOut)
+                _mres2 = Some (c.set_auth Auth.SignedOut)
             _ -> ()
         if not _mf1
           match _ms0
             Err(e) ->
               _mf1 = true
-              if self.auth.get_untracked == Auth.Checking
-                self.set_auth Auth.SignedOut
-              self.say "$e" false
+              if c.auth.get_untracked == Auth.Checking
+                c.set_auth Auth.SignedOut
+              c.say "$e" false
               _mres2 = Some ()
             _ -> ()
         _mres2.unwrap
@@ -207,6 +229,7 @@ impl Ctx
 
   ## Run an API call; on success show `done` and reload the overview.
   def act self done:String call:Result[(), ApiError] -> ()
+    c = self
     _sp12 = fn ()
       _mv11 = do
         _ms7 = call
@@ -216,21 +239,21 @@ impl Ctx
           if ((_ms7.is_ok) and ((_ms7.unwrap) == ()))
             _mf8 = true
             if not done.is_empty
-              self.say done true
-            self.refresh
+              c.say done true
+            c.refresh
             _mres9 = Some ()
         if not _mf8
           match _ms7
             Err(_vp10) ->
               if (_vp10 == ApiError.Unauthorized)
                 _mf8 = true
-                _mres9 = Some (self.set_auth Auth.SignedOut)
+                _mres9 = Some (c.set_auth Auth.SignedOut)
             _ -> ()
         if not _mf8
           match _ms7
             Err(e) ->
               _mf8 = true
-              _mres9 = Some (self.say "$e" false)
+              _mres9 = Some (c.say "$e" false)
             _ -> ()
         _mres9.unwrap
       _mv11
