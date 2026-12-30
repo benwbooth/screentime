@@ -149,11 +149,11 @@ function renderToday(ov) {
         el("div", { class: "picker" },
           ...PRESETS.map(m => el("button", {
             class: `chip${r.requested_minutes === m ? " suggested" : ""}`,
-            onclick: async () => { await api("POST", `/api/requests/${r.id}/resolve`, { granted_minutes: m }); showToast(`Gave ${m}m to ${r.username}`); refresh(); }
+            onclick: async () => { await api("POST", `/api/requests/${r.id}/resolve`, { minutes: m }); showToast(`Gave ${m}m to ${r.username}`); refresh(); }
           }, `+${m}m`)),
           el("button", {
             class: "chip no",
-            onclick: async () => { await api("POST", `/api/requests/${r.id}/resolve`, { granted_minutes: 0 }); showToast("Request denied"); refresh(); }
+            onclick: async () => { await api("POST", `/api/requests/${r.id}/resolve`, { minutes: 0 }); showToast("Request denied"); refresh(); }
           }, "No")
         )
       ));
@@ -162,9 +162,14 @@ function renderToday(ov) {
   }
 
   const grid = el("div", { class: "grid" });
+  const wifiOv = ov.wifi || null;
   for (const u of (ov.users || [])) {
     const st = decisionSummary(u);
     const locked = u.locks && u.locks.length > 0;
+    const routerInfo = u.wifi && wifiOv ? wifiOv.router : null;
+    const routerStateText = routerInfo
+      ? (routerInfo.on === true ? "Router: Wi-Fi on" : routerInfo.on === false ? "Router: Wi-Fi off" : "Router: status unknown")
+      : null;
     grid.appendChild(el("div", { class: "card" },
       el("div", { class: "kid-head" },
         el("div", { class: "avatar" }, (u.name || u.username || "?")[0].toUpperCase()),
@@ -173,8 +178,10 @@ function renderToday(ov) {
       el("ul", { class: "facts" },
         el("li", {}, `Used ${fmtMins(u.used_today || 0)}`),
         u.bonus_today ? el("li", {}, `Bonus ${u.bonus_today > 0 ? "+" : ""}${u.bonus_today}m`) : null,
-        locked ? el("li", {}, `Locked (${u.locks.join(", ")})`) : null
+        locked ? el("li", {}, `Locked (${u.locks.join(", ")})`) : null,
+        routerStateText ? el("li", {}, routerStateText) : null
       ),
+      routerInfo && routerInfo.last_error ? el("p", { class: "error" }, routerInfo.last_error) : null,
       el("div", { class: "label" }, "Add time"),
       el("div", { class: "picker" },
         ...PRESETS.map(m => el("button", {
@@ -190,7 +197,7 @@ function renderToday(ov) {
         el("button", {
           class: locked ? "primary" : "danger",
           onclick: async () => {
-            await api("PUT", `/api/users/${encodeURIComponent(u.username)}/lock`, { host: "*", locked: !locked });
+            await api("PUT", `/api/users/${encodeURIComponent(u.username)}/lock`, { computer: null, locked: !locked });
             showToast(locked ? `Unlocked ${u.name}` : `Locked ${u.name}`);
             refresh();
           }
@@ -198,7 +205,7 @@ function renderToday(ov) {
         !u.wifi ? el("button", {
           class: "ghost",
           onclick: async () => {
-            await api("POST", `/api/users/${encodeURIComponent(u.username)}/quick-lock`, { host: "*" });
+            await api("POST", `/api/users/${encodeURIComponent(u.username)}/quick-lock`, { computer: null });
             showToast(`Sent Lock now for ${u.name}`);
             refresh();
           }
@@ -227,7 +234,7 @@ function renderSchedules(ov) {
           class: "primary",
           onclick: async () => {
             const allowances = inputs.map(inp => inp.value === "" ? null : parseInt(inp.value, 10));
-            await api("PUT", `/api/users/${encodeURIComponent(u.username)}/allowances`, { allowances });
+            await api("PUT", `/api/users/${encodeURIComponent(u.username)}/allowances`, allowances);
             showToast(`Saved schedule for ${u.name}`);
             refresh();
           }
@@ -258,14 +265,21 @@ function renderSchedules(ov) {
 
 function renderHistory() {
   const frag = el("div", { class: "stack" }, el("div", { class: "page-head" }, el("h1", {}, "History")));
-  const days = (state.history && state.history.days) || [];
-  if (!days.length) {
+  const kids = Array.isArray(state.history) ? state.history : [];
+  const rows = [];
+  for (const k of kids) {
+    for (const d of (k.days || [])) {
+      if (d.minutes > 0) rows.push({ day: d.day, name: k.name || k.username, minutes: d.minutes });
+    }
+  }
+  rows.sort((a, b) => b.day.localeCompare(a.day) || a.name.localeCompare(b.name));
+  if (!rows.length) {
     frag.appendChild(el("div", { class: "card" }, el("p", { class: "empty" }, "No recorded usage yet.")));
     return frag;
   }
   const list = el("div", { class: "card list" });
-  for (const row of days) {
-    list.appendChild(el("div", { class: "list-row" }, el("strong", {}, `${row.day} — ${row.username}`), el("span", {}, fmtMins(row.minutes))));
+  for (const row of rows) {
+    list.appendChild(el("div", { class: "list-row" }, el("strong", {}, `${row.day} — ${row.name}`), el("span", {}, fmtMins(row.minutes))));
   }
   frag.appendChild(list);
   return frag;
@@ -351,15 +365,34 @@ function renderAccount() {
 }
 
 function renderSettings(ov) {
-  const w = ov.wifi || { enabled: false, router_url: "http://192.168.1.1", router_user: "admin", password_set: false };
+  const w = ov.wifi || { enabled: false, router_url: "http://192.168.1.1", router_user: "admin", password_set: false, router: {} };
+  const r = w.router || {};
   const en = el("input", { type: "checkbox", checked: !!w.enabled });
   const url = el("input", { type: "text", value: w.router_url || "" });
   const usr = el("input", { type: "text", value: w.router_user || "" });
   const pw = el("input", { type: "password", placeholder: w.password_set ? "Password set (leave blank to keep)" : "Router password" });
+  const statusLine = r.on === true ? "Router reports Wi-Fi is ON" : r.on === false ? "Router reports Wi-Fi is OFF" : "Router state not yet checked";
+  async function runTest(which, confirmMsg) {
+    if (confirmMsg && !window.confirm(confirmMsg)) return;
+    try {
+      const out = await api("POST", "/api/wifi/test", { script: which });
+      if (out && out.ok) {
+        const extra = which === "status" ? (out.value === true ? " (Wi-Fi is on)" : out.value === false ? " (Wi-Fi is off)" : " (unknown)") : "";
+        showToast(`Router ${which} succeeded${extra}`);
+      } else {
+        showToast((out && out.message) || `Router ${which} failed`, true);
+      }
+      refresh();
+    } catch (e) {
+      showToast(e.message, true);
+    }
+  }
   return el("div", { class: "stack" },
     el("div", { class: "page-head" }, el("h1", {}, "Settings")),
     el("div", { class: "card form" },
       el("h3", {}, "Wi-Fi router control"),
+      el("p", { class: "muted small" }, statusLine),
+      r.last_error ? el("p", { class: "error" }, r.last_error) : null,
       el("label", { class: "switch wide" }, en, "Enable Wi-Fi schedule enforcement"),
       el("div", { class: "label" }, "Router URL"), url,
       el("div", { class: "label" }, "Router username"), usr,
@@ -368,12 +401,21 @@ function renderSettings(ov) {
         el("button", {
           class: "primary",
           onclick: async () => {
-            await api("PUT", "/api/wifi/settings", { enabled: en.checked, router_url: url.value, router_user: usr.value, router_password: pw.value });
-            pw.value = "";
-            showToast("Saved Wi-Fi settings");
-            refresh();
+            try {
+              const payload = { enabled: en.checked, router_url: url.value, router_user: usr.value };
+              if (pw.value !== "") payload.router_password = pw.value;
+              await api("PUT", "/api/wifi/settings", payload);
+              pw.value = "";
+              showToast("Saved Wi-Fi settings");
+              refresh();
+            } catch (e) {
+              showToast(e.message, true);
+            }
           }
-        }, "Save")
+        }, "Save"),
+        el("button", { class: "ghost", onclick: () => runTest("status", null) }, "Check router"),
+        el("button", { class: "ghost", onclick: () => runTest("on", "Turn the router Wi-Fi ON now?") }, "Turn Wi-Fi on"),
+        el("button", { class: "danger ghost", onclick: () => runTest("off", "Turn the router Wi-Fi OFF now?") }, "Turn Wi-Fi off")
       )
     )
   );

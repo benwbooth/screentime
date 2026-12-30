@@ -1,0 +1,460 @@
+## End-to-end Wi-Fi toggle, router protocol, cookie/redirect, and scheduler regression tests.
+import datetime
+import encoding
+import fs
+import http
+import http_client
+import json
+import net
+import reqwest
+import screentime_server.auth as auth
+import screentime_server.router_netgear as rn
+import screentime_server.script as script
+import screentime_server.tls as tls
+import screentime_server.wifi as wifi
+import string
+import sync
+import url
+from screentime_server import AppState
+from screentime_server import open_db
+from screentime_server import router
+from screentime_server.config import Config
+
+struct MockRouterState
+  expected_pw: String
+  redirect_on_login: bool
+  radios_on: bool
+  logins: i64
+  logouts: i64
+  expect_100_seen: bool
+  changes: Array[String]
+  last_apply_had_enable_ap: bool
+  last_apply_referer_ok: bool
+
+struct MockRouter
+  base_url: String
+  state: Mutex[MockRouterState]
+  stop: AtomicI64
+
+def _parse_form_map body:String -> Dict[String, String]
+  mut m: Dict[String, String] = Dict {}
+  if body.is_empty
+    return m
+  for kv in body.split "&"
+    eq = str_index_of kv "="
+    if eq > 0
+      k = url.form_decode kv[0:eq]
+      v = url.form_decode kv[(eq + 1):]
+      m[k] = v
+  m
+
+def _decode_netgear_pw enc:String -> Option[String]
+  outer = match encoding.base64_decode enc
+    Ok(s) -> s
+    Err(_) -> return None
+  if outer.length < 2
+    return None
+  inner = outer[1:(outer.length - 1)]
+  match encoding.base64_decode inner
+    Ok(pw) -> Some pw
+    Err(_) -> None
+
+def _read_full_http_req fd:i64 -> String
+  mut acc = ""
+  mut tries: i64 = 0
+  while tries < 32
+    chunk = net.net_read fd 16384
+    if chunk.is_empty
+      break
+    acc += chunk
+    sep = str_index_of acc "\r\n\r\n"
+    if sep >= 0
+      req = http.parse_request acc
+      if req.content_length <= 0
+        break
+      body_have = acc.length - (sep + 4)
+      if body_have >= req.content_length
+        break
+    tries += 1
+  acc
+
+def _start_mock_router expected_pw:String initial_on:bool redirect_on_login:bool -> MockRouter
+  listener = (net.TcpListener.bind "127.0.0.1:0").unwrap
+  addr = listener.local_addr.unwrap
+  base = "http://${addr.to_string}"
+  st = Mutex.new (MockRouterState {
+    expected_pw,
+    redirect_on_login,
+    radios_on: initial_on,
+    logins: 0,
+    logouts: 0,
+    expect_100_seen: false,
+    changes: [],
+    last_apply_had_enable_ap: false,
+    last_apply_referer_ok: false,
+  })
+  stop = atomic_new 0
+  base_c = base
+  spawn fn ()
+    while (stop.load) == 0
+      if let Ok(conn) = listener.accept
+        fd = conn.as_raw_fd
+        raw = _read_full_http_req fd
+        if not raw.is_empty
+          req = http.parse_request raw
+          ua = (req.header "user-agent") ?? ""
+          cookie = (req.header "cookie") ?? ""
+          expect_hdr = (req.header "expect") ?? ""
+          browser = ua.starts_with "Mozilla/"
+          signed_in = (cookie.contains "sess=good") and browser
+          mut s = st.lock
+          if expect_hdr.to_ascii_lower.contains "100-continue"
+            s.expect_100_seen = true
+          mut resp = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+          if req.path == "/apply.cgi" and req.query == "%20timestamp=undefined" and req.method == "POST"
+            s.logins += 1
+            fm = _parse_form_map req.body
+            flag = (fm.get "submit_flag") ?? ""
+            usr = (fm.get "username") ?? ""
+            pw_enc = (fm.get "password") ?? ""
+            dec = _decode_netgear_pw pw_enc
+            good = (flag == "admin_login") and (usr == "admin") and (dec == (Some s.expected_pw))
+            if good
+              if s.redirect_on_login
+                resp = "HTTP/1.1 302 Found\r\nSet-Cookie: sess=good; Path=/; HttpOnly; SameSite=Lax\r\nLocation: /login_done.htm\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+              else
+                resp = "HTTP/1.1 200 OK\r\nSet-Cookie: sess=good; Path=/; HttpOnly; SameSite=Lax\r\nContent-Length: 1\r\nConnection: close\r\n\r\n0"
+            else
+              resp = "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\n5"
+          elif req.path == "/login_done.htm" and signed_in
+            resp = "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\n0"
+          elif req.path == "/WLG_adv.htm" and signed_in
+            on_s = if s.radios_on then "1" else "0"
+            body = "var con_endis_wl_radio='$on_s';\nvar con_endis_wla_radio='$on_s';\n<form action=\"/apply.cgi?/WLG_adv.htm timestamp=99887766\" method=\"post\">"
+            resp = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n$body"
+          elif req.path == "/WLG_adv.htm"
+            body = "else if(result == 3) top.location.href=\"multi_login.html\"; <input type=\"password\" name=\"password\">"
+            resp = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n$body"
+          elif req.path == "/apply.cgi" and req.query == "/WLG_adv.htm%20timestamp=99887766" and req.method == "POST" and signed_in
+            fm = _parse_form_map req.body
+            wl = (fm.get "wl_enable_router") ?? ""
+            wla = (fm.get "wla_enable_router") ?? ""
+            w6g = (fm.get "wla_6g_enable_router") ?? ""
+            sf = (fm.get "submit_flag") ?? ""
+            ref_hdr = (req.header "referer") ?? ""
+            if sf == "wlan_adv" and wl == wla and w6g == "1" and (wl == "0" or wl == "1")
+              s.radios_on = wl == "1"
+              s.changes.push wl
+              s.last_apply_had_enable_ap = ((fm.get "enable_ap") == (Some "1")) and ((fm.get "enable_ap_an") == (Some "1"))
+              s.last_apply_referer_ok = ref_hdr == "$base_c/WLG_adv.htm"
+              body = "<html>applied</html>"
+              resp = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n$body"
+          elif req.path == "/LGO_logout.htm"
+            s.logouts += 1
+            resp = "HTTP/1.1 200 OK\r\nSet-Cookie: sess=; Max-Age=0; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+          st.raw_store s
+          st.unlock
+          _ = net.net_write fd resp
+        net.net_close fd
+  MockRouter { base_url: base, state: st, stop }
+
+def _api_call base:String method:String path:String cookie:String body:String -> http.HttpResponse
+  mut hdrs: Array[String] = []
+  if not cookie.is_empty
+    hdrs.push "Cookie: $cookie"
+  if not body.is_empty
+    hdrs.push "Content-Type: application/json"
+  mut opts = http_client.default_options 10000
+  opts.http_status_as_error = false
+  http_client.request_with_options method "$base$path" body hdrs opts
+
+def _wait_for_changes st:Mutex[MockRouterState] want_len:i64 -> MockRouterState
+  mut i: i64 = 0
+  while i < 200
+    cur = st.get
+    if cur.changes.length >= want_len
+      return cur
+    sync.sleep_ms 25
+    i += 1
+  st.get
+
+def _wait_for_router_on base:String cookie:String want:bool -> json.Json
+  mut i: i64 = 0
+  while i < 200
+    r = _api_call base "GET" "/api/wifi" cookie ""
+    if r.status == 200
+      if let Ok(v) = json.try_parse r.body
+        if ((v.get "router").get "on").as_bool == (Some want)
+          return v
+    sync.sleep_ms 25
+    i += 1
+  r = _api_call base "GET" "/api/wifi" cookie ""
+  (json.try_parse r.body) ?? json.null_val
+
+def _start_test_server -> (String, String, AppState, fs.TempDir)
+  tmp = fs.TempDir.new.unwrap
+  db_path = (tmp.path.join "test.db").display
+  pool = (open_db "sqlite://$db_path").unwrap
+  mut cfg = Config.default_val
+  cfg.listen = "127.0.0.1:0"
+  cfg.db_url = "sqlite://$db_path"
+  cfg.public_url = "http://127.0.0.1"
+  cfg.default_allowance_minutes = 120
+  cfg.admin_password_hash = Some ((auth.hash_password "admin-pass-123").unwrap)
+  state = AppState.new pool cfg
+  app = router state
+  srv = (tls.TlsServer.bind_http "127.0.0.1:0").unwrap
+  base = "http://127.0.0.1:${srv.local_port}"
+  spawn fn ()
+    _ = srv.run app
+  ## Wait for /healthz
+  mut w: i64 = 0
+  while w < 100
+    hr = _api_call base "GET" "/healthz" "" ""
+    if hr.status == 200
+      break
+    sync.sleep_ms 20
+    w += 1
+  ## Sign in and capture session cookie
+  lr = _api_call base "POST" "/api/login" "" "{\"password\":\"admin-pass-123\"}"
+  assert_eq lr.status 204
+  sc = (http.header_get lr.headers "set-cookie") ?? ""
+  semi = str_index_of sc ";"
+  cookie = if semi >= 0 then sc[0:semi] else sc
+  assert (cookie.starts_with "screentime_session=")
+  (base, cookie, state, tmp)
+
+test "notify_timeout_and_permit_semantics"
+  n = sync.Notify.new
+  ## Pre-signaled permit is NOT lost
+  n.notify_one
+  t0 = os_monotonic_ms ()
+  woke1 = n.notified_timeout 500
+  dt1 = (os_monotonic_ms ()) - t0
+  assert woke1
+  assert (dt1 < 200)
+  ## Without signal, expires around timeout
+  t1 = os_monotonic_ms ()
+  woke2 = n.notified_timeout 60
+  dt2 = (os_monotonic_ms ()) - t1
+  assert (not woke2)
+  assert (dt2 >= 40)
+  ## Concurrent wake cuts wait short
+  spawn fn ()
+    sync.sleep_ms 30
+    n.notify_one
+  t2 = os_monotonic_ms ()
+  woke3 = n.notified_timeout 1000
+  dt3 = (os_monotonic_ms ()) - t2
+  assert woke3
+  assert (dt3 < 400)
+
+test "router_redirect_cookies_and_no_expect_100"
+  ## Verify 11-char password, 302 login redirect setting cookie, and zero Expect: 100-continue on 92-field apply POST
+  mr = _start_mock_router "Abc12345678" true true
+  cfg = rn.RouterConfig { url: mr.base_url, user: "admin", password: "Abc12345678" }
+  s0 = rn.check_status cfg
+  assert s0.ok
+  assert_eq s0.value.as_bool (Some true)
+  off_o = rn.turn_off cfg
+  assert off_o.ok
+  st1 = mr.state.get
+  assert (not st1.expect_100_seen)
+  assert st1.last_apply_referer_ok
+  assert (not st1.last_apply_had_enable_ap)
+  assert_eq st1.changes ["0"]
+  on_o = rn.turn_on cfg
+  assert on_o.ok
+  st2 = mr.state.get
+  assert (not st2.expect_100_seen)
+  assert st2.last_apply_referer_ok
+  assert st2.last_apply_had_enable_ap
+  assert_eq st2.changes ["0", "1"]
+  assert_eq st2.logins st2.logouts
+
+test "reqwest_cookie_store_basic_auth_and_form_encoding"
+  listener = (net.TcpListener.bind "127.0.0.1:0").unwrap
+  addr = listener.local_addr.unwrap
+  base = "http://${addr.to_string}"
+  spawn fn ()
+    mut step: i64 = 0
+    while step < 2
+      if let Ok(conn) = listener.accept
+        raw = _read_full_http_req conn.as_raw_fd
+        req = http.parse_request raw
+        mut resp = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        if step == 0
+          auth_h = (req.header "authorization") ?? ""
+          if auth_h == "Basic YWRtaW46cCsxPWY=" and req.body == "a=1%2B2%3D3&b=hello+world%26more"
+            resp = "HTTP/1.1 200 OK\r\nSet-Cookie: sid=tok42; Path=/\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+        else
+          ck = (req.header "cookie") ?? ""
+          if ck.contains "sid=tok42"
+            resp = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ngood"
+        _ = net.net_write conn.as_raw_fd resp
+        net.net_close conn.as_raw_fd
+      step += 1
+  client = (((reqwest.Client.builder.cookie_store true).danger_accept_invalid_certs true).build).unwrap
+  r1 = (((client.post "$base/login").basic_auth "admin" (Some "p+1=f")).form [("a", "1+2=3"), ("b", "hello world&more")]).send.unwrap
+  assert_eq r1.status.as_u16 200
+  assert_eq r1.text.unwrap "ok"
+  r2 = (client.get "$base/next").send.unwrap
+  assert_eq r2.status.as_u16 200
+  assert_eq r2.text.unwrap "good"
+
+test "wifi_e2e_api_toggles_scheduler_scripts_and_lockout"
+  (base, cookie, state, _stop_flag) = _start_test_server
+  mr = _start_mock_router "routerSecret" true false
+  spawn fn ()
+    wifi.run state
+
+  ## Validation errors
+  r_no_pw = _api_call base "PUT" "/api/wifi/settings" cookie "{\"enabled\":true}"
+  assert_eq r_no_pw.status 400
+  r_bad_url = _api_call base "PUT" "/api/wifi/settings" cookie "{\"router_url\":\"ftp://x\"}"
+  assert_eq r_bad_url.status 400
+
+  ## Save router credentials (disabled -> must not touch router yet, must never leak password)
+  r_cfg = _api_call base "PUT" "/api/wifi/settings" cookie "{\"router_url\":\"${mr.base_url}\",\"router_user\":\"admin\",\"router_password\":\"routerSecret\"}"
+  assert_eq r_cfg.status 200
+  assert (not (r_cfg.body.contains "routerSecret"))
+  ov0 = _api_call base "GET" "/api/overview" cookie ""
+  assert_eq ov0.status 200
+  assert (not (ov0.body.contains "routerSecret"))
+  assert_eq mr.state.get.logins 0
+
+  ## Updating URL/user WITHOUT router_password keeps the saved password intact!
+  r_keep = _api_call base "PUT" "/api/wifi/settings" cookie "{\"router_url\":\"${mr.base_url}\",\"router_user\":\"admin\"}"
+  assert_eq r_keep.status 200
+  keep_j = (json.try_parse r_keep.body).unwrap
+  assert_eq (keep_j.get "password_set").as_bool (Some true)
+
+  ## Zero daily allowance + enable Wi-Fi -> controller switches router OFF and persists router.on=false
+  r_al = _api_call base "PUT" "/api/users/wifi/allowances" cookie "[0,0,0,0,0,0,0]"
+  assert_eq r_al.status 204
+  r_en = _api_call base "PUT" "/api/wifi/settings" cookie "{\"enabled\":true}"
+  assert_eq r_en.status 200
+  st_off = _wait_for_changes mr.state 1
+  assert_eq st_off.changes ["0"]
+  w_off = _wait_for_router_on base cookie false
+  assert_eq ((w_off.get "router").get "on").as_bool (Some false)
+  assert ((w_off.get "router").get "last_error").is_null
+  assert (not ((w_off.get "router").get "last_changed_at").is_null)
+  ## Must NOT spin / re-apply once router.on matches wanted_on
+  sync.sleep_ms 250
+  assert_eq mr.state.get.changes.length 1
+
+  ## Adding bonus time (+30m) turns Wi-Fi ON
+  r_b1 = _api_call base "POST" "/api/users/wifi/bonus" cookie "{\"minutes\":30}"
+  assert_eq r_b1.status 204
+  st_on = _wait_for_changes mr.state 2
+  assert_eq st_on.changes ["0", "1"]
+  w_on = _wait_for_router_on base cookie true
+  assert_eq ((w_on.get "router").get "on").as_bool (Some true)
+
+  ## Taking time away (-45m) turns Wi-Fi OFF
+  r_b2 = _api_call base "POST" "/api/users/wifi/bonus" cookie "{\"minutes\":-45}"
+  assert_eq r_b2.status 204
+  st_off2 = _wait_for_changes mr.state 3
+  assert_eq st_off2.changes ["0", "1", "0"]
+
+  ## Adding time (+15m) turns ON, locking turns OFF, unlocking turns ON
+  assert_eq (_api_call base "POST" "/api/users/wifi/bonus" cookie "{\"minutes\":15}").status 204
+  _ = _wait_for_changes mr.state 4
+  assert_eq (_api_call base "PUT" "/api/users/wifi/lock" cookie "{\"computer\":null,\"locked\":true}").status 204
+  st_lk = _wait_for_changes mr.state 5
+  assert_eq st_lk.changes ["0", "1", "0", "1", "0"]
+  assert_eq (_api_call base "PUT" "/api/users/wifi/lock" cookie "{\"computer\":null,\"locked\":false}").status 204
+  st_unlk = _wait_for_changes mr.state 6
+  assert_eq st_unlk.changes ["0", "1", "0", "1", "0", "1"]
+
+  ## Disabling Wi-Fi enforcement while locked/off turns router back ON
+  assert_eq (_api_call base "PUT" "/api/users/wifi/lock" cookie "{\"computer\":null,\"locked\":true}").status 204
+  _ = _wait_for_changes mr.state 7
+  ## Downtime all day turns Wi-Fi OFF when unlocked; clearing downtime turns it back ON
+  assert_eq (_api_call base "PUT" "/api/users/wifi/lock" cookie "{\"computer\":null,\"locked\":false}").status 204
+  _ = _wait_for_changes mr.state 8
+  dt_all = "[{\"days\":[\"Mon\",\"Tue\",\"Wed\",\"Thu\",\"Fri\",\"Sat\",\"Sun\"],\"start\":\"00:00:00\",\"end\":\"00:00:00\"}]"
+  assert_eq (_api_call base "PUT" "/api/users/wifi/downtime" cookie dt_all).status 204
+  st_dt = _wait_for_changes mr.state 9
+  assert_eq st_dt.changes[8] "0"
+  assert_eq (_api_call base "PUT" "/api/users/wifi/downtime" cookie "[]").status 204
+  st_dt2 = _wait_for_changes mr.state 10
+  assert_eq st_dt2.changes[9] "1"
+  ## Disabling Wi-Fi enforcement while locked/off turns router back ON
+  assert_eq (_api_call base "PUT" "/api/users/wifi/lock" cookie "{\"computer\":null,\"locked\":true}").status 204
+  _ = _wait_for_changes mr.state 11
+  assert_eq (_api_call base "PUT" "/api/wifi/settings" cookie "{\"enabled\":false}").status 200
+  st_dis = _wait_for_changes mr.state 12
+  assert_eq st_dis.changes ["0", "1", "0", "1", "0", "1", "0", "1", "0", "1", "0", "1"]
+  assert_eq st_dis.logins st_dis.logouts
+
+  ## POST /api/wifi/test status + custom script persistence
+  r_ts = _api_call base "POST" "/api/wifi/test" cookie "{\"script\":\"status\"}"
+  assert_eq r_ts.status 200
+  ts_j = (json.try_parse r_ts.body).unwrap
+  assert_eq (ts_j.get "ok").as_bool (Some true)
+  assert_eq (ts_j.get "value").as_bool (Some true)
+
+  r_tc = _api_call base "POST" "/api/wifi/test" cookie "{\"script\":\"off\",\"code\":\"console.log('hi', router.user); throw new Error('custom fail');\"}"
+  assert_eq r_tc.status 200
+  tc_j = (json.try_parse r_tc.body).unwrap
+  assert_eq (tc_j.get "ok").as_bool (Some false)
+  assert_eq (tc_j.get "message").as_str (Some "custom fail")
+
+  ## Save custom script_off and verify persistence in GET /api/wifi and GET /api/wifi/scripts
+  r_sc = _api_call base "PUT" "/api/wifi/settings" cookie "{\"script_off\":\"throw new Error('saved off broke');\"}"
+  assert_eq r_sc.status 200
+  sc_ov = (json.try_parse r_sc.body).unwrap
+  assert ((sc_ov.get "custom_scripts").raw.contains "off")
+  r_scs = _api_call base "GET" "/api/wifi/scripts" cookie ""
+  assert_eq r_scs.status 200
+  scs_j = (json.try_parse r_scs.body).unwrap
+  assert_eq (scs_j.get "off").as_str (Some "throw new Error('saved off broke');")
+
+  ## Reset custom script_off back to default by sending empty string
+  r_rst = _api_call base "PUT" "/api/wifi/settings" cookie "{\"script_off\":\"\"}"
+  assert_eq r_rst.status 200
+  rst_ov = (json.try_parse r_rst.body).unwrap
+  assert_eq (rst_ov.get "custom_scripts").raw "[]"
+
+test "wifi_refused_login_records_error_and_backs_off"
+  (base, cookie, state, _stop_flag) = _start_test_server
+  mr = _start_mock_router "realPassword" true false
+  spawn fn ()
+    wifi.run state
+
+  r = _api_call base "PUT" "/api/wifi/settings" cookie "{\"router_url\":\"${mr.base_url}\",\"router_password\":\"wrongPass\",\"enabled\":true}"
+  assert_eq r.status 200
+  mut err_msg = ""
+  mut i: i64 = 0
+  while i < 200
+    w = _api_call base "GET" "/api/wifi" cookie ""
+    if let Ok(v) = json.try_parse w.body
+      if let Some(m) = ((v.get "router").get "last_error").as_str
+        err_msg = m
+        break
+    sync.sleep_ms 25
+    i += 1
+  assert (err_msg.contains "refused the login")
+  ## Must back off (not hammer router)
+  sync.sleep_ms 300
+  st = mr.state.get
+  assert_eq st.logins 1
+  assert_eq st.changes.length 0
+
+test "wifi_already_on_is_left_alone"
+  (base, cookie, state, _tmp) = _start_test_server
+  mr = _start_mock_router "routerSecret" true false
+  spawn fn ()
+    wifi.run state
+
+  r = _api_call base "PUT" "/api/wifi/settings" cookie "{\"router_url\":\"${mr.base_url}\",\"router_password\":\"routerSecret\",\"enabled\":true}"
+  assert_eq r.status 200
+  w = _wait_for_router_on base cookie true
+  assert_eq ((w.get "router").get "on").as_bool (Some true)
+  sync.sleep_ms 250
+  st = mr.state.get
+  assert_eq st.logins 1
+  assert_eq st.logouts 1
+  assert_eq st.changes.length 0

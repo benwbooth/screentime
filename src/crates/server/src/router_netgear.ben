@@ -47,10 +47,11 @@ impl Outcome
 
 const USER_AGENT: String = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36"
 
-## In-memory cookie-jar HTTP session for talking to the router (zero temp files).
+## Persistent libcurl cookie-jar HTTP session for talking to the router (zero temp files).
+## Mirrors Rust `reqwest::blocking::Client::builder().cookie_store(true).user_agent(USER_AGENT)`.
 pub struct RouterSession
   base_url: String
-  cookies: Dict[String, String]
+  http_sess: http_client.HttpSession
   logs: Array[String]
 
 def _trim_trailing_slash s:String -> String
@@ -87,8 +88,11 @@ impl RouterSession
   pub def new base_url:String -> RouterSession
     RouterSession
       base_url: _trim_trailing_slash base_url
-      cookies: Dict.new ()
+      http_sess: http_client.HttpSession.new
       logs: []
+
+  pub def close inout self -> ()
+    self.http_sess.close
 
   pub def log inout self msg:String -> ()
     self.logs.push msg
@@ -100,17 +104,12 @@ impl RouterSession
 
   pub def request inout self method:String raw_url:String extra_headers:Array[String] form:Array[(String, String)] raw_body:String timeout_ms:i64 -> Result[http.HttpResponse, String]
     full_url = self.resolve_url raw_url
+    if (not (full_url.starts_with "http://")) and (not (full_url.starts_with "https://"))
+      return Err "http(): not an http(s) URL: $full_url"
     mut hdrs: Array[String] = []
     for h in extra_headers
       if not h.is_empty
         hdrs.push h
-    ## Attach accumulated cookies
-    mut cparts: Array[String] = []
-    for k in self.cookies.keys
-      if let Some(v) = self.cookies.get k
-        cparts.push "$k=$v"
-    if not cparts.is_empty
-      hdrs.push "Cookie: ${cparts.join "; "}"
 
     mut body = raw_body
     if not form.is_empty
@@ -118,25 +117,14 @@ impl RouterSession
       hdrs.push "Content-Type: application/x-www-form-urlencoded"
 
     mut opts = http_client.default_options (if timeout_ms > 0 then timeout_ms else 10000)
-    opts.follow_redirects = false
+    opts.follow_redirects = true
+    opts.max_redirects = 10
     opts.verify_tls = false
     opts.user_agent = USER_AGENT
 
-    resp = http_client.request_with_options method full_url body hdrs opts
+    resp = self.http_sess.request_with_options method full_url body hdrs opts
     if not resp.error.is_empty
       return Err resp.error
-    ## Store any Set-Cookie values in our in-memory jar
-    for sc in http.header_get_all resp.headers "set-cookie"
-      mut pair = sc
-      semi = str_index_of pair ";"
-      if semi >= 0
-        pair = pair[0:semi]
-      eq = str_index_of pair "="
-      if eq > 0
-        ck = pair[0:eq].trim
-        cv = pair[(eq + 1):].trim
-        if not ck.is_empty
-          self.cookies[ck] = cv
     Ok resp
 
 ## The router's login page sends the password base64-encoded twice, with a random character
@@ -224,8 +212,10 @@ def _login inout sess:RouterSession router:RouterConfig -> Result[(), RouterErr]
     Err(e) -> return Err (RouterErr { message: e, bad_password: false })
   reply = resp.body.trim
   if reply == "3"
+    sess.log "login rejected: another admin session (HTTP ${resp.status}, reply=3)"
     return Err (RouterErr { message: "another admin session is open on the router (its web page or the Nighthawk app)", bad_password: false })
   if reply == "5"
+    sess.log "login refused by router (HTTP ${resp.status}, reply=5)"
     return Err (RouterErr { message: "the router refused the login (wrong password, or locked out after too many tries)", bad_password: true })
   Ok ()
 
@@ -242,6 +232,7 @@ def _advanced_wireless inout sess:RouterSession -> Result[AdvPage, RouterErr]
     Some(t) -> t
     None ->
       if _looks_like_login_page html
+        sess.log "WLG_adv.htm returned login page (HTTP ${page.status})"
         return Err (RouterErr { message: "the router refused the login (wrong password, or locked out after too many tries)", bad_password: true })
       return Err (RouterErr { message: "the router didn't return its settings page (HTTP ${page.status})", bad_password: false })
   wl = extract_radio_var html "con_endis_wl_radio"
@@ -357,30 +348,43 @@ pub def switch_wifi router:RouterConfig want_on:bool -> Outcome
   enable = if want_on then "1" else "0"
   mut sess = RouterSession.new router.url
   if let Err(e) = _login sess router
-    return Outcome { ok: false, value: json.null_val, message: Some e.message, bad_password: e.bad_password, logs: sess.logs }
+    logs = sess.logs
+    sess.close
+    return Outcome { ok: false, value: json.null_val, message: Some e.message, bad_password: e.bad_password, logs }
 
   page = match _advanced_wireless sess
     Ok(p) -> p
     Err(e) ->
       _logout sess
-      return Outcome { ok: false, value: json.null_val, message: Some e.message, bad_password: e.bad_password, logs: sess.logs }
+      logs = sess.logs
+      sess.close
+      return Outcome { ok: false, value: json.null_val, message: Some e.message, bad_password: e.bad_password, logs }
 
   if page.wl == enable and page.wla == enable
     sess.log "Wi-Fi is already $want"
     _logout sess
-    return Outcome.succeeded json.null_val sess.logs
+    logs = sess.logs
+    sess.close
+    return Outcome.succeeded json.null_val logs
 
   form = _build_adv_form want_on
   referer = "Referer: ${sess.base_url}/WLG_adv.htm"
   apply_res = sess.request "POST" "/apply.cgi?/WLG_adv.htm%20timestamp=${page.token}" [referer] form "" 20000
   _logout sess
   match apply_res
-    Err(e) -> Outcome.failed e sess.logs
+    Err(e) ->
+      logs = sess.logs
+      sess.close
+      Outcome.failed e logs
     Ok(r) ->
       if r.status >= 400
-        return Outcome.failed "the router rejected the change (HTTP ${r.status})" sess.logs
+        logs = sess.logs
+        sess.close
+        return Outcome.failed "the router rejected the change (HTTP ${r.status})" logs
       sess.log "Wi-Fi turned $want"
-      Outcome.succeeded json.null_val sess.logs
+      logs = sess.logs
+      sess.close
+      Outcome.succeeded json.null_val logs
 
 pub def turn_on router:RouterConfig -> Outcome = switch_wifi router true
 pub def turn_off router:RouterConfig -> Outcome = switch_wifi router false
@@ -388,21 +392,31 @@ pub def turn_off router:RouterConfig -> Outcome = switch_wifi router false
 pub def check_status router:RouterConfig -> Outcome
   mut sess = RouterSession.new router.url
   if let Err(e) = _login sess router
-    return Outcome { ok: false, value: json.null_val, message: Some e.message, bad_password: e.bad_password, logs: sess.logs }
+    logs = sess.logs
+    sess.close
+    return Outcome { ok: false, value: json.null_val, message: Some e.message, bad_password: e.bad_password, logs }
 
   page = match _advanced_wireless sess
     Ok(p) -> p
     Err(e) ->
       _logout sess
-      return Outcome { ok: false, value: json.null_val, message: Some e.message, bad_password: e.bad_password, logs: sess.logs }
+      logs = sess.logs
+      sess.close
+      return Outcome { ok: false, value: json.null_val, message: Some e.message, bad_password: e.bad_password, logs }
 
   _logout sess
   if page.wl == "1" and page.wla == "1"
-    return Outcome.succeeded (json.from_bool true) sess.logs
+    logs = sess.logs
+    sess.close
+    return Outcome.succeeded (json.from_bool true) logs
   if page.wl == "0" and page.wla == "0"
-    return Outcome.succeeded (json.from_bool false) sess.logs
+    logs = sess.logs
+    sess.close
+    return Outcome.succeeded (json.from_bool false) logs
   sess.log "2.4 GHz: ${page.wl}, 5 GHz: ${page.wla}"
-  Outcome.succeeded json.null_val sess.logs
+  logs = sess.logs
+  sess.close
+  Outcome.succeeded json.null_val logs
 
 @test
 def test_encode_twice_and_parsers -> ()

@@ -140,12 +140,6 @@ pub def serve -> Result[(), String]
   pool = (open_db config.db_url)?
   tls = config.tls
   state = AppState.new pool config
-  _sp16 = fn ()
-    screentime_server.notify_loop.follow_replies state
-  spawn _sp16
-  _sp17 = fn ()
-    screentime_server.wifi.run state
-  spawn _sp17
   app = router state
   if let Some(pair) = tls
     cert = pair.0
@@ -156,11 +150,25 @@ pub def serve -> Result[(), String]
       Err(e) ->
         log.warn "couldn't fingerprint the certificate: $e"
     srv = (tls_srv.TlsServer.bind_tls config.listen cert.display key.display)?
+    ## Spawn background controllers only AFTER binding succeeds so crash/restart loops
+    ## (e.g. Address already in use) never spam the router with un-logged-out logins.
+    _sp16 = fn ()
+      screentime_server.notify_loop.follow_replies state
+    spawn _sp16
+    _sp17 = fn ()
+      screentime_server.wifi.run state
+    spawn _sp17
     log.info "listening on https://${config.listen}"
     (srv.run app)?
   else
     log.warn "no TLS certificate set; serving plain HTTP, which is only safe behind a TLS proxy"
     srv = (tls_srv.TlsServer.bind_http config.listen)?
+    _sp18 = fn ()
+      screentime_server.notify_loop.follow_replies state
+    spawn _sp18
+    _sp19 = fn ()
+      screentime_server.wifi.run state
+    spawn _sp19
     log.info "listening on http://${config.listen}"
     (srv.run app)?
   log.info "shutting down cleanly"

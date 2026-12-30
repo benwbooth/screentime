@@ -89,16 +89,20 @@ def check_password s:AppState password:String -> AppResult[bool]
   if _le0.is_none
     return Ok false
   mut hash = (_le0.unwrap)
-  mut failures = s.login_failures.get
+  mut failures = s.login_failures.lock
   failures.retain (fn (at) = ((os_monotonic_ms ()) - at) < LOGIN_LOCKOUT)
   if failures.length >= LOGIN_MAX_FAILURES
+    s.login_failures.raw_store failures
+    s.login_failures.unlock
     return Err AppError.TooManyAttempts
   failures.push (os_monotonic_ms ())
+  s.login_failures.raw_store failures
+  s.login_failures.unlock
   hash_c = hash
   pw_c = password
   ok = (Ok ((spawn (fn () = verify_password hash_c pw_c)).join))?
   if (ok and true)
-    s.login_failures.get.clear
+    s.login_failures.set []
   else
     log.warn "wrong admin password"
     sync.sleep_ms (1 * 1000)

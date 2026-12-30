@@ -517,9 +517,11 @@ def _eval_custom_script code:String router:RouterConfig -> Outcome
     bad_pw: false
   while (not ctx.failed) and (not ctx.returned) and ctx.peek.kind != "eof"
     _exec_stmt ctx
+  logs = ctx.sess.logs
+  ctx.sess.close
   if ctx.failed
-    return Outcome { ok: false, value: json.null_val, message: Some ctx.err_msg, bad_password: ctx.bad_pw, logs: ctx.sess.logs }
-  Outcome.succeeded ctx.ret_val ctx.sess.logs
+    return Outcome { ok: false, value: json.null_val, message: Some ctx.err_msg, bad_password: ctx.bad_pw, logs }
+  Outcome.succeeded ctx.ret_val logs
 
 pub def run_blocking code:String router:RouterConfig _time_limit_ms:i64 -> Outcome
   if code.length > MAX_SCRIPT_BYTES
