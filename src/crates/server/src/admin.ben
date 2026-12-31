@@ -88,12 +88,12 @@ def check_password s:AppState password:String -> AppResult[bool]
   let Some(mut hash) = ((db.admin_password_hash s.db)?).or_else (fn () = s.config.admin_password_hash) else
     return Ok false
   mut failures = s.login_failures.lock
-  failures.retain (fn (at) = ((os_monotonic_ms ()) - at) < LOGIN_LOCKOUT)
+  failures.retain (fn (at) = (os_monotonic_ms - at) < LOGIN_LOCKOUT)
   if failures.length >= LOGIN_MAX_FAILURES
     s.login_failures.raw_store failures
     s.login_failures.unlock
     return Err AppError.TooManyAttempts
-  failures.push (os_monotonic_ms ())
+  failures.push os_monotonic_ms
   s.login_failures.raw_store failures
   s.login_failures.unlock
   hash_c = hash

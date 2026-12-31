@@ -228,24 +228,24 @@ test "notify_timeout_and_permit_semantics"
   n = sync.Notify.new
   ## Pre-signaled permit is NOT lost
   n.notify_one
-  t0 = os_monotonic_ms ()
+  t0 = os_monotonic_ms
   woke1 = n.notified_timeout 500
-  dt1 = (os_monotonic_ms ()) - t0
+  dt1 = os_monotonic_ms - t0
   assert woke1
   assert (dt1 < 200)
   ## Without signal, expires around timeout
-  t1 = os_monotonic_ms ()
+  t1 = os_monotonic_ms
   woke2 = n.notified_timeout 60
-  dt2 = (os_monotonic_ms ()) - t1
+  dt2 = os_monotonic_ms - t1
   assert (not woke2)
   assert (dt2 >= 40)
   ## Concurrent wake cuts wait short
   spawn fn ()
     sync.sleep_ms 30
     n.notify_one
-  t2 = os_monotonic_ms ()
+  t2 = os_monotonic_ms
   woke3 = n.notified_timeout 1000
-  dt3 = (os_monotonic_ms ()) - t2
+  dt3 = os_monotonic_ms - t2
   assert woke3
   assert (dt3 < 400)
 

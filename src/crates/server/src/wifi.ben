@@ -310,10 +310,10 @@ def switch state:AppState row:Row on:bool known:Option[bool] -> Result[(), scrip
 ## the life of the server: once at start, then whenever something changes, and every TICK.
 pub def run state:AppState -> ()
   mut retry_at: Option[(i64, Row)] = None
-  mut last = os_monotonic_ms ()
+  mut last = os_monotonic_ms
   mut unrecorded = 0
   while true
-    now = os_monotonic_ms ()
+    now = os_monotonic_ms
     elapsed = now - last
     last = now
     mut sleep_for = TICK
@@ -349,7 +349,7 @@ pub def run state:AppState -> ()
             current ?? true
         if let Some(on) = wanted row allowed current
           if current != (Some on)
-            if retry_at.is_none_or (fn (pair) = (os_monotonic_ms ()) >= pair.0)
+            if retry_at.is_none_or (fn (pair) = os_monotonic_ms >= pair.0)
               log.info ("on=$on " + "switching the Wi-Fi")
               result = switch state row on current
               now_val = datetime.Utc.now.to_rfc3339
@@ -369,7 +369,7 @@ pub def run state:AppState -> ()
                   status.last_error = Some message
                   status.last_error_at = Some now_val
                   wait = if (e.bad_password) == true then RETRY_AFTER_BAD_PASSWORD else RETRY_AFTER
-                  retry_at = Some ((os_monotonic_ms ()) + wait, row)
+                  retry_at = Some (os_monotonic_ms + wait, row)
               state.wifi.router.raw_store status
               state.wifi.router.unlock
               continue
@@ -377,7 +377,7 @@ pub def run state:AppState -> ()
         log.warn "reading Wi-Fi settings failed: $e"
     if let Some(entry) = retry_at
       mut t = entry.0
-      max_val = if (t > (os_monotonic_ms ())) == true then (t - (os_monotonic_ms ())) else 0
+      max_val = if (t > os_monotonic_ms) == true then (t - os_monotonic_ms) else 0
       max_val_2 = 1 * 1000
       min_val_2 = if (max_val > max_val_2) == true then max_val else max_val_2
       sleep_for = if (sleep_for < min_val_2) == true then sleep_for else min_val_2

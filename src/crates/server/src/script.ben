@@ -509,7 +509,7 @@ def _eval_custom_script code:String router:RouterConfig -> Outcome
     pos: 0
     router
     sess: RouterSession.new router.url
-    vars: Dict.new ()
+    vars: Dict.new
     returned: false
     ret_val: json.null_val
     failed: false

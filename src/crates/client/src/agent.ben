@@ -291,11 +291,11 @@ impl[P: Platform] Agent[P]
     task = fn ()
       bg_self.sync_loop
     spawn task
-    mut last = os_monotonic_ms ()
+    mut last = os_monotonic_ms
     while true
       sync.sleep_ms TICK
-      elapsed = (os_monotonic_ms ()) - last
-      last = os_monotonic_ms ()
+      elapsed = os_monotonic_ms - last
+      last = os_monotonic_ms
       if let Err(e) = self.tick elapsed
         log.error "tick failed: $e"
 
@@ -366,7 +366,7 @@ impl[P: Platform] Agent[P]
           t.in_allowed_session = false
           tracking.insert user t
           return ()
-        if (not t.in_allowed_session) and (t.denied_since.is_none_or (fn (at) = ((os_monotonic_ms ()) - at) >= FRESH_SIGN_IN_GRACE))
+        if (not t.in_allowed_session) and (t.denied_since.is_none_or (fn (at) = (os_monotonic_ms - at) >= FRESH_SIGN_IN_GRACE))
           if sessions.any (fn (s:Session) = not s.locked)
             log.info ("user=$user reason=$reason " + "signed in or unlocked while out of time, locking again")
           for s in sessions.filter (fn (s:Session) = not s.locked)
@@ -377,7 +377,7 @@ impl[P: Platform] Agent[P]
               log.error ("user=$user " + "ending sessions failed: $e")
             t.denied_since = None
           else
-            t.denied_since = Some (os_monotonic_ms ())
+            t.denied_since = Some os_monotonic_ms
           tracking.insert user t
           return ()
         t.in_allowed_session = false
@@ -385,13 +385,13 @@ impl[P: Platform] Agent[P]
           Some(existing_since) -> existing_since
           None ->
             log.info ("user=$user reason=$reason " + "out of time, locking sessions")
-            ns = os_monotonic_ms ()
+            ns = os_monotonic_ms
             t.denied_since = Some ns
             ns
         for s in sessions.filter (fn (s:Session) = not s.locked)
           if let Err(e) = self.platform.lock s
             log.warn ("user=$user session=${s.id} " + "lock failed: $e")
-        if self.config.sign_out and (((os_monotonic_ms ()) - since) >= self.config.grace)
+        if self.config.sign_out and ((os_monotonic_ms - since) >= self.config.grace)
           log.info ("user=$user " + "grace period over, ending sessions")
           if let Err(mut e) = self.platform.end_sessions user sessions
             log.error ("user=$user " + "ending sessions failed: $e")
@@ -583,11 +583,11 @@ impl[P: Platform] Agent[P]
         mut _tmtx_req = self.tracking
         mut tracking = _tmtx_req.raw_lock
         mut t = tracking.get username ?? Tracking.default_val
-        if t.last_request.is_some_and (fn (at) = ((os_monotonic_ms ()) - at) < REQUEST_COOLDOWN)
+        if t.last_request.is_some_and (fn (at) = (os_monotonic_ms - at) < REQUEST_COOLDOWN)
           _tmtx_req.raw_store tracking
           _tmtx_req.unlock
           return SocketResponse.Error "A request was just sent. Please wait a couple of minutes."
-        t.last_request = Some (os_monotonic_ms ())
+        t.last_request = Some os_monotonic_ms
         tracking.insert username t
         _tmtx_req.raw_store tracking
         _tmtx_req.unlock
@@ -631,12 +631,12 @@ impl[P: Platform] Agent[P]
       return SocketResponse.Error "A parent has locked this computer. Only they can unlock it, from Screen time."
     mut _pf_mtx = self.parent_failures
     mut failures = _pf_mtx.raw_lock
-    failures.retain (fn (at) = ((os_monotonic_ms ()) - at) < PARENT_LOCKOUT)
+    failures.retain (fn (at) = (os_monotonic_ms - at) < PARENT_LOCKOUT)
     if failures.length >= PARENT_MAX_FAILURES
       _pf_mtx.raw_store failures
       _pf_mtx.unlock
       return SocketResponse.Error "Too many wrong passwords. Try again in a few minutes."
-    failures.push (os_monotonic_ms ())
+    failures.push os_monotonic_ms
     _pf_mtx.raw_store failures
     _pf_mtx.unlock
     let Some(mut pin_hash) = self.state.get.parent_pin_hash else
@@ -731,7 +731,7 @@ def test_without_sign_out_sessions_stay_locked_and_are_relocked -> ()
   a.enforce "kid" session OUT
   mut _tr_rk = a.tracking.raw_lock
   mut _t_rk = (_tr_rk.get "kid").unwrap
-  _t_rk.denied_since = Some ((os_monotonic_ms ()) - FRESH_SIGN_IN_GRACE)
+  _t_rk.denied_since = Some (os_monotonic_ms - FRESH_SIGN_IN_GRACE)
   _tr_rk.insert "kid" _t_rk
   a.tracking.raw_store _tr_rk
   a.tracking.unlock
@@ -830,7 +830,7 @@ def test_signing_in_while_out_of_time_gets_no_grace -> ()
   assert_eq a.platform.fake_log.get ["lock 1"]
   mut _tr_fg = a.tracking.raw_lock
   mut _t_fg = (_tr_fg.get "kid").unwrap
-  _t_fg.denied_since = Some ((os_monotonic_ms ()) - FRESH_SIGN_IN_GRACE)
+  _t_fg.denied_since = Some (os_monotonic_ms - FRESH_SIGN_IN_GRACE)
   _tr_fg.insert "kid" _t_fg
   a.tracking.raw_store _tr_fg
   a.tracking.unlock

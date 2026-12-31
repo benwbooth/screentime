@@ -226,7 +226,7 @@ impl Ctx
 
 
 def ctx -> Ctx
-  expect_context[Ctx] ()
+  expect_context[Ctx]
 
 def fmt_minutes m:u32 -> String
   match (m / 60, m % 60)

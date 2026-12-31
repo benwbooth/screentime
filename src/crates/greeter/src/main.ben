@@ -33,7 +33,7 @@ def send_screentime_at sock_path:String request:SocketRequest -> Result[SocketRe
   res
 
 def send_screentime request:SocketRequest -> Result[SocketResponse, String]
-  send_screentime_at (screentime_socket_path ()) request
+  send_screentime_at screentime_socket_path request
 
 ## ── greetd_ipc sync-codec framing (4-byte native LE u32 length + UTF-8 JSON) ─
 
@@ -200,7 +200,7 @@ def main -> Result[(), String]
     print USAGE
     return Ok ()
   if args.length == 1 and args[0] == "--users"
-    return print_users ()
+    return print_users
   if args.length == 2 and args[0] == "--status"
     rep = (send_screentime (SocketRequest.Status args[1]))?
     match rep
@@ -247,7 +247,7 @@ def main -> Result[(), String]
       cmd.push args[i]
       i += 1
   else
-    _ = print_users ()
+    _ = print_users
     username = (prompt_line "Username: ")?
     if username.is_empty
       return Err "username is required"
