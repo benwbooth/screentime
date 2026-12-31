@@ -17,6 +17,9 @@ libs = [
   "/ben/store/linux-pam-1.7.4-2x35r81j5ywp6h71vnwajq5fb95jgh2l/lib/libpam.so.0"
 ]
 
+[dev]
+watch = ["src", "web", "icons"]
+
 # ── Apps: `ben dev` watches, builds, installs and launches these (see `ben dev help`) ──
 
 [[app]]
