@@ -118,7 +118,7 @@ pub def send_all db:SqlitePool http:Client contact:String payload:Payload -> Res
   for (mut id, mut request) in built
     result = do
       mut (parts, body) = (request?).into_parts
-      mut req = ((http.post "${parts.uri}").body body).r_header "Urgency" "high"
+      mut req = ((http.post "${parts.uri}").body_bytes body).r_header "Urgency" "high"
       for (mut name, mut value) in parts.headers
         req = req.r_header name value
       Ok (req.send?)

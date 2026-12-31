@@ -76,7 +76,7 @@ impl State
     for candidate in [path, backup]
       match fs.read_text candidate.raw
         Ok(mut text) ->
-          match json.try_parse text
+          match State.from_json text
             Ok(state) ->
               return Ok state
             Err(e) ->

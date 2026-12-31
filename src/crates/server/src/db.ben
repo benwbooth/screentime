@@ -191,8 +191,11 @@ pub def history db:SqlitePool user:i64 today:NaiveDate days:u32 -> Result[Array[
         out[idx] = d
   sessions: Array[(NaiveDate, String, String, String, i64)] = (((((sqlx.query_as "SELECT day, host, started_at, ended_at, minutes FROM play_sessions\n         WHERE user_id = ? AND day >= ? AND day <= ? ORDER BY started_at").bind user).bind first.to_string).bind today.to_string).fetch_all_as db (fn (_row:sqlite.Row) = Ok (_row.get_date 0, _row.get_text 1, _row.get_text 2, _row.get_text 3, _row.get_int 4)))?
   for (mut day, mut host, mut started_at, mut ended_at, mut minutes) in sessions
-    if let Some(mut d) = out.get_mut (trunc_i64 (day - first).num_days)
+    idx = trunc_i64 (day - first).num_days
+    if idx >= 0 and idx < out.length
+      mut d = out[idx]
       d.sessions.push (PlaySession { host: host, started_at: started_at, ended_at: ended_at, minutes: minutes })
+      out[idx] = d
   Ok out
 
 ## The policy a client on `host` should enforce today. A kid's time is shared across machines,
@@ -304,6 +307,7 @@ pub def resolve_request db:SqlitePool id:i64 minutes:u32 today:NaiveDate -> Resu
   status = if (minutes == 0) == true then "denied" else "granted"
   user: Option[i64] = ((((((sqlx.query_scalar "UPDATE time_requests SET status = ?, granted_minutes = ?, resolved_at = ?\n         WHERE id = ? AND status = 'pending' RETURNING user_id").bind status).bind minutes).bind now).bind id).fetch_optional_as tx (fn (_row:sqlite.Row) = Ok (_row.get_opt_int 0)))?
   let Some(mut user) = user else
+    _ = tx.rollback
     return Ok None
   if minutes > 0
     (((((((sqlx.query "INSERT INTO bonus_grants (user_id, day, minutes, source, granted_at) VALUES (?, ?, ?, ?, ?)").bind user).bind today.to_string).bind minutes).bind "request $id").bind now).execute tx)?

@@ -207,7 +207,7 @@ def test_admin_login_and_settings -> ()
   cookie = s.admin_cookie
   admin = Some cookie
   assert_eq (s.call "POST" "/api/users" admin (Some (Dict { "username": "kid" }))).0 StatusCode.CREATED
-  allowances = [60, 60, 60, 60, 90, 180, "null"]
+  allowances = (json.try_parse "[60, 60, 60, 60, 90, 180, null]").unwrap
   assert_eq (s.call "PUT" "/api/users/kid/allowances" admin (Some allowances)).0 StatusCode.NO_CONTENT
   downtime = [DowntimeWindow { days: [Weekday.Mon, Weekday.Tue, Weekday.Wed, Weekday.Thu, Weekday.Sun], start: (datetime.NaiveTime.from_hms_opt 21 0 0).unwrap, r_end: (datetime.NaiveTime.from_hms_opt 7 0 0).unwrap }]
   (status, _, _) = s.call "PUT" "/api/users/kid/downtime" admin (Some (json.try_parse (downtime.to_json)).unwrap)
@@ -219,7 +219,7 @@ def test_admin_login_and_settings -> ()
   assert_eq p.daily_allowance_minutes expected[trunc_i64 datetime.Local.now.weekday.num_days_from_monday]
   assert_eq p.bonus_minutes 45
   assert_eq p.downtime downtime
-  mut (status, _, _) = s.call "POST" "/api/client/requests" (Some pc1) (Some (Dict { "username": "kid", "host": "x", "requested_minutes": 15, "reason": "null" }))
+  mut (status, _, _) = s.call "POST" "/api/client/requests" (Some pc1) (Some (json.try_parse "{\"username\":\"kid\",\"host\":\"x\",\"requested_minutes\":15,\"reason\":null}").unwrap)
   assert_eq status StatusCode.CREATED
   (_, _, body) = s.call "GET" "/api/overview" admin None
   overview: json.Json = (json.try_parse body).unwrap
@@ -395,11 +395,11 @@ def test_request_sends_encrypted_web_push_with_grant_buttons -> ()
   updated.public_url = "https://screentime.example"
   s = server updated
   ua_secret = web_push_native.ES256KeyPair.generate
-  auth: Array[u8] = crypto.random_bytes 32 ?? []
+  auth: Array[u8] = crypto.random_bytes 16 ?? []
   p256dh = Base64UrlUnpadded.encode_string ua_secret.public_key.sec1
   (((((sqlx.query "INSERT INTO push_subscriptions (endpoint, p256dh, auth, created_at) VALUES (?, ?, ?, 'now')").bind "http://$addr/push/1").bind p256dh).bind (Base64UrlUnpadded.encode_string auth)).execute s.state.db).unwrap
   pc1 = (db.add_client s.state.db "pc1").unwrap
-  (status, _, _) = s.call "POST" "/api/client/requests" (Some pc1) (Some (Dict { "username": "kid", "host": "pc1", "requested_minutes": 30, "reason": "null" }))
+  (status, _, _) = s.call "POST" "/api/client/requests" (Some pc1) (Some (json.try_parse "{\"username\":\"kid\",\"host\":\"pc1\",\"requested_minutes\":30,\"reason\":null}").unwrap)
   assert_eq status StatusCode.CREATED
   for _ in 0..50
     if not (seen.with_lock (fn (guard_2) = guard_2.is_empty))
@@ -421,11 +421,13 @@ def test_request_sends_encrypted_web_push_with_grant_buttons -> ()
   formatted = key["public_key"].as_str.unwrap
   assert (arg_val_2.contains "k=$formatted")
   assert (body.length > 86)
-  reqs_res = (s.call "GET" "/api/requests" (Some cookie) None)
-  reqs_json: json.Json = (json.try_parse reqs_res.2).unwrap
-  req_id = reqs_json[0]["id"].as_i64.unwrap
-  tok: String = (((sqlx.query_scalar "SELECT action_token FROM requests WHERE id = ?").bind req_id).fetch_one_as s.state.db (fn (_row:sqlite.Row) = Ok (_row.get_text 0))).unwrap
-  path = "/act/$req_id/$tok/30"
+  plain = (web_push_native.decrypt body ua_secret (web_push_native.Auth.clone_from_slice auth)).unwrap
+  payload: json.Json = (json.try_parse plain).unwrap
+  assert_eq payload["title"] "kid wants more screen time"
+  assert_eq payload["actions"][0]["title"] "+30 min"
+  act = payload["actions"][0]["url"].as_str.unwrap
+  assert (act.starts_with "https://screentime.example/act/1/")
+  path = _ben_trim_start_matches act "https://screentime.example"
   assert_eq (s.call "POST" path None None).0 StatusCode.OK
   assert_eq (s.policy pc1 "kid").bonus_minutes 30
 
@@ -496,7 +498,7 @@ def test_computers_report_accounts_and_parents_assign_them -> ()
   mut (_, _, body) = s.call "POST" "/api/client/accounts" (Some pc1) (Some report)
   reply_val: json.Json = (json.try_parse body).unwrap
   assert_eq reply_val["limited"] [Dict { "account": "chloe", "kid": "chloe" }, Dict { "account": "ryany", "kid": "ryan" }]
-  s.call "PUT" "/api/clients/Ryan-PC/accounts/ryany" me (Some (Dict { "kid": "null" }))
+  s.call "PUT" "/api/clients/Ryan-PC/accounts/ryany" me (Some (json.try_parse "{\"kid\":null}").unwrap)
   mut (_, _, body) = s.call "POST" "/api/client/accounts" (Some pc1) (Some report)
   reply_val_2: json.Json = (json.try_parse body).unwrap
   assert_eq reply_val_2["limited"] [Dict { "account": "chloe", "kid": "chloe" }]
@@ -519,7 +521,7 @@ def test_an_undecided_account_follows_a_later_install_setting -> ()
   reply: json.Json = (json.try_parse body).unwrap
   assert_eq reply["limited"] [Dict { "account": "bbooth", "kid": "adrian" }]
   cookie = s.admin_cookie
-  s.call "PUT" "/api/clients/m1/accounts/bbooth" (Some cookie) (Some (Dict { "kid": "null" }))
+  s.call "PUT" "/api/clients/m1/accounts/bbooth" (Some cookie) (Some (json.try_parse "{\"kid\":null}").unwrap)
   mut (_, _, body) = s.call "POST" "/api/client/accounts" (Some mac) (Some later)
   reply_val: json.Json = (json.try_parse body).unwrap
   assert_eq reply_val["limited"] []
@@ -592,7 +594,7 @@ def test_a_quick_lock_is_offered_once_per_computer_and_expires -> ()
   ack = "/api/client/quick-lock/ryan/$id"
   assert_eq (s.call "POST" ack (Some pc1) None).0 StatusCode.NO_CONTENT
   assert_eq (s.policy pc1 "ryan").quick_lock None
-  s.call "POST" "/api/users/ryan/quick-lock" me (Some (Dict { "computer": "null" }))
+  s.call "POST" "/api/users/ryan/quick-lock" me (Some (json.try_parse "{\"computer\":null}").unwrap)
   id_val = (s.policy pc1 "ryan").quick_lock.unwrap
   assert_eq (s.policy pc2 "ryan").quick_lock (Some id_val)
   s.call "POST" "/api/client/quick-lock/ryan/$id_val" (Some pc2) None
@@ -857,14 +859,14 @@ impl FakeRouter
 def fake_router password:String -> (String, Mutex[FakeRouter])
   seen = Mutex.new (FakeRouter { changes: [], logins: 0, logouts: 0, radios_on: true })
   state = seen
-  helper = fn (req:AxRequest)
+  helper = fn (ctx:axum.RequestContext) -> axum.Response
     seen_val = state
-    path = req.uri.path
-    query = req.uri.query ?? ""
-    cookie = ((req.headers.get "cookie").and_then (fn (v) = v.to_str.ok)) ?? ""
-    browser = (req.headers.get "user-agent").is_some_and (fn (v) = v.bytes.starts_with [77, 111, 122, 105, 108, 108, 97, 47])
+    path = ctx.path
+    query = ctx.raw_query
+    cookie = ((ctx.headers.get "cookie").and_then (fn (v) = v.to_str.ok)) ?? ""
+    browser = (((ctx.headers.get "user-agent").and_then (fn (v) = v.to_str.ok)) ?? "").starts_with "Mozilla/"
     signed_in = (cookie.contains "sess=good") and browser
-    body = (String.from_utf8 req.into_body.unwrap.to_bytes.to_vec).unwrap
+    body = (String.from_utf8 ctx.body).unwrap
     form: Array[(String, String)] = (url.form_decode_pairs body) ?? []
     helper_2 = fn (k:String)
       ((form.find (fn (pair) = pair.0 == k)).map (fn (pair) = pair.1)) ?? ""
@@ -872,10 +874,13 @@ def fake_router password:String -> (String, Mutex[FakeRouter])
       mut r = axum.builder.status 200
       if let Some(c) = extra
         r = r.r_header "set-cookie" c
-      (r.body (Body.r_from html)).unwrap
+      (r.body (Body.from html)).unwrap
     match (path, query)
       ("/apply.cgi", "%20timestamp=undefined") ->
-        seen_val.get.logins += 1
+        mut st_l = seen_val.raw_lock
+        st_l.logins += 1
+        seen_val.raw_store st_l
+        seen_val.unlock
         arg_val = do
           mut k: String = "password"
           ((form.find (fn (pair) = pair.0 == k)).map (fn (pair) = pair.1)) ?? ""
@@ -897,7 +902,7 @@ def fake_router password:String -> (String, Mutex[FakeRouter])
           mut r = axum.builder.status 200
           if let Some(c) = extra
             r = r.r_header "set-cookie" c
-          (r.body (Body.r_from html)).unwrap
+          (r.body (Body.from html)).unwrap
       ("/WLG_adv.htm", _) if signed_in ->
         on_val = if (seen_val.get.radios_on) == true then "1" else "0"
         page_val = "var con_endis_wl_radio='$on_val';\nvar con_endis_wla_radio='$on_val';\n<form action=\"/apply.cgi?/WLG_adv.htm timestamp=99887766\" method=\"post\">"
@@ -907,7 +912,7 @@ def fake_router password:String -> (String, Mutex[FakeRouter])
           mut r = axum.builder.status 200
           if let Some(c) = extra
             r = r.r_header "set-cookie" c
-          (r.body (Body.r_from html)).unwrap
+          (r.body (Body.from html)).unwrap
       ("/WLG_adv.htm", _) ->
         do
           mut extra: Option[String] = None
@@ -915,7 +920,7 @@ def fake_router password:String -> (String, Mutex[FakeRouter])
           mut r = axum.builder.status 200
           if let Some(c) = extra
             r = r.r_header "set-cookie" c
-          (r.body (Body.r_from html)).unwrap
+          (r.body (Body.from html)).unwrap
       ("/apply.cgi", "/WLG_adv.htm%20timestamp=99887766") if signed_in ->
         arg_val_4 = do
           mut k: String = "wla_enable_router"
@@ -949,16 +954,19 @@ def fake_router password:String -> (String, Mutex[FakeRouter])
           mut r = axum.builder.status 200
           if let Some(c) = extra
             r = r.r_header "set-cookie" c
-          (r.body (Body.r_from html)).unwrap
+          (r.body (Body.from html)).unwrap
       ("/LGO_logout.htm", _) ->
-        seen_val.get.logouts += 1
+        mut st_lo = seen_val.raw_lock
+        st_lo.logouts += 1
+        seen_val.raw_store st_lo
+        seen_val.unlock
         do
           mut extra: Option[String] = None
           mut html: String = ""
           mut r = axum.builder.status 200
           if let Some(c) = extra
             r = r.r_header "set-cookie" c
-          (r.body (Body.r_from html)).unwrap
+          (r.body (Body.from html)).unwrap
       _ -> ((axum.builder.status 400).body Body.empty).unwrap
   handler = helper
   app = Router.new.fallback handler
@@ -973,7 +981,7 @@ def fake_router password:String -> (String, Mutex[FakeRouter])
 def wait_for done_in:fn () -> bool -> ()
   mut done = done_in
   for _ in 0..200
-    if (done and true)
+    if (done ())
       return ()
     sync.sleep_ms 25
   panic "timed out"
@@ -1021,9 +1029,9 @@ def test_wifi_is_a_built_in_user_that_switches_the_router -> ()
   wait_for (fn () = (router.get.changes == ["0", "1", "0"]))
   s.call "POST" "/api/users/wifi/bonus" me_val (Some (Dict { "minutes": 15 }))
   wait_for (fn () = router.get.changes.length == 4)
-  s.call "PUT" "/api/users/wifi/lock" me_val (Some (Dict { "computer": "null", "locked": true }))
+  s.call "PUT" "/api/users/wifi/lock" me_val (Some (json.try_parse "{\"computer\":null,\"locked\":true}").unwrap)
   wait_for (fn () = (router.get.changes == ["0", "1", "0", "1", "0"]))
-  s.call "PUT" "/api/users/wifi/lock" me_val (Some (Dict { "computer": "null", "locked": false }))
+  s.call "PUT" "/api/users/wifi/lock" me_val (Some (json.try_parse "{\"computer\":null,\"locked\":false}").unwrap)
   wait_for (fn () = router.get.changes.length == 6)
   all_day = [Dict { "days": ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"], "start": "00:00:00", "end": "00:00:00" }]
   mut (status, _, body) = s.call "PUT" "/api/users/wifi/downtime" me_val (Some all_day)
@@ -1043,7 +1051,7 @@ def test_wifi_is_a_built_in_user_that_switches_the_router -> ()
     r.logins == r.logouts
   w: json.Json = (json.try_parse (s.call "GET" "/api/wifi" me_val None).2).unwrap
   assert_eq w["router"]["last_error"] json.null_val
-  s.call "PUT" "/api/users/wifi/lock" me_val (Some (Dict { "computer": "null", "locked": true }))
+  s.call "PUT" "/api/users/wifi/lock" me_val (Some (json.try_parse "{\"computer\":null,\"locked\":true}").unwrap)
   wait_for (fn () = router.get.changes.length == 9)
   s.call "PUT" "/api/wifi/settings" me_val (Some (Dict { "enabled": false }))
   wait_for (fn () = router.get.changes.length == 10)
@@ -1164,7 +1172,7 @@ def test_router_scripts_can_be_edited_and_tested -> ()
   task = fn ()
     screentime_server.wifi.run s.state
   spawn task
-  s.call "PUT" "/api/users/wifi/lock" me_val (Some (Dict { "computer": "null", "locked": true }))
+  s.call "PUT" "/api/users/wifi/lock" me_val (Some (json.try_parse "{\"computer\":null,\"locked\":true}").unwrap)
   s.call "PUT" "/api/wifi/settings" me_val (Some (Dict { "enabled": true }))
   mut error = json.null_val
   for _ in 0..200

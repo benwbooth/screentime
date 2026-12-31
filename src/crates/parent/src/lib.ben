@@ -383,7 +383,7 @@ impl ScreentimeClient
   ## Today: requests, each kid, the Wi-Fi, the computers.
   pub def overview self -> Result[ScreentimeOverview, String]
     text = (self.call "GET" "/api/overview" None)?
-    o: ApiOverview = ((json.try_parse text).map_err (fn (e) = failed "Unexpected reply from the server ($e)."))?
+    o: ApiOverview = ((ApiOverview.from_json text).map_err (fn (e) = failed "Unexpected reply from the server ($e)."))?
     Ok (overview_from o)
 
   ## Answers a request: 0 says no, otherwise gives that many minutes.

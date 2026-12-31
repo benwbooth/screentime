@@ -27,7 +27,7 @@ impl IntoResponse for AppError
       AppError.TooManyAttempts ->
         axum.response_text "too many attempts, try again later" StatusCode.TOO_MANY_REQUESTS.code
       AppError.BadRequest(msg) ->
-        axum.response_text "" StatusCode.BAD_REQUEST.code
+        axum.response_text msg StatusCode.BAD_REQUEST.code
       AppError.Internal(e) ->
         log.error "internal error: $e"
         axum.response_text "internal error" StatusCode.INTERNAL_SERVER_ERROR.code

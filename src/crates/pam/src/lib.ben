@@ -144,14 +144,20 @@ def show_error pamh:i64 text:String -> ()
 
 def acct_mgmt pamh:i64 argc:i64 argv:i64 -> i64
   args = parse_args (c_args argc argv)
+  mut rc_user: i64 = PAM_PERM_DENIED
   mut user_ptr: i64 = 0
-  if ((pam_get_user pamh user_ptr 0) != PAM_SUCCESS) or (user_ptr == 0)
+  unsafe
+    user_box = ffi.alloc 8
+    if user_box != 0
+      ffi.write_i64 user_box 0 0
+      rc_user = libc.c_i32 (pam_get_user pamh user_box 0)
+      user_ptr = ffi.read_i64 user_box 0
+      ffi.free user_box
+  if (rc_user != PAM_SUCCESS) or (user_ptr == 0)
     return if (args.users.is_empty) == true then PAM_IGNORE else PAM_PERM_DENIED
-  c_str = do
+  user = do
     unsafe
       ffi.read_cstr user_ptr
-  let Ok(mut user) = c_str.to_str else
-    return PAM_PERM_DENIED
   match check args user
     Verdict.Ignore ->
       PAM_IGNORE
