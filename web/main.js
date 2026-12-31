@@ -101,6 +101,143 @@ function el(tag, attrs = {}, ...children) {
   return node;
 }
 
+const SIDEBAR_DEF_W = 220;
+const SIDEBAR_MIN_W = 180;
+const SIDEBAR_MAX_W = 420;
+const SIDEBAR_K_HIDE = "screentime.sidebarHidden";
+const SIDEBAR_K_W = "screentime.sidebarWidth";
+let sidebarDragging = false;
+let sidebarAnimatingUntil = 0;
+let sidebarPendingRender = false;
+let sidebarInitCleared = false;
+
+function clampSidebarW(x) {
+  const maxW = Math.min(SIDEBAR_MAX_W, Math.floor(window.innerWidth * 0.45));
+  return Math.round(Math.max(SIDEBAR_MIN_W, Math.min(maxW, x)));
+}
+
+function isSidebarHidden() {
+  return document.documentElement.classList.contains("sidebar-hidden");
+}
+
+function syncSidebarToggleBtn() {
+  const btn = document.getElementById("st-sidebar-toggle");
+  if (btn) btn.setAttribute("aria-expanded", String(!isSidebarHidden()));
+}
+
+function toggleSidebar() {
+  const d = document.documentElement;
+  const hidden = d.classList.toggle("sidebar-hidden");
+  sidebarAnimatingUntil = Date.now() + 230;
+  try { localStorage.setItem(SIDEBAR_K_HIDE, hidden ? "1" : "0"); } catch (_) {}
+  syncSidebarToggleBtn();
+  setTimeout(() => {
+    if (sidebarPendingRender && !sidebarDragging && Date.now() >= sidebarAnimatingUntil) {
+      sidebarPendingRender = false;
+      render();
+    }
+  }, 240);
+}
+
+window.addEventListener("keydown", (e) => {
+  if (e.ctrlKey && e.altKey && !e.shiftKey && !e.metaKey && e.key && e.key.toLowerCase() === "s") {
+    const t = e.target;
+    if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable)) return;
+    e.preventDefault();
+    toggleSidebar();
+  }
+});
+
+function sidebarToggleSvg() {
+  const ns = "http://www.w3.org/2000/svg";
+  const s = document.createElementNS(ns, "svg");
+  s.setAttribute("viewBox", "0 0 16 16");
+  s.setAttribute("width", "16");
+  s.setAttribute("height", "16");
+  s.setAttribute("fill", "none");
+  s.setAttribute("stroke", "currentColor");
+  s.setAttribute("stroke-width", "1.35");
+  s.setAttribute("stroke-linecap", "round");
+  s.setAttribute("stroke-linejoin", "round");
+  s.setAttribute("aria-hidden", "true");
+  const r = document.createElementNS(ns, "rect");
+  r.setAttribute("x", "1.75");
+  r.setAttribute("y", "2.75");
+  r.setAttribute("width", "12.5");
+  r.setAttribute("height", "10.5");
+  r.setAttribute("rx", "2.1");
+  const p1 = document.createElementNS(ns, "path");
+  p1.setAttribute("d", "M 6.25 2.75 L 6.25 13.25");
+  const p2 = document.createElementNS(ns, "path");
+  p2.setAttribute("d", "M 3.4 5.75 L 4.6 5.75 M 3.4 8.0 L 4.6 8.0");
+  p2.setAttribute("stroke-width", "1.15");
+  s.appendChild(r);
+  s.appendChild(p1);
+  s.appendChild(p2);
+  return s;
+}
+
+function pageHead(title, subtitle = "") {
+  const btn = el("button", {
+    type: "button",
+    id: "st-sidebar-toggle",
+    class: "sidebar-toggle",
+    title: "Toggle sidebar (Ctrl+Alt+S)",
+    "aria-label": "Toggle sidebar",
+    "aria-expanded": String(!isSidebarHidden()),
+    onclick: toggleSidebar,
+  }, sidebarToggleSvg());
+  return el("div", { class: "page-head" },
+    el("div", { class: "page-head-row" }, btn, el("h1", {}, title)),
+    subtitle ? el("p", { class: "muted small" }, subtitle) : null
+  );
+}
+
+function buildSidebarResizer() {
+  const rz = el("div", {
+    class: "sidebar-resizer",
+    id: "st-sidebar-resizer",
+    title: "Drag to resize · double-click to reset",
+    "aria-hidden": "true",
+  });
+  let curW = SIDEBAR_DEF_W;
+  const onMove = (e) => {
+    if (!sidebarDragging) return;
+    curW = clampSidebarW(e.clientX);
+    document.documentElement.style.setProperty("--sidebar-w", `${curW}px`);
+  };
+  const endDrag = (e) => {
+    if (!sidebarDragging) return;
+    sidebarDragging = false;
+    rz.classList.remove("dragging");
+    document.documentElement.classList.remove("sidebar-resizing");
+    window.removeEventListener("pointermove", onMove);
+    window.removeEventListener("pointerup", endDrag);
+    window.removeEventListener("pointercancel", endDrag);
+    try { if (rz.hasPointerCapture(e.pointerId)) rz.releasePointerCapture(e.pointerId); } catch (_) {}
+    try { localStorage.setItem(SIDEBAR_K_W, String(curW)); } catch (_) {}
+    if (sidebarPendingRender) { sidebarPendingRender = false; render(); }
+  };
+  rz.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0 || isSidebarHidden()) return;
+    e.preventDefault();
+    sidebarDragging = true;
+    rz.classList.add("dragging");
+    document.documentElement.classList.add("sidebar-resizing");
+    try { rz.setPointerCapture(e.pointerId); } catch (_) {}
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", endDrag);
+    window.addEventListener("pointercancel", endDrag);
+    curW = clampSidebarW(e.clientX);
+    document.documentElement.style.setProperty("--sidebar-w", `${curW}px`);
+  });
+  rz.addEventListener("dblclick", () => {
+    document.documentElement.style.setProperty("--sidebar-w", `${SIDEBAR_DEF_W}px`);
+    try { localStorage.setItem(SIDEBAR_K_W, String(SIDEBAR_DEF_W)); } catch (_) {}
+  });
+  return rz;
+}
+
 function svgIcon(d, cls = "") {
   const s = document.createElementNS("http://www.w3.org/2000/svg", "svg");
   s.setAttribute("viewBox", "0 0 24 24");
@@ -138,7 +275,7 @@ function renderLogin() {
 
 function renderToday(ov) {
   const frag = el("div", { class: "stack" });
-  frag.appendChild(el("div", { class: "page-head" }, el("h1", {}, "Today"), el("p", { class: "muted small" }, ov.today || "")));
+  frag.appendChild(pageHead("Today", ov.today || ""));
 
   if (ov.pending_requests && ov.pending_requests.length) {
     const reqSec = el("section", { class: "stack" }, el("h2", {}, "Requests"));
@@ -218,7 +355,7 @@ function renderToday(ov) {
 }
 
 function renderSchedules(ov) {
-  const frag = el("div", { class: "stack" }, el("div", { class: "page-head" }, el("h1", {}, "Schedules")));
+  const frag = el("div", { class: "stack" }, pageHead("Schedules"));
   for (const u of (ov.users || [])) {
     const inputs = WEEKDAYS.map((_, idx) => {
       const val = u.allowances && u.allowances[idx] != null ? String(u.allowances[idx]) : "";
@@ -264,7 +401,7 @@ function renderSchedules(ov) {
 }
 
 function renderHistory() {
-  const frag = el("div", { class: "stack" }, el("div", { class: "page-head" }, el("h1", {}, "History")));
+  const frag = el("div", { class: "stack" }, pageHead("History"));
   const kids = Array.isArray(state.history) ? state.history : [];
   const rows = [];
   for (const k of kids) {
@@ -286,7 +423,7 @@ function renderHistory() {
 }
 
 function renderMachines(ov) {
-  const frag = el("div", { class: "stack" }, el("div", { class: "page-head" }, el("h1", {}, "Computers")));
+  const frag = el("div", { class: "stack" }, pageHead("Computers"));
   const list = el("div", { class: "card list" });
   const clients = ov.clients || [];
   if (!clients.length) list.appendChild(el("p", { class: "empty" }, "No computers registered yet."));
@@ -337,7 +474,7 @@ function renderAccount() {
   const cur = el("input", { type: "password", placeholder: "Current password" });
   const nxt = el("input", { type: "password", placeholder: "New password (7+ chars)" });
   return el("div", { class: "stack" },
-    el("div", { class: "page-head" }, el("h1", {}, "Account")),
+    pageHead("Account"),
     el("div", { class: "card form" },
       el("h3", {}, "Change admin password"),
       cur, nxt,
@@ -388,7 +525,7 @@ function renderSettings(ov) {
     }
   }
   return el("div", { class: "stack" },
-    el("div", { class: "page-head" }, el("h1", {}, "Settings")),
+    pageHead("Settings"),
     el("div", { class: "card form" },
       el("h3", {}, "Wi-Fi router control"),
       el("p", { class: "muted small" }, statusLine),
@@ -422,6 +559,10 @@ function renderSettings(ov) {
 }
 
 function render() {
+  if (sidebarDragging || Date.now() < sidebarAnimatingUntil) {
+    sidebarPendingRender = true;
+    return;
+  }
   document.body.innerHTML = "";
   if (state.auth === "checking") {
     document.body.appendChild(el("div", { class: "splash" }, el("img", { src: "/icon.svg", class: "logo" })));
@@ -433,7 +574,7 @@ function render() {
   }
   const ov = state.overview || { today: "", users: [], pending_requests: [], clients: [] };
   const pendingCount = (ov.pending_requests || []).length;
-  const nav = el("nav", { class: "nav" },
+  const navInner = el("div", { class: "nav-inner" },
     el("div", { class: "brand" }, el("img", { src: "/icon.svg", class: "logo" }), el("strong", {}, "Screen time")),
     ...TABS.map(t => el("button", {
       class: `nav-item${state.tab === t.id ? " active" : ""}`,
@@ -444,6 +585,7 @@ function render() {
       }
     }, svgIcon(t.icon), el("span", {}, t.label), (t.id === "today" && pendingCount > 0) ? el("span", { class: "dot" }, String(pendingCount)) : null))
   );
+  const nav = el("nav", { class: "nav" }, navInner);
   let body = null;
   if (state.tab === "today") body = renderToday(ov);
   else if (state.tab === "history") body = renderHistory();
@@ -452,10 +594,16 @@ function render() {
   else if (state.tab === "account") body = renderAccount();
   else body = renderSettings(ov);
 
-  const shell = el("div", { class: "shell" }, nav, el("main", { class: "content" }, body));
+  const shell = el("div", { class: "shell" }, nav, buildSidebarResizer(), el("main", { class: "content" }, body));
   document.body.appendChild(shell);
   if (state.toast) {
     document.body.appendChild(el("div", { class: `toast${state.toast.bad ? " bad" : ""}` }, state.toast.msg));
+  }
+  if (!sidebarInitCleared) {
+    sidebarInitCleared = true;
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      document.documentElement.classList.remove("sidebar-init");
+    }));
   }
 }
 

@@ -782,15 +782,28 @@ def _send_axum_response conn:Conn resp:axum.Response is_head:bool -> ()
     elif low == "connection"
       has_conn = true
     head += "${h.name}: ${h.value}\r\n"
-  if (not has_len) and st_num != 101 and st_num != 204 and st_num != 304
+  if (not has_len) and resp.stream.is_none and st_num != 101 and st_num != 204 and st_num != 304
     head += "content-length: ${resp.body.length}\r\n"
   if not has_conn
     head += "connection: close\r\n"
   head += "\r\n"
   if not (_conn_write_str conn head)
     return ()
-  if (not is_head) and st_num != 204 and st_num != 304 and (not resp.body.is_empty)
-    _ = _conn_write_bytes conn resp.body
+  if (not is_head) and st_num != 204 and st_num != 304
+    if let Some(bs) = resp.stream
+      pull_fn = bs.pull
+      while true
+        match (pull_fn ())
+          Some(rc) ->
+            match rc
+              Ok(chunk) ->
+                if not chunk.is_empty
+                  if not (_conn_write_bytes conn chunk)
+                    break
+              Err(_) -> break
+          None -> break
+    elif not resp.body.is_empty
+      _ = _conn_write_bytes conn resp.body
 
 def _append_read_chunk conn:Conn buf:i64 inout raw:Array[u8] -> i64
   n = _conn_read_some conn buf READ_CHUNK_BYTES
