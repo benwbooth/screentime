@@ -18,10 +18,9 @@ def connect path:String -> Result[UnixStream, String]
 
 def send request:SocketRequest -> Result[SocketResponse, String]
   default = if (false) == true then screentime_common.CLIENT_PIPE else CLIENT_SOCKET
-  _opt0 = env.var "SCREENTIME_SOCKET"
-  socket = _opt0 ?? default
-  _ctx1 = (connect socket)
-  mut stream = (if (_ctx1.is_ok) == true then Ok (_ctx1.unwrap) else Err "connecting to $socket")?
+  socket = (env.var "SCREENTIME_SOCKET") ?? default
+  ctx = (connect socket)
+  mut stream = (if (ctx.is_ok) == true then Ok (ctx.unwrap) else Err "connecting to $socket")?
   mut line = (Ok (request.to_json))?
   line.push 10
   (stream.write_all line)?
@@ -30,9 +29,8 @@ def send request:SocketRequest -> Result[SocketResponse, String]
   Ok ((json.try_parse reply)?)
 
 def current_user -> Result[String, String]
-  _ctx2 = (env.var (if (false) == true then "USERNAME" else "USER"))
-  _tv3 = if (_ctx2.is_ok) == true then Ok (_ctx2.unwrap) else Err "can't tell who is signed in"
-  _tv3
+  ctx = (env.var (if (false) == true then "USERNAME" else "USER"))
+  if (ctx.is_ok) == true then Ok (ctx.unwrap) else Err "can't tell who is signed in"
 
 def prompt label:String -> Result[String, String]
   print "$label"
@@ -42,133 +40,80 @@ def prompt label:String -> Result[String, String]
   Ok s.trim
 
 def report response:SocketResponse -> Result[(), String]
-  mut _mf4 = false
-  if not _mf4
-    match response
-      SocketResponse.Decision(decision, used_minutes) ->
-        _mf4 = true
-        mut _mf5 = false
-        if not _mf5
-          match decision
-            Decision.Allowed(_vf6) ->
-              if (_vf6.is_some)
-                mut m = (_vf6.unwrap)
-                _mf5 = true
-                print "$m minutes left"
-            _ -> ()
-        if not _mf5
-          match decision
-            Decision.Allowed(_vf7) ->
-              if (_vf7.is_none)
-                _mf5 = true
-                print "No limit right now"
-            _ -> ()
-        if not _mf5
-          match decision
-            Decision.Denied(reason) ->
-              _mf5 = true
-              print "$reason"
-            _ -> ()
-        print "$used_minutes minutes used today"
-      _ -> ()
-  if not _mf4
-    if (response == SocketResponse.Unmanaged)
-      _mf4 = true
-      print "That account has no screen time limits."
-  if not _mf4
-    if (response == SocketResponse.RequestSent)
-      _mf4 = true
-      print "Request sent."
-  if not _mf4
-    if (response == SocketResponse.RequestQueued)
-      _mf4 = true
-      print "Request saved; it will be sent when the server is reachable."
-  if not _mf4
-    match response
-      SocketResponse.Granted(minutes) ->
-        _mf4 = true
-        print "Added $minutes minutes."
-      _ -> ()
-  if not _mf4
-    match response
-      SocketResponse.Warning(remaining_minutes) ->
-        _mf4 = true
-        print "$remaining_minutes minutes left"
-      _ -> ()
-  if not _mf4
-    match response
-      SocketResponse.Users(users) ->
-        _mf4 = true
-        for u in users
-          print "${u.username}: ${u.used_minutes} minutes used, ${u.decision}"
-      _ -> ()
-  if not _mf4
-    match response
-      SocketResponse.Admins(admins, last) ->
-        _mf4 = true
-        for a in admins
-          _fmt8 = if (last == (Some a)) == true then " (last used)" else ""
-          print "$a$_fmt8"
-      _ -> ()
-  if not _mf4
-    match response
-      SocketResponse.Error(message) ->
-        _mf4 = true
-        return (Err "$message")
-      _ -> ()
+  match response
+    SocketResponse.Decision(decision, used_minutes) ->
+      match decision
+        Decision.Allowed(Some(mut m)) -> print "$m minutes left"
+        Decision.Allowed(None) -> print "No limit right now"
+        Decision.Denied(reason) -> print "$reason"
+        _ -> ()
+      print "$used_minutes minutes used today"
+    SocketResponse.Unmanaged -> print "That account has no screen time limits."
+    SocketResponse.RequestSent -> print "Request sent."
+    SocketResponse.RequestQueued -> print "Request saved; it will be sent when the server is reachable."
+    SocketResponse.Granted(minutes) -> print "Added $minutes minutes."
+    SocketResponse.Warning(remaining_minutes) -> print "$remaining_minutes minutes left"
+    SocketResponse.Users(users) ->
+      for u in users
+        print "${u.username}: ${u.used_minutes} minutes used, ${u.decision}"
+    SocketResponse.Admins(admins, last) ->
+      for a in admins
+        formatted = if (last == (Some a)) == true then " (last used)" else ""
+        print "$a$formatted"
+    SocketResponse.Error(message) -> return (Err "$message")
+    _ -> ()
   Ok ()
 
 def main -> Result[(), String]
   args: Array[String] = env.args.skip 1
-  _mv21 = do
-    _ms9 = (args.map (fn (_s:String) = _s)).as_slice
-    mut _mf10 = false
-    mut _mres11: Option[SocketRequest.Status] = None
-    if not _mf10
-      if ((_ms9.length == 1) and (_ms9[0] == "status"))
-        _mf10 = true
-        _mres11 = Some (SocketRequest.Status (current_user?))
-    if not _mf10
-      if ((_ms9.length == 1) and (_ms9[0] == "users"))
-        _mf10 = true
-        _mres11 = Some (SocketRequest.ListUsers)
-    if not _mf10
-      if ((_ms9.length == 2) and (_ms9[0] == "status"))
-        mut user = _ms9[1]
-        _mf10 = true
-        _mres11 = Some (SocketRequest.Status user)
-    if not _mf10
-      if ((_ms9.length >= 1) and (_ms9[0] == "request"))
-        rest = _ms9[1:]
-        _mf10 = true
+  request = do
+    scrutinee = (args.map (fn (_s:String) = _s)).as_slice
+    mut matched = false
+    mut match_result: Option[SocketRequest.Status] = None
+    if not matched
+      if ((scrutinee.length == 1) and (scrutinee[0] == "status"))
+        matched = true
+        match_result = Some (SocketRequest.Status (current_user?))
+    if not matched
+      if ((scrutinee.length == 1) and (scrutinee[0] == "users"))
+        matched = true
+        match_result = Some (SocketRequest.ListUsers)
+    if not matched
+      if ((scrutinee.length == 2) and (scrutinee[0] == "status"))
+        mut user = scrutinee[1]
+        matched = true
+        match_result = Some (SocketRequest.Status user)
+    if not matched
+      if ((scrutinee.length >= 1) and (scrutinee[0] == "request"))
+        rest = scrutinee[1:]
+        matched = true
         mut minutes: Option[u32] = None
         mut reason: Array[String] = []
         if not rest.is_empty
           m = rest[0]
-          _prs15 = m.parse[u32]
-          if _prs15.is_some
-            minutes = _prs15
+          parsed = m.parse[u32]
+          if parsed.is_some
+            minutes = parsed
             reason = rest[1:]
           else
             reason = rest
-        _mres11 = Some (SocketRequest.RequestTime (current_user?) minutes (if ((not reason.is_empty)) == true then Some (reason.join " ") else None))
-    if not _mf10
-      if ((_ms9.length == 3) and (_ms9[0] == "parent"))
-        mut user = _ms9[1]
-        mut minutes = _ms9[2]
-        _mf10 = true
-        _prs18 = minutes.parse[i64]
-        _ctx19 = (if (_prs18.is_some) == true then Ok (_prs18.unwrap) else Err "parse error")
-        _minutes20 = (if (_ctx19.is_ok) == true then Ok (_ctx19.unwrap) else Err "MINUTES must be a number")?
+        match_result = Some (SocketRequest.RequestTime (current_user?) minutes (if ((not reason.is_empty)) == true then Some (reason.join " ") else None))
+    if not matched
+      if ((scrutinee.length == 3) and (scrutinee[0] == "parent"))
+        mut user = scrutinee[1]
+        mut minutes = scrutinee[2]
+        matched = true
+        parsed_2 = minutes.parse[i64]
+        ctx = (if (parsed_2.is_some) == true then Ok (parsed_2.unwrap) else Err "parse error")
+        minutes_val = (if (ctx.is_ok) == true then Ok (ctx.unwrap) else Err "MINUTES must be a number")?
         admin = (prompt "Parent's account name: ")?
         password = (rpassword.prompt_password "Password: ")?
-        _mres11 = Some (SocketRequest.ParentGrant user _minutes20 admin password)
-    if not _mf10
-      _mf10 = true
+        match_result = Some (SocketRequest.ParentGrant user minutes_val admin password)
+    if not matched
+      matched = true
       eprint "$USAGE"
       process.exit 2
-      _mres11 = Some ()
-    _mres11.unwrap
-  request = _mv21
+      match_result = Some ()
+    match_result.unwrap
   report ((send request)?)
 

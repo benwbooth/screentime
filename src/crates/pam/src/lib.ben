@@ -47,18 +47,14 @@ pub struct Args
 pub def parse_args args:Array[String] -> Args
   mut parsed = Args { users: [], socket: CLIENT_SOCKET }
   for arg in args
-    _sp0 = arg
-    _pfx1 = "users="
-    _ifl2 = if (_sp0.starts_with _pfx1) == true then Some _sp0[_pfx1.length:] else None
-    if (_ifl2.is_some)
-      mut users = (_ifl2.unwrap)
+    text = arg
+    prefix_str = "users="
+    if let Some(mut users) = if (text.starts_with prefix_str) == true then Some text[prefix_str.length:] else None
       parsed.users.extend (((users.split ",").filter (fn (u) = not u.is_empty)).map (fn (_s) = "$_s"))
     else
-      _sp3 = arg
-      _pfx4 = "socket="
-      _ifl5 = if (_sp3.starts_with _pfx4) == true then Some _sp3[_pfx4.length:] else None
-      if (_ifl5.is_some)
-        mut socket = (_ifl5.unwrap)
+      text_2 = arg
+      prefix_str_2 = "socket="
+      if let Some(mut socket) = if (text_2.starts_with prefix_str_2) == true then Some text_2[prefix_str_2.length:] else None
         parsed.socket = socket
   parsed
 
@@ -72,47 +68,11 @@ pub enum Verdict
 pub def check args:Args user:String -> Verdict
   if not (args.users.any (fn (u:String) = u == user))
     return Verdict.Ignore
-  _mv13 = do
-    _ms6 = ask_daemon args.socket user
-    mut _mf7 = false
-    mut _mres8: Option[Verdict] = None
-    if not _mf7
-      match _ms6
-        Ok(_vp9) ->
-          match _vp9
-            SocketResponse.Decision(_nf10, _) ->
-              match _nf10
-                Decision.Allowed(_) ->
-                  _mf7 = true
-                  _mres8 = Some (Verdict.Allow)
-                _ -> ()
-            _ -> ()
-        _ -> ()
-    if not _mf7
-      match _ms6
-        Ok(_vp11) ->
-          match _vp11
-            SocketResponse.Decision(_nf12, _) ->
-              match _nf12
-                Decision.Denied(reason) ->
-                  _mf7 = true
-                  _mres8 = Some (Verdict.Deny "$reason")
-                _ -> ()
-            _ -> ()
-        _ -> ()
-    if not _mf7
-      if (_ms6.is_ok)
-        mut other = (_ms6.unwrap)
-        _mf7 = true
-        _mres8 = Some (Verdict.Deny "Screen time service gave an unexpected answer: $other")
-    if not _mf7
-      match _ms6
-        Err(e) ->
-          _mf7 = true
-          _mres8 = Some (Verdict.Deny "Screen time service is not available ($e).")
-        _ -> ()
-    _mres8.unwrap
-  _mv13
+  match ask_daemon args.socket user
+    Ok(SocketResponse.Decision(Decision.Allowed(_), _)) -> Verdict.Allow
+    Ok(SocketResponse.Decision(Decision.Denied(reason), _)) -> Verdict.Deny "$reason"
+    Ok(mut other) -> Verdict.Deny "Screen time service gave an unexpected answer: $other"
+    Err(e) -> Verdict.Deny "Screen time service is not available ($e)."
 
 def ask_daemon socket:String user:String -> Result[SocketResponse, String]
   mut stream = (UnixStream.connect socket)?
@@ -187,15 +147,12 @@ def acct_mgmt pamh:i64 argc:i64 argv:i64 -> i64
   mut user_ptr: i64 = 0
   if ((pam_get_user pamh user_ptr 0) != PAM_SUCCESS) or (user_ptr == 0)
     return if (args.users.is_empty) == true then PAM_IGNORE else PAM_PERM_DENIED
-  _cstr20 = do
+  c_str = do
     unsafe
       ffi.read_cstr user_ptr
-  _le21 = _cstr20.to_str
-  if _le21.is_err
+  let Ok(mut user) = c_str.to_str else
     return PAM_PERM_DENIED
-  mut user = (_le21.unwrap)
-  _m22 = check args user
-  match _m22
+  match check args user
     Verdict.Ignore ->
       PAM_IGNORE
     Verdict.Allow ->
@@ -213,14 +170,14 @@ def fake_daemon reply:String -> (fs.TempDir, String)
   dir = fs.TempDir.new.unwrap
   path = dir.path.join "s.sock"
   listener = (UnixListener.bind path).unwrap
-  _sp24 = fn ()
+  task = fn ()
     for _stream in listener.incoming.flatten
       mut stream = _stream
       mut line = ""
       (stream.read_line line).unwrap
       (stream.write_all reply).unwrap
     ()
-  spawn _sp24
+  spawn task
   (dir, path)
 
 def args socket:String -> Args
@@ -244,16 +201,7 @@ test "unmanaged_user_never_touches_daemon"
 
 @test
 def test_missing_daemon_denies_managed_user -> ()
-  _ms25 = check (args "/nonexistent") "kid"
-  mut _mr26: Option[bool] = Some false
-  mut _mm27 = false
-  if not _mm27
-    match _ms25
-      Verdict.Deny(_) ->
-        _mm27 = true
-        _mr26 = Some (true)
-      _ -> ()
-  assert (_mr26 ?? false)
+  assert (check (args "/nonexistent") "kid" is Verdict.Deny(_))
 
 test "missing_daemon_denies_managed_user"
   test_missing_daemon_denies_managed_user
@@ -271,27 +219,9 @@ test "follows_daemon_decision"
 @test
 def test_garbage_or_unmanaged_reply_denies -> ()
   (_d, s) = fake_daemon "not json\n"
-  _ms28 = check (args s) "kid"
-  mut _mr29: Option[bool] = Some false
-  mut _mm30 = false
-  if not _mm30
-    match _ms28
-      Verdict.Deny(_) ->
-        _mm30 = true
-        _mr29 = Some (true)
-      _ -> ()
-  assert (_mr29 ?? false)
+  assert (check (args s) "kid" is Verdict.Deny(_))
   mut (_d, s) = fake_daemon "{\"reply\":\"unmanaged\"}\n"
-  _ms31 = check (args s) "kid"
-  mut _mr32: Option[bool] = Some false
-  mut _mm33 = false
-  if not _mm33
-    match _ms31
-      Verdict.Deny(_) ->
-        _mm33 = true
-        _mr32 = Some (true)
-      _ -> ()
-  assert (_mr32 ?? false)
+  assert (check (args s) "kid" is Verdict.Deny(_))
 
 test "garbage_or_unmanaged_reply_denies"
   test_garbage_or_unmanaged_reply_denies

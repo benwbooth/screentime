@@ -57,8 +57,8 @@ pub def routes -> Router[AppState]
 ## Linux user names: a lowercase letter or underscore, then up to 31 of `[a-z0-9_-]`.
 pub def valid_username name:String -> bool
   mut chars = _ben_utf8_chars name
-  _ms0 = chars.next
-  ((((_ms0.is_some) and ((((_ms0.unwrap) >= "a") and ((_ms0.unwrap) <= "z")) or ((_ms0.unwrap) == "_"))) and (name.length <= 32)) and (chars.all (fn (c:String) = ((c >= "a") and (c <= "z")) or ((c >= "0") and (c <= "9")) or (c == "_") or (c == "-")))) and (name != wifi.USER)
+  scrutinee = chars.next
+  ((((scrutinee.is_some) and ((((scrutinee.unwrap) >= "a") and ((scrutinee.unwrap) <= "z")) or ((scrutinee.unwrap) == "_"))) and (name.length <= 32)) and (chars.all (fn (c:String) = ((c >= "a") and (c <= "z")) or ((c >= "0") and (c <= "9")) or (c == "_") or (c == "-")))) and (name != wifi.USER)
 
 def check_username name:String -> AppResult[()]
   if valid_username name
@@ -71,9 +71,9 @@ def _json_response body:String -> Response
   resp.headers.insert "content-type" (axum.HeaderValue.from_static "application/json; charset=utf-8")
   resp
 
-def policy _arg0:State[AppState] client:Client _arg2:axum.AxumPath[String] -> AppResult[Response]
-  mut s = _arg0.inner
-  mut username = _arg2.inner
+def policy arg:State[AppState] client:Client arg_2:axum.AxumPath[String] -> AppResult[Response]
+  mut s = arg.inner
+  mut username = arg_2.inner
   (check_username username)?
   user = (db.ensure_user s.db username s.config.default_allowance_minutes)?
   today = datetime.Local.now.date_naive
@@ -81,13 +81,13 @@ def policy _arg0:State[AppState] client:Client _arg2:axum.AxumPath[String] -> Ap
   Ok (_json_response p.to_json)
 
 ## The computer has locked the kid's sessions for a quick lock (or found none to lock).
-def ack_quick_lock _arg0:State[AppState] client:Client _arg2:axum.AxumPath[(String, i64)] -> AppResult[StatusCode]
-  mut s = _arg0.inner
-  mut username = (_arg2.inner).0
-  mut id = (_arg2.inner).1
+def ack_quick_lock arg:State[AppState] client:Client arg_2:axum.AxumPath[(String, i64)] -> AppResult[StatusCode]
+  mut s = arg.inner
+  mut username = (arg_2.inner).0
+  mut id = (arg_2.inner).1
   (check_username username)?
-  _opt1 = (db.user_id s.db username)?
-  user = (if (_opt1.is_some) == true then Ok (_opt1.unwrap) else Err AppError.NotFound)?
+  let Some(user) = (db.user_id s.db username)? else
+    return Err AppError.NotFound
   (db.ack_quick_lock s.db user client.hostname id)?
   log.info ("user=$username host=${client.hostname} id=$id " + "quick lock done")
   Ok StatusCode.NO_CONTENT
@@ -116,8 +116,8 @@ def _parse_usage_json raw_body:String -> AppResult[UsageReport]
     return Err (AppError.BadRequest "negative local_bonus_minutes")
   Ok (UsageReport { username: username, host: host, day: day, active_minutes: trunc_u32 active_i, local_bonus_minutes: trunc_u32 bonus_i })
 
-def usage _arg0:State[AppState] client:Client raw_body:String -> AppResult[StatusCode]
-  mut s = _arg0.inner
+def usage arg:State[AppState] client:Client raw_body:String -> AppResult[StatusCode]
+  mut s = arg.inner
   mut report = (_parse_usage_json raw_body)?
   (check_username report.username)?
   if report.active_minutes > (24 * 60)
@@ -128,50 +128,46 @@ def usage _arg0:State[AppState] client:Client raw_body:String -> AppResult[Statu
   (db.record_usage s.db user client.hostname report)?
   if report.local_bonus_minutes > before
     added = report.local_bonus_minutes - before
-    _opt2 = (db.display_name s.db user)?
-    name = _opt2 ?? report.username
+    name = ((db.display_name s.db user)?) ?? report.username
     log.info ("user=${report.username} host=${client.hostname} added=$added " + "time approved at the computer")
     payload = push.Payload { title: "$name got $added more minutes on ${client.hostname}", body: "Approved at the computer with \u{201c}My parent is here\u{201d}. Not you? Change the parent PIN.", url: "${s.config.public_url}/", tag: None, actions: [] }
     (notifier, db) = (s.notifier, s.db)
-    _sp4 = fn ()
-      if let Err(_ifb3) = notifier.send_push db payload
-        e = _ifb3
+    task = fn ()
+      if let Err(e) = notifier.send_push db payload
         log.warn "push about a computer grant failed: $e"
         ()
       else
         ()
-    spawn _sp4
+    spawn task
   Ok StatusCode.NO_CONTENT
 
-def request_time _arg0:State[AppState] client:Client _arg2:axum.Json[TimeRequest] -> AppResult[StatusCode]
-  mut s = _arg0.inner
-  mut req = _arg2.inner
+def request_time arg:State[AppState] client:Client arg_2:axum.Json[TimeRequest] -> AppResult[StatusCode]
+  mut s = arg.inner
+  mut req = arg_2.inner
   (check_username req.username)?
   user = (db.ensure_user s.db req.username s.config.default_allowance_minutes)?
-  _call6 = (req.requested_minutes.filter (fn (m) = m > 0)).map fn (m)
-    _mn5 = 24 * 60
-    if (m < _mn5) == true then m else _mn5
-  minutes = _call6
+  minutes = (req.requested_minutes.filter (fn (m) = m > 0)).map fn (m)
+    min_val = 24 * 60
+    if (m < min_val) == true then m else min_val
   reason: Option[String] = req.reason.map (fn (r) = (_ben_arr_take_str (_ben_utf8_chars r) (500 as i64)).string.join "")
   (row, token) = (db.create_request s.db user client.hostname minutes reason)?
   log.info ("id=${row.id} user=${row.username} host=${row.host} " + "time requested")
   (notifier, db) = (s.notifier, s.db)
-  _sp7 = fn ()
+  task = fn ()
     notifier.time_request db row token
-  spawn _sp7
+  spawn task
   Ok StatusCode.CREATED
 
 ## The computer reports its local accounts; the reply says which are limited and as which kid.
-def accounts _arg0:State[AppState] client:Client _arg2:axum.Json[AccountsReport] -> AppResult[Response]
-  mut s = _arg0.inner
-  mut report = _arg2.inner
+def accounts arg:State[AppState] client:Client arg_2:axum.Json[AccountsReport] -> AppResult[Response]
+  mut s = arg.inner
+  mut report = arg_2.inner
   if report.accounts.length > 500
     return Err (AppError.BadRequest "too many accounts")
   for a in report.accounts
     if a.name.is_empty or (a.name.length > 256)
       return Err (AppError.BadRequest "invalid account name")
-    if let Some(_ifb8) = a.configured_kid
-      kid = _ifb8
+    if let Some(kid) = a.configured_kid
       (check_username kid)?
   limited = (db.report_accounts s.db client.id report.accounts s.config.default_allowance_minutes)?
   pin_hash = ((db.admin_password_hash s.db)?).or_else (fn () = s.config.admin_password_hash)

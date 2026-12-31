@@ -51,9 +51,9 @@ pub const UI_VERSION_HEADER: String = "x-screentime-ui"
 const CSP: String = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
 pub def router state:AppState -> Router
   web_dir = state.config.web_dir
-  _call0 = axum.get fn ()
+  call_res = axum.get fn ()
     "ok"
-  mut app = ((((Router.new.route "/healthz" _call0).merge client_api.routes).merge admin.routes).merge request_page.routes).with_state state
+  mut app = ((((Router.new.route "/healthz" call_res).merge client_api.routes).merge admin.routes).merge request_page.routes).with_state state
   mut ui_version = None
   match web_dir
     Some(dir) ->
@@ -64,28 +64,27 @@ pub def router state:AppState -> Router
       app = app.fallback_service ((tower.ServiceBuilder.new.layer (axum.from_fn (fn (req, next) = revalidate etag req next))).service files)
     None ->
       log.warn "no web UI found; set SCREENTIME_WEB_DIR to serve it"
-  _tmp1 = fn (name:HeaderName, value:String)
+  helper = fn (name:HeaderName, value:String)
     SetResponseHeaderLayer.if_not_present name (HeaderValue.from_static value)
-  if let Some(_ifb2) = ui_version
-    v = _ifb2
+  if let Some(v) = ui_version
     app = app.layer (SetResponseHeaderLayer.overriding (HeaderName.from_static UI_VERSION_HEADER) v)
-  _ca3 = do
+  arg_val = do
     mut name: HeaderName = "content-security-policy"
     mut value: String = CSP
     SetResponseHeaderLayer.if_not_present name (HeaderValue.from_static value)
-  _ca4 = do
+  arg_val_2 = do
     mut name: HeaderName = "x-content-type-options"
     mut value: String = "nosniff"
     SetResponseHeaderLayer.if_not_present name (HeaderValue.from_static value)
-  _ca5 = do
+  arg_val_3 = do
     mut name: HeaderName = "referrer-policy"
     mut value: String = "no-referrer"
     SetResponseHeaderLayer.if_not_present name (HeaderValue.from_static value)
-  _ca6 = do
+  arg_val_4 = do
     mut name: HeaderName = "cache-control"
     mut value: String = "no-cache"
     SetResponseHeaderLayer.if_not_present name (HeaderValue.from_static value)
-  ((((app.layer _ca3).layer _ca4).layer _ca5).layer _ca6).layer tower_http.CompressionLayer.new
+  ((((app.layer arg_val).layer arg_val_2).layer arg_val_3).layer arg_val_4).layer tower_http.CompressionLayer.new
 
 ## One tag for the whole web UI, from its files' contents. Files in the nix store all date from
 ## 1970, so revalidating by date would keep a phone on an old copy of the app forever.

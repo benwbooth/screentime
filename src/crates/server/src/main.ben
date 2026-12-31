@@ -44,94 +44,91 @@ def _ben_utf8_chars s:String -> Array[String]
 const USAGE: String = "usage:\n  screentime-server [serve]          run the server (configured by SCREENTIME_* variables)\n  screentime-server hash-password    read a password and print its hash for SCREENTIME_ADMIN_PASSWORD_HASH\n  screentime-server gen-cert DIR NAME...  make a private CA and a server certificate for NAME (host names / IPs)\n  screentime-server fingerprint CERT.pem  print a certificate's fingerprint for clients' serverFingerprint\n  screentime-server add-client HOST  register a machine and print its token (replaces any old one)\n  screentime-server list-clients\n  screentime-server add-user NAME [--unlimited]  add a kid (default daily limit, or no limit at all)"
 pub def run_args args:Array[String] -> Result[(), String]
   _ = log.EnvFilter.new ((env.var "RUST_LOG").ok ?? "info")
-  _mv13 = do
-    _ms1 = (args.map (fn (_s:String) = _s)).as_slice
-    mut _mf2 = false
-    mut _mres3: Option[Result[(), String]] = None
-    if not _mf2
-      if ((_ms1.length == 0))
-        _mf2 = true
-        _mres3 = Some (serve)
-    if not _mf2
-      if ((_ms1.length == 1) and (_ms1[0] == "serve"))
-        _mf2 = true
-        _mres3 = Some (serve)
-    if not _mf2
-      if ((_ms1.length == 1) and (_ms1[0] == "hash-password"))
-        _mf2 = true
-        _ifv6 = do
-          if fs.stdin.is_terminal
-            p = (rpassword.prompt_password "Admin password: ")?
-            if p != ((rpassword.prompt_password "Again: ")?)
-              return (Err "passwords don't match")
-            p
-          else
-            _ctx5 = (fs.stdin.with_lock (fn (_mg4) = _mg4.lines)).next
-            ((if (_ctx5.is_some) == true then Ok (_ctx5.unwrap) else Err "no password on stdin")?)?
-        password = _ifv6
-        min = screentime_server.admin.MIN_PASSWORD_CHARS
-        if (_ben_utf8_chars password).length < min
-          return (Err "use at least $min characters")
-        print "${(screentime_server.auth.hash_password password)?}"
-        _mres3 = Some (Ok ())
-    if not _mf2
-      if ((_ms1.length == 2) and (_ms1[0] == "add-client"))
-        mut host = _ms1[1]
-        _mf2 = true
-        config = Config.from_env?
-        pool = (open_db config.db_url)?
-        print "${(db.add_client pool host)?}"
-        _mres3 = Some (Ok ())
-    if not _mf2
-      if ((_ms1.length >= 2) and (_ms1[0] == "add-user"))
-        name = _ms1[1]
-        mut rest: Array[String] = []
-        mut ri: i64 = 2
-        while ri < _ms1.length
-          rest.push _ms1[ri]
-          ri += 1
-        if (rest.all (fn (a) = a == "--unlimited"))
-          _mf2 = true
-          _config7 = Config.from_env?
-          _pool8 = (open_db _config7.db_url)?
-          id = (db.ensure_user _pool8 name _config7.default_allowance_minutes)?
-          if not rest.is_empty
-            (db.set_allowances _pool8 id [None; 7])?
-          _fmt9 = if (rest.is_empty) == true then "added" else "added, no daily limit"
-          print "$name: $_fmt9"
-          _mres3 = Some (Ok ())
-    if not _mf2
-      if ((_ms1.length >= 2) and (_ms1[0] == "gen-cert"))
-        dir = _ms1[1]
-        _mf2 = true
-        mut name_list: Array[String] = []
-        mut ni: i64 = 2
-        while ni < _ms1.length
-          name_list.push _ms1[ni]
-          ni += 1
-        _mres3 = Some (screentime_server.certs.generate (path.new dir) name_list)
-    if not _mf2
-      if ((_ms1.length == 2) and (_ms1[0] == "fingerprint"))
-        cert = _ms1[1]
-        _mf2 = true
-        print "${(screentime_server.certs.pem_fingerprint (path.new cert))?}"
-        _mres3 = Some (Ok ())
-    if not _mf2
-      if ((_ms1.length == 1) and (_ms1[0] == "list-clients"))
-        _mf2 = true
-        _config10 = Config.from_env?
-        _pool11 = (open_db _config10.db_url)?
-        for c in (db.list_clients _pool11)?
-          _fmt12 = c.last_seen ?? "never"
-          print "${c.hostname}\t$_fmt12"
-        _mres3 = Some (Ok ())
-    if not _mf2
-      _mf2 = true
-      eprint "$USAGE"
-      process.exit 2
-      _mres3 = Some ()
-    _mres3.unwrap
-  _mv13
+  scrutinee = (args.map (fn (_s:String) = _s)).as_slice
+  mut matched = false
+  mut match_result: Option[Result[(), String]] = None
+  if not matched
+    if ((scrutinee.length == 0))
+      matched = true
+      match_result = Some (serve)
+  if not matched
+    if ((scrutinee.length == 1) and (scrutinee[0] == "serve"))
+      matched = true
+      match_result = Some (serve)
+  if not matched
+    if ((scrutinee.length == 1) and (scrutinee[0] == "hash-password"))
+      matched = true
+      password = do
+        if fs.stdin.is_terminal
+          p = (rpassword.prompt_password "Admin password: ")?
+          if p != ((rpassword.prompt_password "Again: ")?)
+            return (Err "passwords don't match")
+          p
+        else
+          ctx = (fs.stdin.with_lock (fn (guard) = guard.lines)).next
+          ((if (ctx.is_some) == true then Ok (ctx.unwrap) else Err "no password on stdin")?)?
+      min = screentime_server.admin.MIN_PASSWORD_CHARS
+      if (_ben_utf8_chars password).length < min
+        return (Err "use at least $min characters")
+      print "${(screentime_server.auth.hash_password password)?}"
+      match_result = Some (Ok ())
+  if not matched
+    if ((scrutinee.length == 2) and (scrutinee[0] == "add-client"))
+      mut host = scrutinee[1]
+      matched = true
+      config = Config.from_env?
+      pool = (open_db config.db_url)?
+      print "${(db.add_client pool host)?}"
+      match_result = Some (Ok ())
+  if not matched
+    if ((scrutinee.length >= 2) and (scrutinee[0] == "add-user"))
+      name = scrutinee[1]
+      mut rest: Array[String] = []
+      mut ri: i64 = 2
+      while ri < scrutinee.length
+        rest.push scrutinee[ri]
+        ri += 1
+      if (rest.all (fn (a) = a == "--unlimited"))
+        matched = true
+        config_val = Config.from_env?
+        pool_val = (open_db config_val.db_url)?
+        id = (db.ensure_user pool_val name config_val.default_allowance_minutes)?
+        if not rest.is_empty
+          (db.set_allowances pool_val id [None; 7])?
+        formatted = if (rest.is_empty) == true then "added" else "added, no daily limit"
+        print "$name: $formatted"
+        match_result = Some (Ok ())
+  if not matched
+    if ((scrutinee.length >= 2) and (scrutinee[0] == "gen-cert"))
+      dir = scrutinee[1]
+      matched = true
+      mut name_list: Array[String] = []
+      mut ni: i64 = 2
+      while ni < scrutinee.length
+        name_list.push scrutinee[ni]
+        ni += 1
+      match_result = Some (screentime_server.certs.generate (path.new dir) name_list)
+  if not matched
+    if ((scrutinee.length == 2) and (scrutinee[0] == "fingerprint"))
+      cert = scrutinee[1]
+      matched = true
+      print "${(screentime_server.certs.pem_fingerprint (path.new cert))?}"
+      match_result = Some (Ok ())
+  if not matched
+    if ((scrutinee.length == 1) and (scrutinee[0] == "list-clients"))
+      matched = true
+      config_val_2 = Config.from_env?
+      pool_val_2 = (open_db config_val_2.db_url)?
+      for c in (db.list_clients pool_val_2)?
+        formatted_2 = c.last_seen ?? "never"
+        print "${c.hostname}\t$formatted_2"
+      match_result = Some (Ok ())
+  if not matched
+    matched = true
+    eprint "$USAGE"
+    process.exit 2
+    match_result = Some ()
+  match_result.unwrap
 
 pub def serve -> Result[(), String]
   config = Config.from_env?
@@ -152,23 +149,23 @@ pub def serve -> Result[(), String]
     srv = (tls_srv.TlsServer.bind_tls config.listen cert.display key.display)?
     ## Spawn background controllers only AFTER binding succeeds so crash/restart loops
     ## (e.g. Address already in use) never spam the router with un-logged-out logins.
-    _sp16 = fn ()
+    task = fn ()
       screentime_server.notify_loop.follow_replies state
-    spawn _sp16
-    _sp17 = fn ()
+    spawn task
+    task_2 = fn ()
       screentime_server.wifi.run state
-    spawn _sp17
+    spawn task_2
     log.info "listening on https://${config.listen}"
     (srv.run app)?
   else
     log.warn "no TLS certificate set; serving plain HTTP, which is only safe behind a TLS proxy"
     srv = (tls_srv.TlsServer.bind_http config.listen)?
-    _sp18 = fn ()
+    task_3 = fn ()
       screentime_server.notify_loop.follow_replies state
-    spawn _sp18
-    _sp19 = fn ()
+    spawn task_3
+    task_4 = fn ()
       screentime_server.wifi.run state
-    spawn _sp19
+    spawn task_4
     log.info "listening on http://${config.listen}"
     (srv.run app)?
   log.info "shutting down cleanly"

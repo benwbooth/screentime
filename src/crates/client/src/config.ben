@@ -43,69 +43,67 @@ pub struct Config
 
 impl Config
   pub def from_env -> Result[Config, String]
-    _tmp0 = fn (name:String)
+    helper = fn (name:String)
       (env.var name).ok.filter (fn (v:String) = not v.is_empty)
-    _ca1 = do
+    arg_val = do
       mut name: String = "SCREENTIME_USERS"
       (env.var name).ok.filter (fn (v:String) = not v.is_empty)
-    (users, server_names) = parse_users (_ca1 ?? "")
+    (users, server_names) = parse_users (arg_val ?? "")
     if users.any (fn (u:String) = (u == "root") or (u.eq_ignore_ascii_case "administrator"))
       return (Err "an administrator account cannot be a managed user")
-    _mv4 = do
-      _ca2 = do
+    token = do
+      arg_val_2 = do
         mut name: String = "SCREENTIME_TOKEN_FILE"
         (env.var name).ok.filter (fn (v:String) = not v.is_empty)
-      match _ca2
+      match arg_val_2
         Some(path) ->
-          _ctx3 = (fs.read_text path)
-          Some ((if (_ctx3.is_ok) == true then Ok (_ctx3.unwrap) else Err "reading token file $path")?).trim
+          ctx = (fs.read_text path)
+          Some ((if (ctx.is_ok) == true then Ok (ctx.unwrap) else Err "reading token file $path")?).trim
         None -> None
-    token = _mv4
-    _mv8 = do
-      _ca5 = do
+    grace_secs = do
+      arg_val_3 = do
         mut name: String = "SCREENTIME_GRACE_SECS"
         (env.var name).ok.filter (fn (v:String) = not v.is_empty)
-      match _ca5
+      match arg_val_3
         Some(s) ->
-          _prs6 = s.parse[i64]
-          _ctx7 = (if (_prs6.is_some) == true then Ok (_prs6.unwrap) else Err "parse error")
-          (if (_ctx7.is_ok) == true then Ok (_ctx7.unwrap) else Err "SCREENTIME_GRACE_SECS")?
+          parsed = s.parse[i64]
+          ctx_2 = (if (parsed.is_some) == true then Ok (parsed.unwrap) else Err "parse error")
+          (if (ctx_2.is_ok) == true then Ok (ctx_2.unwrap) else Err "SCREENTIME_GRACE_SECS")?
         None -> 120
-    grace_secs = _mv8
-    _ca9 = do
+    arg_val_4 = do
       mut name: String = "SCREENTIME_SERVER"
       (env.var name).ok.filter (fn (v:String) = not v.is_empty)
-    _ca10 = do
+    arg_val_5 = do
       mut name: String = "SCREENTIME_CA_FILE"
       (env.var name).ok.filter (fn (v:String) = not v.is_empty)
-    _mv13 = do
-      _ca11 = do
+    match_val = do
+      arg_val_6 = do
         mut name: String = "SCREENTIME_SERVER_FINGERPRINT"
         (env.var name).ok.filter (fn (v:String) = not v.is_empty)
-      match _ca11
+      match arg_val_6
         Some(f) ->
-          _ctx12 = (pinning.parse_fingerprint f)
-          Some ((if (_ctx12.is_ok) == true then Ok (_ctx12.unwrap) else Err "SCREENTIME_SERVER_FINGERPRINT must be a SHA-256 fingerprint")?)
+          ctx_3 = (pinning.parse_fingerprint f)
+          Some ((if (ctx_3.is_ok) == true then Ok (ctx_3.unwrap) else Err "SCREENTIME_SERVER_FINGERPRINT must be a SHA-256 fingerprint")?)
         None -> None
-    _ca14 = do
+    arg_val_7 = do
       mut name: String = "SCREENTIME_STATE_DIR"
       (env.var name).ok.filter (fn (v:String) = not v.is_empty)
-    _ca15 = do
+    arg_val_8 = do
       mut name: String = "SCREENTIME_SOCKET"
       (env.var name).ok.filter (fn (v:String) = not v.is_empty)
-    _ca16 = do
+    arg_val_9 = do
       mut name: String = "SCREENTIME_SIGN_OUT"
       (env.var name).ok.filter (fn (v:String) = not v.is_empty)
-    _ca17 = do
+    arg_val_10 = do
       mut name: String = "SCREENTIME_ADMIN_GROUP"
       (env.var name).ok.filter (fn (v:String) = not v.is_empty)
-    _ca18 = do
+    arg_val_11 = do
       mut name: String = "SCREENTIME_PAM_SERVICE"
       (env.var name).ok.filter (fn (v:String) = not v.is_empty)
-    _ca19 = do
+    arg_val_12 = do
       mut name: String = "SCREENTIME_PAM_CONFDIR"
       (env.var name).ok.filter (fn (v:String) = not v.is_empty)
-    Ok (Config { server: _ca9.map (fn (s:String) = _ben_trim_end_matches s "/"), token: token, ca_file: _ca10.map (fn (_p) = Path _p), server_fingerprint: _mv13, users: users, server_names: server_names, state_dir: _ca14 ?? DEFAULT_STATE_DIR, socket: _ca15 ?? DEFAULT_SOCKET, grace: grace_secs * 1000, sign_out: (_ca16.is_some) and (((_ca16.unwrap) == "1") or ((_ca16.unwrap) == "true") or ((_ca16.unwrap) == "yes") or ((_ca16.unwrap) == "on")), host: hostname, admin_group: _ca17 ?? DEFAULT_ADMIN_GROUP, pam_service: _ca18 ?? "screentime", pam_confdir: _ca19 })
+    Ok (Config { server: arg_val_4.map (fn (s:String) = _ben_trim_end_matches s "/"), token: token, ca_file: arg_val_5.map (fn (_p) = Path _p), server_fingerprint: match_val, users: users, server_names: server_names, state_dir: arg_val_7 ?? DEFAULT_STATE_DIR, socket: arg_val_8 ?? DEFAULT_SOCKET, grace: grace_secs * 1000, sign_out: (arg_val_9.is_some) and (((arg_val_9.unwrap) == "1") or ((arg_val_9.unwrap) == "true") or ((arg_val_9.unwrap) == "yes") or ((arg_val_9.unwrap) == "on")), host: hostname, admin_group: arg_val_10 ?? DEFAULT_ADMIN_GROUP, pam_service: arg_val_11 ?? "screentime", pam_confdir: arg_val_12 })
 
   ## Windows user names are case-insensitive; Linux ones aren't.
   pub def is_managed self user:String -> bool
@@ -125,27 +123,15 @@ def parse_users list:String -> (Array[String], Dict[String, String])
   mut users: Array[String] = []
   mut server_names: Dict[String, String] = Dict {}
   for entry in (list.split ",").map (fn (_s) = _s.trim)
-    _so20 = entry
-    _dlm21 = "="
-    _soi22 = str_index_of _so20 _dlm21
-    _m23 = if _soi22 >= 0 then Some (_so20[0:_soi22], _so20[(_soi22 + _dlm21.length):]) else None
-    mut _mf24 = false
-    if not _mf24
-      if (_m23.is_some)
-        mut local = ((_m23.unwrap)).0
-        mut server = ((_m23.unwrap)).1
-        if ((not local.trim.is_empty) and (not server.trim.is_empty))
-          _mf24 = true
-          users.push local.trim
-          server_names.insert local.trim server.trim
-    if not _mf24
-      if (_m23.is_none)
-        if (not entry.is_empty)
-          _mf24 = true
-          users.push entry
-    if not _mf24
-      _mf24 = true
-      ()
+    split_src = entry
+    delim = "="
+    split_idx = str_index_of split_src delim
+    match if split_idx >= 0 then Some (split_src[0:split_idx], split_src[(split_idx + delim.length):]) else None
+      Some((mut local, mut server)) if not local.trim.is_empty and not server.trim.is_empty ->
+        users.push local.trim
+        server_names.insert local.trim server.trim
+      None if not entry.is_empty -> users.push entry
+      _ -> ()
   (users, server_names)
 
 const DEFAULT_STATE_DIR: String = "/var/lib/screentime"
@@ -153,8 +139,7 @@ const DEFAULT_SOCKET: String = screentime_common.CLIENT_SOCKET
 const DEFAULT_ADMIN_GROUP: String = "wheel"
 def hostname -> String
   name = (fs.read_text "/proc/sys/kernel/hostname").ok
-  _opt25 = (name.map (fn (h) = h.trim)).filter (fn (h) = not h.is_empty)
-  _opt25 ?? "unknown"
+  ((name.map (fn (h) = h.trim)).filter (fn (h) = not h.is_empty)) ?? "unknown"
 
 @test
 def test_users_with_server_names -> ()

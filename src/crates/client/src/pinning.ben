@@ -33,10 +33,10 @@ type ServerName = String
 type UnixTime = i64
 ## Normalize a fingerprint as printed by `openssl x509 -fingerprint -sha256` or as plain hex.
 pub def parse_fingerprint s:String -> Option[Array[u8]]
-  _rso0 = s
-  _dlm1 = "="
-  _rsoi2 = str_rfind _rso0 _dlm1
-  value = (if _rsoi2 >= 0 then Some (_rso0[0:_rsoi2], _rso0[(_rsoi2 + _dlm1.length):]) else None).map_or s (fn (_cp0) = _cp0.1)
+  split_src = s
+  delim = "="
+  split_idx = str_rfind split_src delim
+  value = (if split_idx >= 0 then Some (split_src[0:split_idx], split_src[(split_idx + delim.length):]) else None).map_or s (fn (pair) = pair.1)
   hex: String = ((_ben_utf8_chars value).filter (fn (c:String) = (c != ":") and (not c.is_whitespace))).string.join ""
   match crypto.hex_decode hex
     Ok(bytes) ->
@@ -78,8 +78,8 @@ def test_parses_openssl_and_plain_fingerprints -> ()
   for _i in 0..32
     parts.push "AB"
     expected.push 0xab
-  _fmt3 = parts.join ":"
-  openssl = "sha256 Fingerprint=$_fmt3"
+  formatted = parts.join ":"
+  openssl = "sha256 Fingerprint=$formatted"
   assert_eq (parse_fingerprint plain) (Some expected)
   assert_eq (parse_fingerprint openssl) (Some expected)
   assert_eq (parse_fingerprint "abcd") None

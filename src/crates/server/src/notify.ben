@@ -46,17 +46,16 @@ pub def quick_amounts requested:Option[i64] -> Array[u32]
 
 impl Notifier
   pub def new config:Config -> Notifier
-    _call1 = config.ntfy_reply_url.or_else fn ()
+    call_res = config.ntfy_reply_url.or_else fn ()
       config.ntfy_url.map fn (u)
-        _fmt0 = _ben_trim_end_matches u "/"
-        "$_fmt0-answers"
-    _tmp2 = fn ()
+        formatted = _ben_trim_end_matches u "/"
+        "$formatted-answers"
+    helper = fn ()
       if config.public_url.starts_with "https://"
         config.public_url
       else
         "mailto:screentime@example.invalid"
-    _opt3 = config.vapid_subject
-    Notifier { http: (reqwest.Client.builder.timeout (15 * 1000)).build.expect "building HTTP client", url: config.ntfy_url, reply_url: _call1, token: config.ntfy_token, public_url: config.public_url, vapid_subject: _opt3 ?? (if (config.public_url.starts_with "https://") == true then config.public_url else "mailto:screentime@example.invalid") }
+    Notifier { http: (reqwest.Client.builder.timeout (15 * 1000)).build.expect "building HTTP client", url: config.ntfy_url, reply_url: call_res, token: config.ntfy_token, public_url: config.public_url, vapid_subject: (config.vapid_subject) ?? (if (config.public_url.starts_with "https://") == true then config.public_url else "mailto:screentime@example.invalid") }
 
   pub def request_page_url self id:i64 token:String -> String
     "${self.public_url}/r/$id/$token"
@@ -70,8 +69,7 @@ impl Notifier
   pub def time_request self db:SqlitePool row:RequestRow token:String -> ()
     page = self.request_page_url row.id token
     quick: Array[(u32, String)] = (quick_amounts row.requested_minutes).map (fn (m:u32) = (m, self.action_url row.id token m))
-    _m4 = self.send_push db (push.request_payload row page quick)
-    match _m4
+    match self.send_push db (push.request_payload row page quick)
       Ok(n) ->
         log.info ("id=${row.id} delivered=$n " + "web push sent")
       Err(e) ->
@@ -79,60 +77,36 @@ impl Notifier
     self.ntfy row page token
 
   def ntfy self row:RequestRow page:String token:String -> ()
-    _le5 = (self.url, self.reply_url)
-    if not (((_le5.0.is_some) and (_le5.1.is_some)))
+    let (Some(mut url), Some(mut reply_url)) = (self.url, self.reply_url) else
       return ()
-    mut url = (_le5.0.unwrap)
-    mut reply_url = (_le5.1.unwrap)
     auth = (self.token.map (fn (t:String) = ", headers.Authorization=Bearer $t")) ?? ""
-    _call6 = (ntfy_amounts row.requested_minutes).map fn (m:u32)
+    actions: Array[String] = (ntfy_amounts row.requested_minutes).map fn (m:u32)
       "http, +$m min, $reply_url, method=POST, body=${reply_body row.id token m}$auth, clear=true"
-    actions: Array[String] = _call6
-    _mv8 = do
-      _m7 = row.requested_minutes
-      match _m7
-        Some(m) -> "$m more minutes"
-        None -> "more time"
-    asked = _mv8
+    asked = match row.requested_minutes
+      Some(m) -> "$m more minutes"
+      None -> "more time"
     mut body = "${row.username} is asking for $asked on ${row.host}."
-    if let Some(_ifb9) = row.reason
-      reason = _ifb9
+    if let Some(reason) = row.reason
       body += "\n“$reason”"
     body += "\nTap for other amounts."
     self.publish url "${row.username} wants more screen time" "high" "hourglass_flowing_sand" (Some page) (Some (actions.join "; ")) body
 
   ## Tell the parent's phone that an answer went through.
   pub def ntfy_confirm self row:RequestRow -> ()
-    _le10 = self.url
-    if _le10.is_none
+    let Some(mut url) = self.url else
       return ()
-    mut url = (_le10.unwrap)
-    _mv14 = do
-      _ms11 = (row.status, row.granted_minutes)
-      mut _mf12 = false
-      mut _mres13: Option[String] = None
-      if not _mf12
-        if ((_ms11.0 == "granted") and (_ms11.1.is_some))
-          mut m = (_ms11.1.unwrap)
-          _mf12 = true
-          _mres13 = Some ("Gave ${row.username} $m more minutes")
-      if not _mf12
-        _mf12 = true
-        _mres13 = Some ("Said no to ${row.username}")
-      _mres13.unwrap
-    title = _mv14
+    title = match (row.status, row.granted_minutes)
+      ("granted", Some(mut m)) -> "Gave ${row.username} $m more minutes"
+      _ -> "Said no to ${row.username}"
     self.publish url title "low" "white_check_mark" None None ""
 
   def publish self url:String title:String priority:String tags:String click:Option[String] actions:Option[String] body:String -> ()
     mut req = ((((self.http.post url).r_header "Title" title).r_header "Priority" priority).r_header "Tags" tags).body body
-    if let Some(_ifb15) = click
-      mut click = _ifb15
+    if let Some(mut click) = click
       req = req.r_header "Click" click
-    if let Some(_ifb16) = actions
-      mut actions = _ifb16
+    if let Some(mut actions) = actions
       req = req.r_header "Actions" actions
-    if let Some(_ifb17) = self.token
-      t = _ifb17
+    if let Some(t) = self.token
       req = req.bearer_auth t
     match req.send
       Ok(r) ->
@@ -165,16 +139,15 @@ pub def reply_body id:i64 token:String minutes:u32 -> String
   "grant:$id:$token:$minutes"
 
 pub def parse_reply body:String -> Option[(i64, String, u32)]
-  _sp19 = body.trim
-  _pfx20 = "grant:"
-  mut parts = ((if (_sp19.starts_with _pfx20) == true then Some _sp19[_pfx20.length:] else None)?).split ":"
-  _prs21 = (parts.next?).parse[i64]
-  id = (if (_prs21.is_some) == true then Ok (_prs21.unwrap) else Err "parse error").ok?
+  text = body.trim
+  prefix_str = "grant:"
+  mut parts = ((if (text.starts_with prefix_str) == true then Some text[prefix_str.length:] else None)?).split ":"
+  parsed = (parts.next?).parse[i64]
+  id = (if (parsed.is_some) == true then Ok (parsed.unwrap) else Err "parse error").ok?
   token = parts.next?
-  _prs22 = (parts.next?).parse[i64]
-  minutes = ((if (_prs22.is_some) == true then Ok (_prs22.unwrap) else Err "parse error").ok.filter (fn (m) = (m >= 1) and (m <= (24 * 60))))?
-  _tv23 = if (parts.next.is_none) == true then Some (id, token, minutes) else None
-  _tv23
+  parsed_2 = (parts.next?).parse[i64]
+  minutes = ((if (parsed_2.is_some) == true then Ok (parsed_2.unwrap) else Err "parse error").ok.filter (fn (m) = (m >= 1) and (m <= (24 * 60))))?
+  if (parts.next.is_none) == true then Some (id, token, minutes) else None
 
 @test
 def test_quick_amounts_put_the_ask_first -> ()

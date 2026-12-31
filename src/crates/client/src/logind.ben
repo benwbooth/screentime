@@ -123,17 +123,10 @@ impl Logind
 
   pub def sessions self -> Result[Array[SessionInfo], String]
     mut out: Array[SessionInfo] = []
-    for _for0 in (self.manager?).list_sessions?
-      mut id = _for0.0
-      mut uid = _for0.1
-      mut user = _for0.2
-      mut _seat = _for0.3
-      mut path = _for0.4
+    for (mut id, mut uid, mut user, mut _seat, mut path) in (self.manager?).list_sessions?
       s = ((((SessionProxy.builder self.conn).path path)?).cache_properties CacheProperties.No).build?
-      _le1 = s.r_class
-      if _le1.is_err
+      let Ok(mut r_class) = s.r_class else
         continue
-      mut r_class = (_le1.unwrap)
       out.push (SessionInfo { id: id, uid: uid, user: user, active: s.active ?? false, remote: s.remote ?? false, locked: s.locked_hint ?? false, r_class: r_class })
     Ok out
 

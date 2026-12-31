@@ -54,7 +54,7 @@ impl DowntimeWindow
     today = now.date
     t = now.time
     if (self.days.contains today.weekday) and (t >= self.start)
-      _ifv0 = do
+      branch_val = do
         if self.crosses_midnight
           (today + (datetime.Duration.days 1)).and_time self.r_end
         elif t < self.r_end
@@ -62,7 +62,7 @@ impl DowntimeWindow
         else
           return None
           ()
-      return Some _ifv0
+      return Some branch_val
     yesterday = today - (datetime.Duration.days 1)
     if (self.crosses_midnight and (self.days.contains yesterday.weekday)) and (t < self.r_end)
       return Some (today.and_time self.r_end)
@@ -107,8 +107,8 @@ impl Display for DenyReason
   def fmt self inout f:Formatter -> Result
     match self
       DenyReason.Downtime(until) ->
-        _fmt1 = until.format "%a %-I:%M %p"
-        f += "Downtime until $_fmt1."
+        formatted = until.format "%a %-I:%M %p"
+        f += "Downtime until $formatted."
       DenyReason.OutOfTime ->
         f += "Screen time is used up for today."
       DenyReason.NoPolicy ->
@@ -126,85 +126,63 @@ pub enum Decision
 ## Decide whether a user may be signed in at `now`, having used `used_minutes` today.
 ## A policy for another day keeps its schedule and allowance but loses its bonus.
 pub def evaluate policy:Option[Policy] now:NaiveDateTime used_minutes:u32 -> Decision
-  _le2 = policy
-  if _le2.is_none
+  let Some(mut policy) = policy else
     return Decision.Denied DenyReason.NoPolicy
-  mut policy = (_le2.unwrap)
   if policy.locked
     return Decision.Denied DenyReason.Locked
-  if let Some(_ifb3) = (policy.downtime.filter_map (fn (w:DowntimeWindow) = w.active_until now)).max
-    until = _ifb3
+  if let Some(until) = (policy.downtime.filter_map (fn (w:DowntimeWindow) = w.active_until now)).max
     return Decision.Denied (DenyReason.Downtime until)
   bonus = if (policy.day == now.date) == true then policy.bonus_minutes else 0
-  _call5 = policy.daily_allowance_minutes.map fn (a:u32)
-    _ss4 = a + bonus
-    if (_ss4 > used_minutes) == true then (_ss4 - used_minutes) else 0
-  by_allowance = _call5
+  by_allowance = policy.daily_allowance_minutes.map fn (a:u32)
+    lhs_val = a + bonus
+    if (lhs_val > used_minutes) == true then (lhs_val - used_minutes) else 0
   if by_allowance == (Some 0)
     return Decision.Denied DenyReason.OutOfTime
-  _call8 = (policy.downtime.filter_map (fn (w:DowntimeWindow) = w.next_start now)).min.map fn (start)
-    _mx6 = (start - now).num_minutes
-    _mx7 = 0
-    trunc_u32 (if (_mx6 > _mx7) == true then _mx6 else _mx7)
-  by_downtime = _call8
-  _mv12 = do
-    _ms9 = (by_allowance, by_downtime)
-    mut _mf10 = false
-    mut _mres11: Option[Option[u32]] = None
-    if not _mf10
-      if ((_ms9.0.is_some) and (_ms9.1.is_some))
-        mut a = (_ms9.0.unwrap)
-        mut d = (_ms9.1.unwrap)
-        _mf10 = true
-        _mres11 = Some (Some (if (a < d) == true then a else d))
-    if not _mf10
-      mut a = _ms9.0
-      mut d = _ms9.1
-      _mf10 = true
-      _mres11 = Some (a.or_else (fn () = d))
-    _mres11.unwrap
-  remaining_minutes = _mv12
+  by_downtime = (policy.downtime.filter_map (fn (w:DowntimeWindow) = w.next_start now)).min.map fn (start)
+    max_val = (start - now).num_minutes
+    max_val_2 = 0
+    trunc_u32 (if (max_val > max_val_2) == true then max_val else max_val_2)
+  remaining_minutes = match (by_allowance, by_downtime)
+    (Some(mut a), Some(mut d)) -> Some (if (a < d) == true then a else d)
+    (mut a, mut d) -> a.or_else (fn () = d)
+    _ -> panic "non-exhaustive match"
   Decision.Allowed remaining_minutes
 
 ## Apply a parent's on-the-spot grant: until `override_until` the user may be signed in even in
 ## downtime. The granted minutes themselves are counted like any other added time, so running
 ## out of them (or having them taken away from the web UI) still ends the session.
 pub def apply_override decision:Decision now:NaiveDateTime override_until:Option[NaiveDateTime] -> Decision
-  _le13 = override_until.filter (fn (u:NaiveDateTime) = (u.cmp now) > 0)
-  if _le13.is_none
+  let Some(mut until) = override_until.filter (fn (u:NaiveDateTime) = (u.cmp now) > 0) else
     return decision
-  mut until = (_le13.unwrap)
   if decision == (Decision.Denied DenyReason.Locked)
     return decision
-  _mx14 = (until.signed_duration_since now).num_minutes
-  _mx15 = 1
-  by_override = trunc_u32 (if (_mx14 > _mx15) == true then _mx14 else _mx15)
-  _mv20 = do
-    _ms16 = decision
-    mut _mf17 = false
-    mut _mres18: Option[Decision] = None
-    if not _mf17
-      match _ms16
-        Decision.Denied(_vf19) ->
-          if not _mf17
-            match _vf19
-              DenyReason.Downtime(_) ->
-                _mf17 = true
-                _mres18 = Some (Decision.Allowed (Some by_override))
-              _ -> ()
-          if not _mf17
-            match _vf19
-              DenyReason.NoPolicy ->
-                _mf17 = true
-                _mres18 = Some (Decision.Allowed (Some by_override))
-              _ -> ()
-        _ -> ()
-    if not _mf17
-      mut other = _ms16
-      _mf17 = true
-      _mres18 = Some (other)
-    _mres18.unwrap
-  _mv20
+  max_val = (until.signed_duration_since now).num_minutes
+  max_val_2 = 1
+  by_override = trunc_u32 (if (max_val > max_val_2) == true then max_val else max_val_2)
+  scrutinee = decision
+  mut matched = false
+  mut match_result: Option[Decision] = None
+  if not matched
+    match scrutinee
+      Decision.Denied(inner) ->
+        if not matched
+          match inner
+            DenyReason.Downtime(_) ->
+              matched = true
+              match_result = Some (Decision.Allowed (Some by_override))
+            _ -> ()
+        if not matched
+          match inner
+            DenyReason.NoPolicy ->
+              matched = true
+              match_result = Some (Decision.Allowed (Some by_override))
+            _ -> ()
+      _ -> ()
+  if not matched
+    mut other = scrutinee
+    matched = true
+    match_result = Some (other)
+  match_result.unwrap
 
 ## Minutes-left thresholds at which the user sees an on-screen warning.
 pub const WARNING_THRESHOLDS: Array[u32] = [10, 5, 1]
@@ -340,26 +318,8 @@ test "bonus_expires_with_the_day"
 def test_downtime_crossing_midnight -> ()
   p = policy
   assert_eq (evaluate (Some p) (at "2026-11-02" "22:00") 0) (Decision.Denied (DenyReason.Downtime (at "2026-11-03" "07:00")))
-  _ms21 = evaluate (Some p) (at "2026-11-03" "06:00") 0
-  mut _mr22: Option[bool] = Some false
-  mut _mm23 = false
-  if not _mm23
-    match _ms21
-      Decision.Denied(_) ->
-        _mm23 = true
-        _mr22 = Some (true)
-      _ -> ()
-  assert (_mr22 ?? false)
-  _ms24 = evaluate (Some p) (at "2026-11-07" "06:00") 0
-  mut _mr25: Option[bool] = Some false
-  mut _mm26 = false
-  if not _mm26
-    match _ms24
-      Decision.Allowed(_) ->
-        _mm26 = true
-        _mr25 = Some (true)
-      _ -> ()
-  assert (_mr25 ?? false)
+  assert (evaluate (Some p) (at "2026-11-03" "06:00") 0 is Decision.Denied(_))
+  assert (evaluate (Some p) (at "2026-11-07" "06:00") 0 is Decision.Allowed(_))
 
 test "downtime_crossing_midnight"
   test_downtime_crossing_midnight
@@ -386,26 +346,8 @@ test "unlimited_without_downtime"
 def test_same_day_window -> ()
   mut p = policy
   p.downtime = [DowntimeWindow { days: [Weekday.Mon], start: t "15:00", r_end: t "17:00" }]
-  _ms27 = evaluate (Some p) (at "2026-11-02" "16:00") 0
-  mut _mr28: Option[bool] = Some false
-  mut _mm29 = false
-  if not _mm29
-    match _ms27
-      Decision.Denied(_) ->
-        _mm29 = true
-        _mr28 = Some (true)
-      _ -> ()
-  assert (_mr28 ?? false)
-  _ms30 = evaluate (Some p) (at "2026-11-02" "17:00") 0
-  mut _mr31: Option[bool] = Some false
-  mut _mm32 = false
-  if not _mm32
-    match _ms30
-      Decision.Allowed(_) ->
-        _mm32 = true
-        _mr31 = Some (true)
-      _ -> ()
-  assert (_mr31 ?? false)
+  assert (evaluate (Some p) (at "2026-11-02" "16:00") 0 is Decision.Denied(_))
+  assert (evaluate (Some p) (at "2026-11-02" "17:00") 0 is Decision.Allowed(_))
 
 test "same_day_window"
   test_same_day_window
@@ -417,8 +359,8 @@ def test_parent_override_beats_downtime_and_extends_remaining -> ()
   denied = evaluate (Some p) now 0
   assert_eq (apply_override denied now (Some (at "2026-11-02" "22:30"))) (Decision.Allowed (Some 30))
   assert_eq (apply_override denied now (Some (at "2026-11-02" "21:30"))) denied
-  _now33 = at "2026-11-02" "20:45"
-  assert_eq (apply_override (evaluate (Some p) _now33 0) _now33 (Some (at "2026-11-02" "21:15"))) (Decision.Allowed (Some 15))
+  now_val = at "2026-11-02" "20:45"
+  assert_eq (apply_override (evaluate (Some p) now_val 0) now_val (Some (at "2026-11-02" "21:15"))) (Decision.Allowed (Some 15))
 
 test "parent_override_beats_downtime_and_extends_remaining"
   test_parent_override_beats_downtime_and_extends_remaining

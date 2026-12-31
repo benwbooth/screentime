@@ -76,13 +76,13 @@ def failed message:String -> ScreentimeError
 
 def runtime -> Runtime
   RT: Option[Runtime] = None
-  _tmp0 = fn ()
+  helper = fn ()
     crypto.tls_default_provider.install_default
     ((sync.RuntimeBuilder.new_multi_thread.worker_threads 2).thread_name "screentime-parent").enable_all.build.expect "tokio runtime"
-  _blk1 = do
+  block_val = do
     crypto.tls_default_provider.install_default
     ((sync.RuntimeBuilder.new_multi_thread.worker_threads 2).thread_name "screentime-parent").enable_all.build.expect "tokio runtime"
-  RT ?? _blk1
+  RT ?? block_val
 
 @derive(Debug, FromJson)
 struct ApiOverview
@@ -210,27 +210,11 @@ pub struct ScreentimeOverview
 
 ## "45 min", "1 h", "1 h 30 min" (as the web UI writes it).
 pub def screentime_minutes minutes:u32 -> String
-  _mv5 = do
-    _ms2 = (minutes / 60, minutes % 60)
-    mut _mf3 = false
-    mut _mres4: Option[String] = None
-    if not _mf3
-      if ((_ms2.0 == 0))
-        mut m = _ms2.1
-        _mf3 = true
-        _mres4 = Some ("$m min")
-    if not _mf3
-      if ((_ms2.1 == 0))
-        mut h = _ms2.0
-        _mf3 = true
-        _mres4 = Some ("$h h")
-    if not _mf3
-      mut h = _ms2.0
-      mut m = _ms2.1
-      _mf3 = true
-      _mres4 = Some ("$h h $m min")
-    _mres4.unwrap
-  _mv5
+  match (minutes / 60, minutes % 60)
+    (0, mut m) -> "$m min"
+    (mut h, 0) -> "$h h"
+    (mut h, mut m) -> "$h h $m min"
+    _ -> panic "non-exhaustive match"
 
 ## The quick amounts (15, 30, 45, 60).
 pub def screentime_presets -> Array[u32]
@@ -238,9 +222,8 @@ pub def screentime_presets -> Array[u32]
 
 ## A typed custom amount, if it's one the server takes (1–1440 minutes).
 pub def screentime_custom_minutes text:String -> Option[u32]
-  _prs6 = text.trim.parse[u32]
-  _tv7 = (if (_prs6.is_some) == true then Ok (_prs6.unwrap) else Err "parse error").ok.filter (fn (m) = (m >= 1) and (m <= 1440))
-  _tv7
+  parsed = text.trim.parse[u32]
+  (if (parsed.is_some) == true then Ok (parsed.unwrap) else Err "parse error").ok.filter (fn (m) = (m >= 1) and (m <= 1440))
 
 ## The server's address from whatever was typed ("" = the default one).
 pub def screentime_server server:String -> String
@@ -254,175 +237,76 @@ pub def screentime_server server:String -> String
 
 ## What's stopping them, in words (the web UI's status line).
 def blocked_text decision:Decision today:NaiveDate -> Option[String]
-  _mv21 = do
-    _ms8 = decision
-    mut _mf9 = false
-    mut _mres10: Option[Option[String]] = None
-    if not _mf9
-      match _ms8
-        Decision.Allowed(_) ->
-          _mf9 = true
-          _mres10 = Some (None)
-        _ -> ()
-    if not _mf9
-      match _ms8
-        Decision.Denied(_vf11) ->
-          if (_vf11 == DenyReason.OutOfTime)
-            _mf9 = true
-            _mres10 = Some (None)
-        _ -> ()
-    if not _mf9
-      match _ms8
-        Decision.Denied(_vf12) ->
-          match _vf12
-            DenyReason.Downtime(until) ->
-              _mf9 = true
-              _ifv17 = do
-                if until.date == today
-                  _ts15 = until.format "%-I:%M %p"
-                  "$_ts15"
-                else
-                  _ts16 = until.format "%a %-I:%M %p"
-                  "$_ts16"
-              _when18 = _ifv17
-              _mres10 = Some (Some "Downtime until $_when18")
-            _ -> ()
-        _ -> ()
-    if not _mf9
-      match _ms8
-        Decision.Denied(_vf19) ->
-          if (_vf19 == DenyReason.NoPolicy)
-            _mf9 = true
-            _mres10 = Some (Some "Not set up")
-        _ -> ()
-    if not _mf9
-      match _ms8
-        Decision.Denied(_vf20) ->
-          if (_vf20 == DenyReason.Locked)
-            _mf9 = true
-            _mres10 = Some (Some "Locked")
-        _ -> ()
-    _mres10.unwrap
-  _mv21
+  match decision
+    Decision.Allowed(_) | Decision.Denied(DenyReason.OutOfTime) -> None
+    Decision.Denied(DenyReason.Downtime(until)) ->
+      when_val = do
+        if until.date == today
+          ts_val = until.format "%-I:%M %p"
+          "$ts_val"
+        else
+          ts_val_2 = until.format "%a %-I:%M %p"
+          "$ts_val_2"
+      Some "Downtime until $when_val"
+    Decision.Denied(DenyReason.NoPolicy) -> Some "Not set up"
+    Decision.Denied(DenyReason.Locked) -> Some "Locked"
+    _ -> panic "non-exhaustive match"
 
 def kid u:ApiUser today:NaiveDate wifi:Option[ApiWifi] -> ScreentimeKid
-  _mv25 = do
-    _ms22 = u.time_left
-    mut _mf23 = false
-    mut _mres24 = None
-    if not _mf23
-      if ((_ms22.is_some) and ((_ms22.unwrap) == 0))
-        _mf23 = true
-        _mres24 = Some (("No time left", ScreentimeTone.Off))
-    if not _mf23
-      if (_ms22.is_some)
-        mut m = (_ms22.unwrap)
-        _mf23 = true
-        _mres24 = Some (("${screentime_minutes m} left", if (m <= 10) == true then ScreentimeTone.Warn else ScreentimeTone.Ok))
-    if not _mf23
-      if (_ms22.is_none)
-        _mf23 = true
-        _mres24 = Some (("No daily limit", ScreentimeTone.Ok))
-    _mres24.unwrap
-  (left, tone) = _mv25
+  match_val = match u.time_left
+    Some(0) -> ("No time left", ScreentimeTone.Off)
+    Some(mut m) ->
+      ("${screentime_minutes m} left", if (m <= 10) == true then ScreentimeTone.Warn else ScreentimeTone.Ok)
+    None -> ("No daily limit", ScreentimeTone.Ok)
+  (left, tone) = match_val
   locked_all = u.locks.any (fn (l:String) = l == "*")
   mut details = [blocked_text u.decision today]
   if (wifi.is_none and (not u.locks.is_empty)) and (not locked_all)
-    _fmt26 = u.locks.join ", "
-    details.push (Some "Locked on $_fmt26")
+    formatted = u.locks.join ", "
+    details.push (Some "Locked on $formatted")
   details.push (Some (if (wifi.is_some) == true then "On for ${screentime_minutes u.used_today} today" else "Used ${screentime_minutes u.used_today} today"))
-  _call37 = wifi.map fn (w:ApiWifi)
-    _mv30 = do
-      _ms27 = w.router.on
-      mut _mf28 = false
-      mut _mres29: Option[Option[String]] = None
-      if not _mf28
-        if ((_ms27.is_some) and ((_ms27.unwrap) == true))
-          _mf28 = true
-          _mres29 = Some (Some "Wi-Fi is on")
-      if not _mf28
-        if ((_ms27.is_some) and ((_ms27.unwrap) == false))
-          _mf28 = true
-          _mres29 = Some (Some "Wi-Fi is off")
-      if not _mf28
-        if (_ms27.is_none)
-          if (w.enabled and w.router.last_error.is_some)
-            _mf28 = true
-            _mres29 = Some (Some "Wi-Fi state unknown")
-      if not _mf28
-        if (_ms27.is_none)
-          if (w.enabled)
-            _mf28 = true
-            _mres29 = Some (Some "Checking the router\u{2026}")
-      if not _mf28
-        if (_ms27.is_none)
-          _mf28 = true
-          _mres29 = Some (None)
-      _mres29.unwrap
-    details.push _mv30
-    _mv35 = do
-      _ms31 = (w.wanted_on, w.router.on)
-      mut _mf32 = false
-      mut _mres33: Option[Option[String]] = None
-      if not _mf32
-        if ((_ms31.0.is_some) and (_ms31.1.is_some))
-          mut want = (_ms31.0.unwrap)
-          mut now = (_ms31.1.unwrap)
-          if ((now != want) and w.router.last_error.is_none)
-            _mf32 = true
-            _fmt34 = if (want) == true then "on" else "off"
-            _mres33 = Some (Some "Turning Wi-Fi $_fmt34\u{2026}")
-      if not _mf32
-        _mf32 = true
-        _mres33 = Some (None)
-      _mres33.unwrap
-    details.push _mv35
-    _ifv36 = do
+  wifi_state = wifi.map fn (w:ApiWifi)
+    match_val_2 = match w.router.on
+      Some(v) -> if v then Some "Wi-Fi is on" else Some "Wi-Fi is off"
+      None if w.enabled and w.router.last_error.is_some -> Some "Wi-Fi state unknown"
+      None if w.enabled -> Some "Checking the router\u{2026}"
+      None -> None
+    details.push match_val_2
+    match_val_3 = match (w.wanted_on, w.router.on)
+      (Some(mut want), Some(mut now)) if now != want and w.router.last_error.is_none ->
+        formatted_2 = if (want) == true then "on" else "off"
+        Some "Turning Wi-Fi $formatted_2\u{2026}"
+      _ -> None
+    details.push match_val_3
+    branch_val = do
       if not w.password_set
         Some "Not switching the router yet: set it up in the web UI's Settings"
       elif not w.enabled
         Some "Paused: not switching the Wi-Fi"
       else
         None
-    details.push _ifv36
+    details.push branch_val
     ScreentimeWifi { enabled: w.enabled, password_set: w.password_set, error: w.router.last_error.map (fn (e:String) = "Router: $e"), error_at: w.router.last_error_at }
-  wifi_state = _call37
-  _ms38 = u.decision
-  mut _mr39: Option[bool] = Some false
-  mut _mm40 = false
-  if not _mm40
-    match _ms38
-      Decision.Allowed(_) ->
-        _mm40 = true
-        _mr39 = Some (true)
-      _ -> ()
-  ScreentimeKid { username: u.username, name: if (wifi.is_some) == true then "Wi-Fi" else u.name, initial: ((_ben_utf8_chars u.name).next ?? "?").to_upper, left: left, tone: tone, allowed: _mr39 ?? false, details: details.flatten, locked_all: locked_all, locked_on: if (locked_all) == true then [] else u.locks, used_today: u.used_today, bonus_today: u.bonus_today, wifi: wifi_state }
+  ScreentimeKid { username: u.username, name: if (wifi.is_some) == true then "Wi-Fi" else u.name, initial: ((_ben_utf8_chars u.name).next ?? "?").to_upper, left: left, tone: tone, allowed: (u.decision is Decision.Allowed(_)), details: details.flatten, locked_all: locked_all, locked_on: if (locked_all) == true then [] else u.locks, used_today: u.used_today, bonus_today: u.bonus_today, wifi: wifi_state }
 
 def overview_from o:ApiOverview -> ScreentimeOverview
-  _tmp42 = fn (username:String)
-    _opt41 = (o.users.find (fn (u:ApiUser) = u.username == username)).map (fn (u:ApiUser) = u.name)
-    _opt41 ?? username
-  _call47 = o.pending_requests.map fn (r:ApiRequest)
-    _ca44 = do
+  helper = fn (username:String)
+    ((o.users.find (fn (u:ApiUser) = u.username == username)).map (fn (u:ApiUser) = u.name)) ?? username
+  requests = o.pending_requests.map fn (r:ApiRequest)
+    name = do
       mut username: String = r.username
-      _opt43 = (o.users.find (fn (u:ApiUser) = u.username == username)).map (fn (u:ApiUser) = u.name)
-      _opt43 ?? username
-    name = _ca44
+      ((o.users.find (fn (u:ApiUser) = u.username == username)).map (fn (u:ApiUser) = u.name)) ?? username
     minutes = (r.requested_minutes.and_then (fn (m) = (u32.try_from m).ok)).filter (fn (m) = m > 0)
-    _mv45 = do
-      match minutes
-        Some(m) -> "wants ${screentime_minutes m} more"
-        None -> "wants more time"
-    asked = _mv45
+    asked = match minutes
+      Some(m) -> "wants ${screentime_minutes m} more"
+      None -> "wants more time"
     reason = r.reason.filter (fn (s:String) = not s.trim.is_empty)
-    _mv46 = do
-      match reason
-        Some(reason) -> "\u{201C}$reason\u{201D} on ${r.host}"
-        None -> "On ${r.host}"
-    ScreentimeRequest { id: r.id, username: r.username, title: "$name $asked", body: _mv46, name: name, host: r.host, requested_minutes: minutes, asked: asked, reason: reason, created_at: r.created_at }
-  requests = _call47
+    match_val = match reason
+      Some(reason) -> "\u{201C}$reason\u{201D} on ${r.host}"
+      None -> "On ${r.host}"
+    ScreentimeRequest { id: r.id, username: r.username, title: "$name $asked", body: match_val, name: name, host: r.host, requested_minutes: minutes, asked: asked, reason: reason, created_at: r.created_at }
   kids = (o.users.filter (fn (u:ApiUser) = not u.wifi)).map (fn (u:ApiUser) = kid u o.today None)
-  wifi = ((o.users.find (fn (u:ApiUser) = u.wifi)).zip o.wifi).map (fn (_cp0) = kid _cp0.0 o.today (Some _cp0.1))
+  wifi = ((o.users.find (fn (u:ApiUser) = u.wifi)).zip o.wifi).map (fn ((a, b)) = kid a o.today (Some b))
   ScreentimeOverview { today: "${o.today}", requests: requests, kids: kids, wifi: wifi, computers: o.clients.map (fn (c:ApiClient) = c.hostname) }
 
 ## Why a request didn't get through, in words (reqwest's top line says
@@ -434,9 +318,9 @@ def offline_message e:String -> String
 
 ## A server's error reply in words.
 def plain_error status:u16 body:String -> String
-  _body49 = body.trim
-  _ifv50 = do
-    if (_body49.is_empty or (_body49.length > 300)) or (_body49.starts_with "<")
+  body_val = body.trim
+  text = do
+    if (body_val.is_empty or (body_val.length > 300)) or (body_val.starts_with "<")
       match status
         404 ->
           "Not found."
@@ -445,8 +329,7 @@ def plain_error status:u16 body:String -> String
         _ ->
           "The server answered $status."
     else
-      _body49
-  text = _ifv50
+      body_val
   c = _ben_utf8_chars text
   t = if c.is_empty then text else c[0].to_upper + (c[1:].string.join "")
   if t.ends_with "." or t.ends_with "!" or t.ends_with "?"
@@ -476,7 +359,7 @@ impl ScreentimeClient
 
   ## A password is kept (signed in, as far as this phone knows).
   pub def has_password self -> bool
-    not (self.password.with_lock (fn (_mg52) = _mg52.is_empty))
+    not (self.password.with_lock (fn (guard) = guard.is_empty))
 
   ## The kept password (to save in the Keychain after `login`), "" none.
   pub def password self -> String
@@ -492,10 +375,10 @@ impl ScreentimeClient
 
   ## Ends the session on the server and forgets the password here.
   pub def sign_out self -> ()
-    if not (self.token.with_lock (fn (_mg53) = _mg53.is_empty))
+    if not (self.token.with_lock (fn (guard) = guard.is_empty))
       self.send "POST" "/api/logout" (Some (Dict {}))
-    self.token.with_lock (fn (_mg54) = _mg54.clear)
-    self.password.with_lock (fn (_mg55) = _mg55.clear)
+    self.token.with_lock (fn (guard_2) = guard_2.clear)
+    self.password.with_lock (fn (guard_3) = guard_3.clear)
 
   ## Today: requests, each kid, the Wi-Fi, the computers.
   pub def overview self -> Result[ScreentimeOverview, String]
@@ -514,14 +397,14 @@ impl ScreentimeClient
     if minutes == 0
       return Err (failed "Pick an amount.")
     (self.call "POST" "/api/users/${path_part username}/bonus" (Some (Dict { "minutes": minutes })))?
-    _ifv60 = do
+    branch_val = do
       if minutes > 0
         "Added ${screentime_minutes (trunc_u32 minutes)} for $name"
       else
-        _mn58 = trunc_u64 (if minutes < 0 then -minutes else minutes)
-        _mn59 = trunc_u64 4294967295
-        "Took ${screentime_minutes (trunc_u32 (if (_mn58 < _mn59) == true then _mn58 else _mn59))} away from $name"
-    Ok _ifv60
+        min_val = trunc_u64 (if minutes < 0 then -minutes else minutes)
+        min_val_2 = trunc_u64 4294967295
+        "Took ${screentime_minutes (trunc_u32 (if (min_val < min_val_2) == true then min_val else min_val_2))} away from $name"
+    Ok branch_val
 
   ## Keeps a kid locked (or unlocks them) on one computer, or on all of
   ## them with none. For the Wi-Fi user, locked means the Wi-Fi is off.
@@ -544,45 +427,10 @@ impl ScreentimeClient
 
 ## A username in a URL path (they're plain names; anything else escaped).
 def path_part s:String -> String
-  _call65 = s.bytes.map fn (b)
-    _mv64 = do
-      _ms61 = b
-      mut _mf62 = false
-      mut _mres63: Option[String] = None
-      if not _mf62
-        if ((_ms61 >= 65) and (_ms61 <= 90))
-          _mf62 = true
-          _mres63 = Some (b as String)
-      if not _mf62
-        if ((_ms61 >= 97) and (_ms61 <= 122))
-          _mf62 = true
-          _mres63 = Some (b as String)
-      if not _mf62
-        if ((_ms61 >= 48) and (_ms61 <= 57))
-          _mf62 = true
-          _mres63 = Some (b as String)
-      if not _mf62
-        if (_ms61 == 45)
-          _mf62 = true
-          _mres63 = Some (b as String)
-      if not _mf62
-        if (_ms61 == 95)
-          _mf62 = true
-          _mres63 = Some (b as String)
-      if not _mf62
-        if (_ms61 == 46)
-          _mf62 = true
-          _mres63 = Some (b as String)
-      if not _mf62
-        if (_ms61 == 126)
-          _mf62 = true
-          _mres63 = Some (b as String)
-      if not _mf62
-        _mf62 = true
-        _mres63 = Some ("%${_ben_fmt_hex (b as i64) 2 true}")
-      _mres63.unwrap
-    _mv64
-  _call65
+  s.bytes.map fn (b)
+    match b
+      65..=90 | 97..=122 | 48..=57 | 45 | 95 | 46 | 126 -> b as String
+      _ -> "%${_ben_fmt_hex (b as i64) 2 true}"
 
 impl ScreentimeClient
   ## An API call with the session, signing in again (once) with the saved
@@ -595,27 +443,11 @@ impl ScreentimeClient
     if status == 401
       (self.sign_in_saved token)?
       (status, text) = (self.send method path body)?
-    _mv69 = do
-      _ms66 = status
-      mut _mf67 = false
-      mut _mres68: Option[Result[String, String]] = None
-      if not _mf67
-        if ((_ms66 >= 200) and (_ms66 <= 299))
-          _mf67 = true
-          _mres68 = Some (Ok text)
-      if not _mf67
-        if (_ms66 == 401)
-          _mf67 = true
-          _mres68 = Some (Err ScreentimeError.SignIn)
-      if not _mf67
-        if (_ms66 == 429)
-          _mf67 = true
-          _mres68 = Some (Err ScreentimeError.TooManyTries)
-      if not _mf67
-        _mf67 = true
-        _mres68 = Some (Err (failed (plain_error status text)))
-      _mres68.unwrap
-    _mv69
+    match status
+      200..=299 -> Ok text
+      401 -> Err ScreentimeError.SignIn
+      429 -> Err ScreentimeError.TooManyTries
+      _ -> Err (failed (plain_error status text))
 
   ## Signs in with the saved password unless another call already did
   ## since `stale` stopped working. A password the server refuses is
@@ -628,33 +460,15 @@ impl ScreentimeClient
     password = self.password.get
     if password.is_empty
       return Err ScreentimeError.SignIn
-    _mv76 = do
-      _ms70 = self.sign_in password
-      mut _mf71 = false
-      mut _mres72: Option[Result[String, String]] = None
-      if not _mf71
-        if (_ms70.is_ok)
-          mut token = (_ms70.unwrap)
-          _mf71 = true
-          self.token.set token
-          _mres72 = Some (Ok token)
-      if not _mf71
-        match _ms70
-          Err(_vp73) ->
-            if (_vp73 == ScreentimeError.WrongPassword)
-              _mf71 = true
-              self.password.with_lock (fn (_mg74) = _mg74.clear)
-              self.token.with_lock (fn (_mg75) = _mg75.clear)
-              _mres72 = Some (Err ScreentimeError.SignIn)
-          _ -> ()
-      if not _mf71
-        match _ms70
-          Err(e) ->
-            _mf71 = true
-            _mres72 = Some (Err e)
-          _ -> ()
-      _mres72.unwrap
-    _mv76
+    match self.sign_in password
+      Ok(mut token) ->
+        self.token.set token
+        Ok token
+      Err(ScreentimeError.WrongPassword) ->
+        self.password.with_lock (fn (guard) = guard.clear)
+        self.token.with_lock (fn (guard_2) = guard_2.clear)
+        Err ScreentimeError.SignIn
+      Err(e) -> Err e
 
   ## POST /api/login: the new session's token.
   def sign_in self password:String -> Result[String, String]
@@ -662,69 +476,48 @@ impl ScreentimeClient
       return Err ScreentimeError.WrongPassword
     url = "${self.server}/api/login"
     req = (self.http.post url).json (Dict { "password": password })
-    _blk81 = do
+    fut = do
       resp = (req.send.map_err (fn (e) = ScreentimeError.Offline (offline_message e)))?
       status = resp.status.as_u16
       cookie = session_cookie resp.headers
       text = resp.text ?? ""
-      _mv80 = do
-        _ms77 = status
-        mut _mf78 = false
-        mut _mres79: Option[Result[String, String]] = None
-        if not _mf78
-          if ((_ms77 >= 200) and (_ms77 <= 299))
-            _mf78 = true
-            _mres79 = Some (if (cookie.is_some) == true then Ok (cookie.unwrap) else Err (failed "The server didn't start a session."))
-        if not _mf78
-          if (_ms77 == 401)
-            _mf78 = true
-            _mres79 = Some (Err ScreentimeError.WrongPassword)
-        if not _mf78
-          if (_ms77 == 429)
-            _mf78 = true
-            _mres79 = Some (Err ScreentimeError.TooManyTries)
-        if not _mf78
-          if (_ms77 == 503)
-            _mf78 = true
-            _mres79 = Some (Err (failed "No admin password has been set on the server yet."))
-        if not _mf78
-          _mf78 = true
-          _mres79 = Some (Err (failed (plain_error status text)))
-        _mres79.unwrap
-      _mv80
-    fut = _blk81
+      match status
+        200..=299 ->
+          if (cookie.is_some) == true then Ok (cookie.unwrap) else Err (failed "The server didn't start a session.")
+        401 -> Err ScreentimeError.WrongPassword
+        429 -> Err ScreentimeError.TooManyTries
+        503 -> Err (failed "No admin password has been set on the server yet.")
+        _ -> Err (failed (plain_error status text))
     ((runtime.spawn fut).map_err (fn (e) = failed e))?
 
   def send self method:String path:String body:Option[json.Json] -> Result[(u16, String), String]
     url = "${self.server}$path"
-    _method82 = ((reqwest.Method.from_bytes method.bytes).map_err (fn (e) = failed e))?
+    method_val = ((reqwest.Method.from_bytes method.bytes).map_err (fn (e) = failed e))?
     token = self.token.get
-    mut req = self.http.request _method82 url
+    mut req = self.http.request method_val url
     if not token.is_empty
       req = req.r_header "Cookie" "$COOKIE=$token"
-    if let Some(_ifb83) = body
-      b = _ifb83
+    if let Some(b) = body
       req = req.json b
-    _blk84 = do
+    fut = do
       resp = (req.send.map_err (fn (e) = ScreentimeError.Offline (offline_message e)))?
       status = resp.status.as_u16
       text = resp.text ?? ""
       Ok (status, text)
-    fut = _blk84
     ((runtime.spawn fut).map_err (fn (e) = failed e))?
 
 
 def session_cookie headers:HeaderMap -> Option[String]
-  _call87 = ((headers.get_all reqwest.r_header.SET_COOKIE).filter_map (fn (v) = v.to_str.ok)).find_map fn (c)
-    _sp85 = ((c.split ";").next?).trim
-    _pfx86 = "$COOKIE="
-    (if (_sp85.starts_with _pfx86) == true then Some _sp85[_pfx86.length:] else None).map (fn (_s) = "$_s")
-  _call87.filter (fn (t) = not t.is_empty)
+  call_res = ((headers.get_all reqwest.r_header.SET_COOKIE).filter_map (fn (v) = v.to_str.ok)).find_map fn (c)
+    text = ((c.split ";").next?).trim
+    prefix_str = "$COOKIE="
+    (if (text.starts_with prefix_str) == true then Some text[prefix_str.length:] else None).map (fn (_s) = "$_s")
+  call_res.filter (fn (t) = not t.is_empty)
 
 const SAMPLE: String = "{\n        \"today\": \"2026-12-02\",\n        \"users\": [\n            {\"username\": \"ryan\", \"wifi\": false, \"name\": \"Ryan\", \"allowances\": [0,0,0,0,0,0,0], \"downtime\": [],\n             \"bonus_today\": 30, \"locks\": [\"Ryan-PC\"], \"usage_today\": [], \"used_today\": 25, \"time_left\": 5,\n             \"decision\": {\"decision\": \"allowed\", \"remaining_minutes\": 5}},\n            {\"username\": \"chloe\", \"wifi\": false, \"name\": \"Chloe\", \"allowances\": [null,null,null,null,null,null,null], \"downtime\": [],\n             \"bonus_today\": 0, \"locks\": [], \"usage_today\": [], \"used_today\": 0, \"time_left\": null,\n             \"decision\": {\"decision\": \"denied\", \"reason\": {\"kind\": \"downtime\", \"until\": \"2026-12-02T07:00:00\"}}},\n            {\"username\": \"wifi\", \"wifi\": true, \"name\": \"Wi-Fi\", \"allowances\": [60,60,60,60,60,60,60], \"downtime\": [],\n             \"bonus_today\": 0, \"locks\": [\"*\"], \"usage_today\": [], \"used_today\": 61, \"time_left\": 0,\n             \"decision\": {\"decision\": \"denied\", \"reason\": {\"kind\": \"locked\"}}}\n        ],\n        \"pending_requests\": [\n            {\"id\": 7, \"username\": \"ryan\", \"host\": \"Ryan-PC\", \"requested_minutes\": 30, \"reason\": \"homework\",\n             \"status\": \"pending\", \"granted_minutes\": null, \"created_at\": \"2026-12-02T18:00:00+00:00\", \"resolved_at\": null}\n        ],\n        \"clients\": [{\"hostname\": \"Ryan-PC\", \"last_seen\": null, \"accounts\": []}, {\"hostname\": \"Chloe-PC\", \"last_seen\": null}],\n        \"wifi\": {\"username\": \"wifi\", \"enabled\": true, \"password_set\": true, \"router_url\": \"http://192.168.1.1\",\n                 \"router_user\": \"admin\", \"wanted_on\": false, \"router\": {\"on\": false, \"last_changed_at\": null,\n                 \"last_error\": null, \"last_error_at\": null}, \"custom_scripts\": []}\n    }"
 @test
 def test_overview_reads_like_the_web_ui -> ()
-  o = overview_from (json.try_parse SAMPLE).unwrap
+  o = overview_from (ApiOverview.from_json (json.try_parse SAMPLE).unwrap).unwrap
   assert_eq o.computers ["Ryan-PC", "Chloe-PC"]
   ryan = o.kids[0]
   assert_eq (ryan.left, ryan.tone) ("5 min left", ScreentimeTone.Warn)

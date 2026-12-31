@@ -26,19 +26,19 @@ pub def hash_token token:String -> String = tokens.hash_token token
 
 pub def hash_password password:String -> Result[String, String]
   salt = ((SaltString.encode_b64 (crypto.random_bytes 32 ?? [])).map_err (fn (e) = "$e"))?
-  _ts0 = ((Argon2.default_val.hash_password password.bytes salt).map_err (fn (e) = "$e"))?
-  Ok "$_ts0"
+  ts_val = ((Argon2.default_val.hash_password password.bytes salt).map_err (fn (e) = "$e"))?
+  Ok "$ts_val"
 
 pub def verify_password hash:String password:String -> bool
   ((PasswordHash.new hash).map (fn (h) = (Argon2.default_val.verify_password password.bytes h).is_ok)) ?? false
 
 def cookie_value parts:Parts name:String -> Option[String]
-  _call4 = (((parts.headers.get_all "cookie").filter_map (fn (v) = v.to_str.ok)).flat_map (fn (v) = v.split ";")).filter_map fn (kv)
-    _so1 = kv.trim
-    _dlm2 = "="
-    _soi3 = str_index_of _so1 _dlm2
-    if _soi3 >= 0 then Some (_so1[0:_soi3], _so1[(_soi3 + _dlm2.length):]) else None
-  (_call4.find (fn (_cp0) = _cp0.0 == name)).map (fn (_cp0) = _cp0.1)
+  call_res = (((parts.headers.get_all "cookie").filter_map (fn (v) = v.to_str.ok)).flat_map (fn (v) = v.split ";")).filter_map fn (kv)
+    split_src = kv.trim
+    delim = "="
+    split_idx = str_index_of split_src delim
+    if split_idx >= 0 then Some (split_src[0:split_idx], split_src[(split_idx + delim.length):]) else None
+  (call_res.find (fn (pair) = pair.0 == name)).map (fn (pair) = pair.1)
 
 ## A signed-in admin, from the session cookie.
 pub struct Admin
@@ -46,8 +46,8 @@ pub struct Admin
 impl FromRequestParts[AppState] for Admin
   type Rejection = AppError
   def from_request_parts inout parts:Parts state:AppState -> AppResult[Admin]
-    _opt5 = cookie_value parts SESSION_COOKIE
-    token = (if (_opt5.is_some) == true then Ok (_opt5.unwrap) else Err AppError.Unauthorized)?
+    let Some(token) = cookie_value parts SESSION_COOKIE else
+      return Err AppError.Unauthorized
     now = datetime.Utc.now
     found = if (parts.headers.get BACKGROUND_HEADER).is_some then (((((sqlx.query "SELECT 1 FROM sessions WHERE token_hash = ? AND expires_at > ?").bind (hash_token token)).bind now.to_rfc3339).fetch_optional state.db)?).is_some else (((((((sqlx.query "UPDATE sessions SET expires_at = ? WHERE token_hash = ? AND expires_at > ?").bind (now.add_duration SESSION_IDLE).to_rfc3339).bind (hash_token token)).bind now.to_rfc3339).execute state.db)?).rows_affected > 0)
     if (found and true)
@@ -63,11 +63,11 @@ pub struct Client
 impl FromRequestParts[AppState] for Client
   type Rejection = AppError
   def from_request_parts inout parts:Parts state:AppState -> AppResult[Client]
-    _call8 = ((parts.headers.get "authorization").and_then (fn (v) = v.to_str.ok)).and_then fn (v)
-      _sp6 = v
-      _pfx7 = "Bearer "
-      if (_sp6.starts_with _pfx7) == true then Some _sp6[_pfx7.length:] else None
-    token = (if (_call8.is_some) == true then Ok (_call8.unwrap) else Err AppError.Unauthorized)?
+    call_res = ((parts.headers.get "authorization").and_then (fn (v) = v.to_str.ok)).and_then fn (v)
+      text = v
+      prefix_str = "Bearer "
+      if (text.starts_with prefix_str) == true then Some text[prefix_str.length:] else None
+    token = (if (call_res.is_some) == true then Ok (call_res.unwrap) else Err AppError.Unauthorized)?
     found: Option[(i64, String)] = (((sqlx.query_as "SELECT id, hostname FROM clients WHERE token_hash = ?").bind (hash_token token)).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0, _row.get_text 1)))?
     (id, hostname) = (if (found.is_some) == true then Ok (found.unwrap) else Err AppError.Unauthorized)?
     ((((sqlx.query "UPDATE clients SET last_seen = ? WHERE id = ?").bind datetime.Utc.now.to_rfc3339).bind id).execute state.db)?

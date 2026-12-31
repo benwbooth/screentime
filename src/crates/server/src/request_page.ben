@@ -28,25 +28,21 @@ def layout title:String body:String -> Html[String]
   Html "<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport content=\"width=device-width, initial-scale=1\"><title>${escape title}</title><style>$STYLE</style></head><body><main>$body<a class=back href=\"/\">Open Screen time</a></main></body></html>"
 
 def load s:AppState id:i64 token:String -> AppResult[db.RequestRow]
-  _opt0 = (db.request_by_action_token s.db id token)?
-  _tv1 = if (_opt0.is_some) == true then Ok (_opt0.unwrap) else Err AppError.NotFound
-  _tv1
+  match (db.request_by_action_token s.db id token)?
+    Some(val) -> Ok val
+    None -> Err AppError.NotFound
 
-def page _arg0:State[AppState] _arg1:axum.AxumPath[(i64, String)] -> AppResult[Html[String]]
-  mut s = _arg0.inner
-  mut id = (_arg1.inner).0
-  mut token = (_arg1.inner).1
+def page arg:State[AppState] arg_2:axum.AxumPath[(i64, String)] -> AppResult[Html[String]]
+  mut s = arg.inner
+  mut id = (arg_2.inner).0
+  mut token = (arg_2.inner).1
   r = (load s id token)?
   user = escape r.username
-  _mv3 = do
-    _m2 = r.requested_minutes
-    match _m2
-      Some(m) -> "asked for $m more minutes"
-      None -> "asked for more time"
-  asked = _mv3
+  asked = match r.requested_minutes
+    Some(m) -> "asked for $m more minutes"
+    None -> "asked for more time"
   mut body = "<h1>$user wants more screen time</h1><p class=muted>$asked on ${escape r.host}</p>"
-  if let Some(_ifb4) = r.reason
-    reason = _ifb4
+  if let Some(reason) = r.reason
     body += "<blockquote>${escape reason}</blockquote>"
   if r.status != "pending"
     body += resolved_text r
@@ -54,62 +50,46 @@ def page _arg0:State[AppState] _arg1:axum.AxumPath[(i64, String)] -> AppResult[H
   body += "<div class=grid>"
   for m in [15, 30, 45, 60]
     r_class = if (r.requested_minutes == (Some m)) == true then " class=primary" else ""
-    _ca5 = do
+    arg_val = do
       mu: u32 = trunc_u32 m
       "/act/$id/$token/$mu"
-    body += "<form method=post action=\"$_ca5\"><button$r_class>+$m min</button></form>"
-  _ca6 = do
+    body += "<form method=post action=\"$arg_val\"><button$r_class>+$m min</button></form>"
+  arg_val_2 = do
     mut m: u32 = 0
     "/act/$id/$token/$m"
-  body += "<form method=post action=\"$_ca6\"><button>No</button></form></div><form class=custom method=post action=\"/act/$id/$token\"><input name=minutes type=number min=1 max=1440 inputmode=numeric placeholder=\"Custom minutes\" required><button class=primary>Add</button></form>"
+  body += "<form method=post action=\"$arg_val_2\"><button>No</button></form></div><form class=custom method=post action=\"/act/$id/$token\"><input name=minutes type=number min=1 max=1440 inputmode=numeric placeholder=\"Custom minutes\" required><button class=primary>Add</button></form>"
   Ok (layout "Time request" body)
 
 def resolved_text r:db.RequestRow -> String
-  _mv10 = do
-    _ms7 = (r.status, r.granted_minutes)
-    mut _mf8 = false
-    mut _mres9: Option[String] = None
-    if not _mf8
-      if ((_ms7.0 == "granted") and (_ms7.1.is_some))
-        mut m = (_ms7.1.unwrap)
-        _mf8 = true
-        _mres9 = Some ("<p>Added $m minutes for ${escape r.username}.</p>")
-    if not _mf8
-      if ((_ms7.0 == "replaced"))
-        _mf8 = true
-        _mres9 = Some ("<p>${escape r.username} asked again since; answer the newer request.</p>")
-    if not _mf8
-      _mf8 = true
-      _mres9 = Some ("<p>Request declined for ${escape r.username}.</p>")
-    _mres9.unwrap
-  _mv10
+  match (r.status, r.granted_minutes)
+    ("granted", Some(mut m)) -> "<p>Added $m minutes for ${escape r.username}.</p>"
+    ("replaced", _) -> "<p>${escape r.username} asked again since; answer the newer request.</p>"
+    _ -> "<p>Request declined for ${escape r.username}.</p>"
 
 def resolve s:AppState id:i64 token:String minutes:u32 -> AppResult[(StatusCode, Html[String])]
   if minutes > (24 * 60)
     return Err (AppError.BadRequest "at most 24 hours")
   existing = (load s id token)?
   today = datetime.Local.now.date_naive
-  _mv12 = do
-    _m11 = (db.resolve_request s.db id minutes today)?
-    match _m11
-      Some(r) ->
-        log.info ("id=$id user=${r.username} minutes=$minutes " + "request answered from link")
-        (StatusCode.OK, resolved_text r)
-      None -> (StatusCode.CONFLICT, "<p>This request was already answered.</p>${resolved_text existing}")
-  (status, body) = _mv12
+  match_val = match (db.resolve_request s.db id minutes today)?
+    Some(r) ->
+      log.info ("id=$id user=${r.username} minutes=$minutes " + "request answered from link")
+      (StatusCode.OK, resolved_text r)
+    None -> (StatusCode.CONFLICT, "<p>This request was already answered.</p>${resolved_text existing}")
+  (status, body) = match_val
   Ok (status, layout "Time request" body)
 
-def act _arg0:State[AppState] _arg1:axum.AxumPath[(i64, String, u32)] -> AppResult[(StatusCode, Html[String])]
-  mut s = _arg0.inner
-  mut id = (_arg1.inner).0
-  mut token = (_arg1.inner).1
-  mut minutes = (_arg1.inner).2
+def act arg:State[AppState] arg_2:axum.AxumPath[(i64, String, u32)] -> AppResult[(StatusCode, Html[String])]
+  mut s = arg.inner
+  mut id = (arg_2.inner).0
+  mut token = (arg_2.inner).1
+  mut minutes = (arg_2.inner).2
   resolve s id token minutes
 
-def act_custom _arg0:State[AppState] _arg1:axum.AxumPath[(i64, String)] body:String -> AppResult[(StatusCode, Html[String])]
-  s = _arg0.inner
-  id = (_arg1.inner).0
-  token = (_arg1.inner).1
+def act_custom arg:State[AppState] arg_2:axum.AxumPath[(i64, String)] body:String -> AppResult[(StatusCode, Html[String])]
+  s = arg.inner
+  id = (arg_2.inner).0
+  token = (arg_2.inner).1
   pairs = (url.form_decode_pairs body) ?? []
   mut mins: i64 = 0
   for pr in pairs

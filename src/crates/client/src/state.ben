@@ -74,32 +74,16 @@ impl State
     path = State.path state_dir
     backup = path.with_extension "json.bak"
     for candidate in [path, backup]
-      _m0 = fs.read_text candidate.raw
-      mut _mf1 = false
-      if not _mf1
-        if (_m0.is_ok)
-          mut text = (_m0.unwrap)
-          _mf1 = true
-          _m2 = json.try_parse text
-          match _m2
+      match fs.read_text candidate.raw
+        Ok(mut text) ->
+          match json.try_parse text
             Ok(state) ->
               return Ok state
             Err(e) ->
               log.error "${candidate.display} is damaged ($e); setting it aside"
               fs.rename candidate.raw (candidate.with_extension "damaged").raw
-      if not _mf1
-        match _m0
-          Err(e) ->
-            if (e.kind == "NotFound")
-              _mf1 = true
-              ()
-          _ -> ()
-      if not _mf1
-        match _m0
-          Err(e) ->
-            _mf1 = true
-            log.error "reading ${candidate.display}: $e"
-          _ -> ()
+        Err(e) if e.kind == "NotFound" -> ()
+        Err(e) -> log.error "reading ${candidate.display}: $e"
     Ok State.default_val
 
   pub def save self state_dir:Path -> Result[(), String]
@@ -114,42 +98,18 @@ impl State
     Ok ()
 
   pub def used_minutes self user:String today:NaiveDate -> u32
-    _mv6 = do
-      _ms3 = self.usage.get user
-      mut _mf4 = false
-      mut _mres5: Option[u32] = None
-      if not _mf4
-        if (_ms3.is_some)
-          mut u = (_ms3.unwrap)
-          if (u.day == today)
-            _mf4 = true
-            _mres5 = Some (u.minutes)
-      if not _mf4
-        _mf4 = true
-        _mres5 = Some (0)
-      _mres5.unwrap
-    _mv6
+    match self.usage.get user
+      Some(mut u) if u.day == today -> u.minutes
+      _ -> 0
 
   pub def add_minute inout self user:String today:NaiveDate -> ()
     used = self.used_minutes user today
     self.usage.insert user (Usage { day: today, minutes: used + 1 })
 
   pub def local_bonus self user:String today:NaiveDate -> u32
-    _mv10 = do
-      _ms7 = self.local_grants.get user
-      mut _mf8 = false
-      mut _mres9: Option[u32] = None
-      if not _mf8
-        if (_ms7.is_some)
-          mut g = (_ms7.unwrap)
-          if (g.day == today)
-            _mf8 = true
-            _mres9 = Some (g.bonus_minutes)
-      if not _mf8
-        _mf8 = true
-        _mres9 = Some (0)
-      _mres9.unwrap
-    _mv10
+    match self.local_grants.get user
+      Some(mut g) if g.day == today -> g.bonus_minutes
+      _ -> 0
 
   ## Record a parent's grant of `minutes` more time, starting at `now`.
   pub def add_local_grant inout self user:String now:NaiveDateTime minutes:u32 -> ()
@@ -163,33 +123,18 @@ impl State
     today = now.date
     used = self.used_minutes user today
     local = self.local_bonus user today
-    _mv15 = do
-      _ms11 = (self.policies.get user, local)
-      mut _mf12 = false
-      mut _mres13: Option[Option[Policy]] = None
-      if not _mf12
-        if ((_ms11.1 == 0))
-          mut policy = _ms11.0
-          _mf12 = true
-          _mres13 = Some (policy)
-      if not _mf12
-        if ((_ms11.0.is_some))
-          mut p = (_ms11.0.unwrap)
-          mut local = _ms11.1
-          _mf12 = true
-          if p.day != today
-            p.day = today
-            p.bonus_minutes = 0
-          _ss14 = p.taken_minutes
-          p.bonus_minutes += if (local > _ss14) == true then (local - _ss14) else 0
-          _mres13 = Some (Some p)
-      if not _mf12
-        if ((_ms11.0.is_none))
-          mut local = _ms11.1
-          _mf12 = true
-          _mres13 = Some (Some (Policy { username: user, day: today, daily_allowance_minutes: Some 0, bonus_minutes: local, downtime: [], locked: false, taken_minutes: 0, quick_lock: None }))
-      _mres13.unwrap
-    policy = _mv15
+    policy = match (self.policies.get user, local)
+      (mut policy, 0) -> policy
+      (Some(mut p), mut local) ->
+        if p.day != today
+          p.day = today
+          p.bonus_minutes = 0
+        lhs_val = p.taken_minutes
+        p.bonus_minutes += if (local > lhs_val) == true then (local - lhs_val) else 0
+        Some p
+      (None, mut local) ->
+        Some (Policy { username: user, day: today, daily_allowance_minutes: Some 0, bonus_minutes: local, downtime: [], locked: false, taken_minutes: 0, quick_lock: None })
+      _ -> panic "non-exhaustive match"
     override_until = (self.local_grants.get user).and_then (fn (g:LocalGrant) = g.override_until)
     (apply_override (evaluate policy now used) now override_until, used)
 
@@ -235,16 +180,7 @@ test "usage_resets_each_day_and_survives_reload"
 def test_parent_grant_without_policy_and_through_downtime -> ()
   now = ((datetime.NaiveDate.from_ymd_opt 2026 11 2).unwrap.and_hms_opt 22 0 0).unwrap
   mut s = State.default_val
-  _ms16 = (s.decide "kid" now).0
-  mut _mr17: Option[bool] = Some false
-  mut _mm18 = false
-  if not _mm18
-    match _ms16
-      Decision.Denied(_) ->
-        _mm18 = true
-        _mr17 = Some (true)
-      _ -> ()
-  assert (_mr17 ?? false)
+  assert ((s.decide "kid" now).0 is Decision.Denied(_))
   s.add_local_grant "kid" now 30
   assert_eq (s.decide "kid" now).0 (Decision.Allowed { remaining_minutes: Some 30 })
   s.add_local_grant "kid" now 15
@@ -254,16 +190,7 @@ def test_parent_grant_without_policy_and_through_downtime -> ()
   later = now + (datetime.Duration.minutes 50)
   for _ in 0..50
     s.add_minute "kid" now.date
-  _ms19 = (s.decide "kid" later).0
-  mut _mr20: Option[bool] = Some false
-  mut _mm21 = false
-  if not _mm21
-    match _ms19
-      Decision.Denied(_) ->
-        _mm21 = true
-        _mr20 = Some (true)
-      _ -> ()
-  assert (_mr20 ?? false)
+  assert ((s.decide "kid" later).0 is Decision.Denied(_))
 
 test "parent_grant_without_policy_and_through_downtime"
   test_parent_grant_without_policy_and_through_downtime

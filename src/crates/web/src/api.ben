@@ -145,11 +145,9 @@ static mut UI_VERSION: Option[String] = None
 ## The server was upgraded while this page was open: load the new UI rather than misread the
 ## new API with the old one. Returns true when a reload is under way.
 def reload_if_upgraded resp:Response -> bool
-  _le0 = resp.headers.get "x-screentime-ui"
-  if _le0.is_none
+  let Some(mut version) = resp.headers.get "x-screentime-ui" else
     return false
-  mut version = (_le0.unwrap)
-  _wcb1 = fn (v_in:Option[String])
+  callback = fn (v_in:Option[String])
     mut v = v_in
     mut v = v
     match v
@@ -158,39 +156,23 @@ def reload_if_upgraded resp:Response -> bool
         false
       Some(old) ->
         old != version
-  upgraded = _wcb1 UI_VERSION
+  upgraded = callback UI_VERSION
   if (upgraded and true)
-    if let Some(_ifb2) = web_sys.window
-      w = _ifb2
+    if let Some(w) = web_sys.window
       w.location.reload
   upgraded
 
 def check resp:Result[Response, Error] -> ApiResult[Response]
-  _resp3 = (resp.map_err (fn (e) = ApiError.Message "Can't reach the server ($e)."))?
-  if reload_if_upgraded _resp3
+  resp_val = (resp.map_err (fn (e) = ApiError.Message "Can't reach the server ($e)."))?
+  if reload_if_upgraded resp_val
     return Err (ApiError.Message "Screen time was updated; reloading\u{2026}")
-  _mv7 = do
-    _ms4 = _resp3.status
-    mut _mf5 = false
-    mut _mres6: Option[ApiResult[Response]] = None
-    if not _mf5
-      if ((_ms4 >= 200) and (_ms4 <= 299))
-        _mf5 = true
-        _mres6 = Some (Ok _resp3)
-    if not _mf5
-      if (_ms4 == 401)
-        _mf5 = true
-        _mres6 = Some (Err ApiError.Unauthorized)
-    if not _mf5
-      if (_ms4 == 429)
-        _mf5 = true
-        _mres6 = Some (Err (ApiError.Message "Too many wrong passwords. Try again in a few minutes."))
-    if not _mf5
-      _mf5 = true
-      text = _resp3.text ?? ""
-      _mres6 = Some (Err (ApiError.Message (if (text.is_empty) == true then "Error ${_resp3.status}" else text)))
-    _mres6.unwrap
-  _mv7
+  match resp_val.status
+    200..=299 -> Ok resp_val
+    401 -> Err ApiError.Unauthorized
+    429 -> Err (ApiError.Message "Too many wrong passwords. Try again in a few minutes.")
+    _ ->
+      text = resp_val.text ?? ""
+      Err (ApiError.Message (if (text.is_empty) == true then "Error ${resp_val.status}" else text))
 
 def json[T] resp:Response -> ApiResult[T]
   resp.json.map_err (fn (e) = ApiError.Message "Unexpected reply ($e).")
@@ -199,12 +181,10 @@ def get[T] url:String -> ApiResult[T]
   json ((check (Request.get url).send)?)
 
 def send[B] method:String url:String body:B -> ApiResult[Response]
-  _mv8 = do
-    match method
-      "PUT" -> Request.put url
-      "DELETE" -> Request.delete url
-      _ -> Request.post url
-  builder = _mv8
+  builder = match method
+    "PUT" -> Request.put url
+    "DELETE" -> Request.delete url
+    _ -> Request.post url
   req = ((builder.json body).map_err (fn (e) = ApiError.Message e))?
   check req.send
 

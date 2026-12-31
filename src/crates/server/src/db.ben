@@ -19,11 +19,11 @@ from sqlx import SqlitePool
 
 pub type Allowances = Array[Option[u32]]
 def days_to_mask days:Array[Weekday] -> i64
-  mut _fold0 = 0
+  mut acc = 0
   for d in days
-    mut m = _fold0
-    _fold0 = m | (1 << d.num_days_from_monday)
-  _fold0
+    mut m = acc
+    acc = m | (1 << d.num_days_from_monday)
+  acc
 
 def _weekday_from_idx i:i64 -> Option[Weekday]
   if i == 0
@@ -53,16 +53,15 @@ pub def user_id db:SqlitePool username:String -> Result[Option[i64], String]
 
 ## The user's id, creating the user with `default_minutes` every day if they're new.
 pub def ensure_user db:SqlitePool username:String default_minutes:u32 -> Result[i64, String]
-  if let Some(_ifb1) = (user_id db username)?
-    id = _ifb1
+  if let Some(id) = (user_id db username)?
     return Ok id
   mut tx = (write_tx db)?
-  _id2: i64 = (((sqlx.query_scalar "INSERT INTO users (username) VALUES (?) RETURNING id").bind username).fetch_one_as tx (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))?
+  id_val: i64 = (((sqlx.query_scalar "INSERT INTO users (username) VALUES (?) RETURNING id").bind username).fetch_one_as tx (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))?
   for weekday in 0..7
-    (((((sqlx.query "INSERT INTO daily_allowances (user_id, weekday, minutes) VALUES (?, ?, ?)").bind _id2).bind weekday).bind default_minutes).execute tx)?
+    (((((sqlx.query "INSERT INTO daily_allowances (user_id, weekday, minutes) VALUES (?, ?, ?)").bind id_val).bind weekday).bind default_minutes).execute tx)?
   tx.commit?
   log.info ("username=$username " + "added new managed user")
-  Ok _id2
+  Ok id_val
 
 pub def usernames db:SqlitePool -> Result[Array[(i64, String)], String]
   Ok (((sqlx.query_as "SELECT id, username FROM users ORDER BY username = 'wifi', username").fetch_all_as db (fn (_row:sqlite.Row) = Ok (_row.get_int 0, _row.get_text 1)))?)
@@ -70,48 +69,41 @@ pub def usernames db:SqlitePool -> Result[Array[(i64, String)], String]
 pub def allowances db:SqlitePool user:i64 -> Result[Allowances, String]
   rows: Array[(i64, i64)] = (((sqlx.query_as "SELECT weekday, minutes FROM daily_allowances WHERE user_id = ?").bind user).fetch_all_as db (fn (_row:sqlite.Row) = Ok (_row.get_int 0, _row.get_int 1)))?
   mut out = [None; 7]
-  for _for3 in rows
-    mut weekday = _for3.0
-    mut minutes = _for3.1
+  for (mut weekday, mut minutes) in rows
     out[trunc_i64 weekday] = Some (trunc_u32 minutes)
   Ok out
 
 pub def set_allowances db:SqlitePool user:i64 allowances:Allowances -> Result[(), String]
   mut tx = (write_tx db)?
   (((sqlx.query "DELETE FROM daily_allowances WHERE user_id = ?").bind user).execute tx)?
-  for _for4 in allowances.enumerate
-    mut weekday = _for4.0
-    mut minutes = _for4.1
-    if let Some(_ifb5) = minutes
-      mins = _ifb5
+  for (mut weekday, mut minutes) in allowances.enumerate
+    if let Some(mins) = minutes
       (((((sqlx.query "INSERT INTO daily_allowances (user_id, weekday, minutes) VALUES (?, ?, ?)").bind user).bind (trunc_i64 weekday)).bind mins).execute tx)?
   tx.commit?
   Ok ()
 
 pub def downtime db:SqlitePool user:i64 -> Result[Array[DowntimeWindow], String]
   rows: Array[(i64, NaiveTime, NaiveTime)] = (((sqlx.query_as "SELECT days, start_time, end_time FROM downtime_windows WHERE user_id = ? ORDER BY id").bind user).fetch_all_as db (fn (_row:sqlite.Row) = Ok (_row.get_int 0, _row.get_time 1, _row.get_time 2)))?
-  Ok (rows.map (fn (_cp0) = DowntimeWindow { days: mask_to_days _cp0.0, start: _cp0.1, r_end: _cp0.2 }))
+  Ok (rows.map (fn (pair) = DowntimeWindow { days: mask_to_days pair.0, start: pair.1, r_end: pair.2 }))
 
 pub def set_downtime db:SqlitePool user:i64 windows:Array[DowntimeWindow] -> Result[(), String]
   mut tx = (write_tx db)?
   (((sqlx.query "DELETE FROM downtime_windows WHERE user_id = ?").bind user).execute tx)?
   for w in windows
-    ((((((sqlx.query "INSERT INTO downtime_windows (user_id, days, start_time, end_time) VALUES (?, ?, ?, ?)").bind user).bind (days_to_mask w.days)).bind w.start).bind w.r_end).execute tx)?
+    ((((((sqlx.query "INSERT INTO downtime_windows (user_id, days, start_time, end_time) VALUES (?, ?, ?, ?)").bind user).bind (days_to_mask w.days)).bind w.start.to_string).bind w.r_end.to_string).execute tx)?
   tx.commit?
   Ok ()
 
 ## The day's time adjustments: time added, minus time taken away. Can be negative.
 pub def bonus db:SqlitePool user:i64 day:NaiveDate -> Result[i64, String]
-  Ok (((((sqlx.query_scalar "SELECT COALESCE(SUM(minutes), 0) FROM bonus_grants WHERE user_id = ? AND day = ?").bind user).bind day).fetch_one_as db (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))?)
+  Ok (((((sqlx.query_scalar "SELECT COALESCE(SUM(minutes), 0) FROM bonus_grants WHERE user_id = ? AND day = ?").bind user).bind day.to_string).fetch_one_as db (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))?)
 
 ## The kid's time left today across every computer, before downtime: the day's limit plus time
 ## added anywhere, minus time used. Negative only if more was taken than was left; `None` means
 ## no daily limit.
 pub def time_left db:SqlitePool user:i64 day:NaiveDate -> Result[Option[i64], String]
-  _le6 = ((allowances db user)?)[trunc_i64 day.weekday.num_days_from_monday]
-  if _le6.is_none
+  let Some(mut limit) = ((allowances db user)?)[trunc_i64 day.weekday.num_days_from_monday] else
     return Ok None
-  mut limit = (_le6.unwrap)
   hosts = (usage db user day)?
   used: i64 = (hosts.map (fn (u:HostUsage) = trunc_i64 u.active_minutes)).sum
   at_computers: i64 = (hosts.map (fn (u:HostUsage) = trunc_i64 u.local_bonus_minutes)).sum
@@ -119,7 +111,7 @@ pub def time_left db:SqlitePool user:i64 day:NaiveDate -> Result[Option[i64], St
 
 ## Add (positive) or take away (negative) time for the day.
 pub def add_bonus db:SqlitePool user:i64 day:NaiveDate minutes:i64 source:String -> Result[(), String]
-  (((((((sqlx.query "INSERT INTO bonus_grants (user_id, day, minutes, source, granted_at) VALUES (?, ?, ?, ?, ?)").bind user).bind day).bind minutes).bind source).bind now).execute db)?
+  (((((((sqlx.query "INSERT INTO bonus_grants (user_id, day, minutes, source, granted_at) VALUES (?, ?, ?, ?, ?)").bind user).bind day.to_string).bind minutes).bind source).bind now).execute db)?
   Ok ()
 
 @derive(Debug, Json, Eq)
@@ -129,29 +121,29 @@ pub struct HostUsage
   local_bonus_minutes: u32
 
 pub def usage db:SqlitePool user:i64 day:NaiveDate -> Result[Array[HostUsage], String]
-  rows: Array[(String, i64, i64)] = ((((sqlx.query_as "SELECT host, active_minutes, local_bonus_minutes FROM usage WHERE user_id = ? AND day = ? ORDER BY host").bind user).bind day).fetch_all_as db (fn (_row:sqlite.Row) = Ok (_row.get_text 0, _row.get_int 1, _row.get_int 2)))?
-  Ok (rows.map (fn (_cp0) = HostUsage { host: _cp0.0, active_minutes: trunc_u32 _cp0.1, local_bonus_minutes: trunc_u32 _cp0.2 }))
+  rows: Array[(String, i64, i64)] = ((((sqlx.query_as "SELECT host, active_minutes, local_bonus_minutes FROM usage WHERE user_id = ? AND day = ? ORDER BY host").bind user).bind day.to_string).fetch_all_as db (fn (_row:sqlite.Row) = Ok (_row.get_text 0, _row.get_int 1, _row.get_int 2)))?
+  Ok (rows.map (fn (pair) = HostUsage { host: pair.0, active_minutes: trunc_u32 pair.1, local_bonus_minutes: trunc_u32 pair.2 }))
 
 pub def record_usage db:SqlitePool user:i64 host:String report:UsageReport -> Result[(), String]
   mut tx = (write_tx db)?
-  before: u32 = trunc_u32 (((((((sqlx.query_scalar "SELECT active_minutes FROM usage WHERE user_id = ? AND host = ? AND day = ?").bind user).bind host).bind report.day).fetch_optional_as tx (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))?) ?? 0)
+  before: u32 = trunc_u32 (((((((sqlx.query_scalar "SELECT active_minutes FROM usage WHERE user_id = ? AND host = ? AND day = ?").bind user).bind host).bind report.day.to_string).fetch_optional_as tx (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))?) ?? 0)
   now_local = datetime.Local.now
-  _ss7 = report.active_minutes
-  added = if (_ss7 > before) == true then (_ss7 - before) else 0
+  lhs_val = report.active_minutes
+  added = if (lhs_val > before) == true then (lhs_val - before) else 0
   if (added > 0) and (report.day == now_local.date_naive)
-    _mn8 = 60
-    (((((((sqlx.query "INSERT INTO usage_hours (user_id, host, day, hour, minutes) VALUES (?, ?, ?, ?, ?)\n             ON CONFLICT (user_id, host, day, hour) DO UPDATE SET minutes = minutes + excluded.minutes").bind user).bind host).bind report.day).bind (trunc_i64 now_local.hour)).bind (if (added < _mn8) == true then added else _mn8)).execute tx)?
+    min_val = 60
+    (((((((sqlx.query "INSERT INTO usage_hours (user_id, host, day, hour, minutes) VALUES (?, ?, ?, ?, ?)\n             ON CONFLICT (user_id, host, day, hour) DO UPDATE SET minutes = minutes + excluded.minutes").bind user).bind host).bind report.day.to_string).bind (trunc_i64 now_local.hour)).bind (if (added < min_val) == true then added else min_val)).execute tx)?
     now_utc = datetime.Utc.now
     recent = (now_utc - (datetime.Duration.minutes SESSION_GAP_MINUTES)).to_rfc3339
-    open: Option[i64] = ((((((sqlx.query_scalar "SELECT id FROM play_sessions WHERE user_id = ? AND host = ? AND day = ? AND ended_at >= ?\n             ORDER BY ended_at DESC LIMIT 1").bind user).bind host).bind report.day).bind recent).fetch_optional_as tx (fn (_row:sqlite.Row) = Ok (_row.get_opt_int 0)))?
+    open: Option[i64] = ((((((sqlx.query_scalar "SELECT id FROM play_sessions WHERE user_id = ? AND host = ? AND day = ? AND ended_at >= ?\n             ORDER BY ended_at DESC LIMIT 1").bind user).bind host).bind report.day.to_string).bind recent).fetch_optional_as tx (fn (_row:sqlite.Row) = Ok (_row.get_opt_int 0)))?
     match open
       Some(id) ->
         (((((sqlx.query "UPDATE play_sessions SET ended_at = ?, minutes = minutes + ? WHERE id = ?").bind now_utc.to_rfc3339).bind added).bind id).execute tx)?
       None ->
-        _mn9 = 60
-        started = now_utc - (datetime.Duration.minutes (trunc_i64 (if (added < _mn9) == true then added else _mn9)))
-        ((((((((sqlx.query "INSERT INTO play_sessions (user_id, host, day, started_at, ended_at, minutes) VALUES (?, ?, ?, ?, ?, ?)").bind user).bind host).bind report.day).bind started.to_rfc3339).bind now_utc.to_rfc3339).bind added).execute tx)?
-  ((((((((sqlx.query "INSERT INTO usage (user_id, host, day, active_minutes, local_bonus_minutes, updated_at)\n         VALUES (?, ?, ?, ?, ?, ?)\n         ON CONFLICT (user_id, host, day) DO UPDATE SET\n           active_minutes = MAX(active_minutes, excluded.active_minutes),\n           local_bonus_minutes = MAX(local_bonus_minutes, excluded.local_bonus_minutes),\n           updated_at = excluded.updated_at").bind user).bind host).bind report.day).bind report.active_minutes).bind report.local_bonus_minutes).bind now).execute tx)?
+        min_val_2 = 60
+        started = now_utc - (datetime.Duration.minutes (trunc_i64 (if (added < min_val_2) == true then added else min_val_2)))
+        ((((((((sqlx.query "INSERT INTO play_sessions (user_id, host, day, started_at, ended_at, minutes) VALUES (?, ?, ?, ?, ?, ?)").bind user).bind host).bind report.day.to_string).bind started.to_rfc3339).bind now_utc.to_rfc3339).bind added).execute tx)?
+  ((((((((sqlx.query "INSERT INTO usage (user_id, host, day, active_minutes, local_bonus_minutes, updated_at)\n         VALUES (?, ?, ?, ?, ?, ?)\n         ON CONFLICT (user_id, host, day) DO UPDATE SET\n           active_minutes = MAX(active_minutes, excluded.active_minutes),\n           local_bonus_minutes = MAX(local_bonus_minutes, excluded.local_bonus_minutes),\n           updated_at = excluded.updated_at").bind user).bind host).bind report.day.to_string).bind report.active_minutes).bind report.local_bonus_minutes).bind now).execute tx)?
   tx.commit?
   Ok ()
 
@@ -182,35 +174,24 @@ impl PlaySession
 pub def history db:SqlitePool user:i64 today:NaiveDate days:u32 -> Result[Array[DayHistory], String]
   first = today - (datetime.Duration.days ((trunc_i64 days) - 1))
   mut out: Array[DayHistory] = (0..days).map (fn (i) = DayHistory { day: first + (datetime.Duration.days (trunc_i64 i)), minutes: 0, hours: [0; 24], sessions: [] })
-  totals: Array[(NaiveDate, i64)] = (((((sqlx.query_as "SELECT day, SUM(active_minutes) FROM usage WHERE user_id = ? AND day >= ? AND day <= ? GROUP BY day").bind user).bind first).bind today).fetch_all_as db (fn (_row:sqlite.Row) = Ok (_row.get_date 0, _row.get_int 1)))?
-  for _for10 in totals
-    mut day = _for10.0
-    mut minutes = _for10.1
+  totals: Array[(NaiveDate, i64)] = (((((sqlx.query_as "SELECT day, SUM(active_minutes) FROM usage WHERE user_id = ? AND day >= ? AND day <= ? GROUP BY day").bind user).bind first.to_string).bind today.to_string).fetch_all_as db (fn (_row:sqlite.Row) = Ok (_row.get_date 0, _row.get_int 1)))?
+  for (mut day, mut minutes) in totals
     idx = trunc_i64 (day - first).num_days
     if idx >= 0 and idx < out.length
       mut d = out[idx]
       d.minutes = trunc_u32 minutes
       out[idx] = d
-  hours: Array[(NaiveDate, i64, i64)] = (((((sqlx.query_as "SELECT day, hour, SUM(minutes) FROM usage_hours WHERE user_id = ? AND day >= ? AND day <= ? GROUP BY day, hour").bind user).bind first).bind today).fetch_all_as db (fn (_row:sqlite.Row) = Ok (_row.get_date 0, _row.get_int 1, _row.get_int 2)))?
-  for _for12 in hours
-    day = _for12.0
-    hour = _for12.1
-    minutes = _for12.2
+  hours: Array[(NaiveDate, i64, i64)] = (((((sqlx.query_as "SELECT day, hour, SUM(minutes) FROM usage_hours WHERE user_id = ? AND day >= ? AND day <= ? GROUP BY day, hour").bind user).bind first.to_string).bind today.to_string).fetch_all_as db (fn (_row:sqlite.Row) = Ok (_row.get_date 0, _row.get_int 1, _row.get_int 2)))?
+  for (day, hour, minutes) in hours
     if hour >= 0 and hour < 24
       idx = trunc_i64 (day - first).num_days
       if idx >= 0 and idx < out.length
         mut d = out[idx]
         d.hours[hour] = trunc_u32 minutes
         out[idx] = d
-  sessions: Array[(NaiveDate, String, String, String, i64)] = (((((sqlx.query_as "SELECT day, host, started_at, ended_at, minutes FROM play_sessions\n         WHERE user_id = ? AND day >= ? AND day <= ? ORDER BY started_at").bind user).bind first).bind today).fetch_all_as db (fn (_row:sqlite.Row) = Ok (_row.get_date 0, _row.get_text 1, _row.get_text 2, _row.get_text 3, _row.get_int 4)))?
-  for _for14 in sessions
-    mut day = _for14.0
-    mut host = _for14.1
-    mut started_at = _for14.2
-    mut ended_at = _for14.3
-    mut minutes = _for14.4
-    if let Some(_ifb15) = out.get_mut (trunc_i64 (day - first).num_days)
-      mut d = _ifb15
+  sessions: Array[(NaiveDate, String, String, String, i64)] = (((((sqlx.query_as "SELECT day, host, started_at, ended_at, minutes FROM play_sessions\n         WHERE user_id = ? AND day >= ? AND day <= ? ORDER BY started_at").bind user).bind first.to_string).bind today.to_string).fetch_all_as db (fn (_row:sqlite.Row) = Ok (_row.get_date 0, _row.get_text 1, _row.get_text 2, _row.get_text 3, _row.get_int 4)))?
+  for (mut day, mut host, mut started_at, mut ended_at, mut minutes) in sessions
+    if let Some(mut d) = out.get_mut (trunc_i64 (day - first).num_days)
       d.sessions.push (PlaySession { host: host, started_at: started_at, ended_at: ended_at, minutes: minutes })
   Ok out
 
@@ -222,21 +203,20 @@ pub def policy_for db:SqlitePool user:i64 username:String host:String today:Naiv
   used_elsewhere: u32 = (elsewhere.map (fn (u:HostUsage) = u.active_minutes)).sum
   local_elsewhere: i64 = (elsewhere.map (fn (u:HostUsage) = trunc_i64 u.local_bonus_minutes)).sum
   bonus = ((bonus db user today)?) + local_elsewhere
-  _mv22 = do
-    match allowance
-      Some(a) ->
-        left = ((trunc_i64 a) + bonus) - (trunc_i64 used_elsewhere)
-        _mx16 = 0
-        _cl17 = (trunc_i64 a) - (trunc_i64 used_elsewhere)
-        a_left = if (_cl17 < 0) == true then 0 else (if (_cl17 > (if (left > _mx16) == true then left else _mx16)) == true then (if (left > _mx16) == true then left else _mx16) else _cl17)
-        _mx18 = 0
-        _mx19 = -left
-        _mx20 = 0
-        (Some (trunc_u32 a_left), trunc_u32 ((if (left > _mx18) == true then left else _mx18) - a_left), trunc_u32 (if (_mx19 > _mx20) == true then _mx19 else _mx20))
-      None ->
-        _mx21 = 0
-        (None, trunc_u32 (if (bonus > _mx21) == true then bonus else _mx21), 0)
-  mut (allowance, bonus, taken) = _mv22
+  match_val = match allowance
+    Some(a) ->
+      left = ((trunc_i64 a) + bonus) - (trunc_i64 used_elsewhere)
+      max_val = 0
+      clamped_in = (trunc_i64 a) - (trunc_i64 used_elsewhere)
+      a_left = if (clamped_in < 0) == true then 0 else (if (clamped_in > (if (left > max_val) == true then left else max_val)) == true then (if (left > max_val) == true then left else max_val) else clamped_in)
+      max_val_2 = 0
+      max_val_3 = -left
+      max_val_4 = 0
+      (Some (trunc_u32 a_left), trunc_u32 ((if (left > max_val_2) == true then left else max_val_2) - a_left), trunc_u32 (if (max_val_3 > max_val_4) == true then max_val_3 else max_val_4))
+    None ->
+      max_val_5 = 0
+      (None, trunc_u32 (if (bonus > max_val_5) == true then bonus else max_val_5), 0)
+  mut (allowance, bonus, taken) = match_val
   Ok (Policy { username: username, day: today, daily_allowance_minutes: allowance, bonus_minutes: bonus, downtime: (downtime db user)?, locked: (is_locked db user host)?, taken_minutes: taken, quick_lock: (pending_quick_lock db user host)? })
 
 ## Whether the kid is locked out of `host` (an empty host asks about the all-computers lock only).
@@ -323,12 +303,10 @@ pub def resolve_request db:SqlitePool id:i64 minutes:u32 today:NaiveDate -> Resu
   mut tx = (write_tx db)?
   status = if (minutes == 0) == true then "denied" else "granted"
   user: Option[i64] = ((((((sqlx.query_scalar "UPDATE time_requests SET status = ?, granted_minutes = ?, resolved_at = ?\n         WHERE id = ? AND status = 'pending' RETURNING user_id").bind status).bind minutes).bind now).bind id).fetch_optional_as tx (fn (_row:sqlite.Row) = Ok (_row.get_opt_int 0)))?
-  _le23 = user
-  if _le23.is_none
+  let Some(mut user) = user else
     return Ok None
-  mut user = (_le23.unwrap)
   if minutes > 0
-    (((((((sqlx.query "INSERT INTO bonus_grants (user_id, day, minutes, source, granted_at) VALUES (?, ?, ?, ?, ?)").bind user).bind today).bind minutes).bind "request $id").bind now).execute tx)?
+    (((((((sqlx.query "INSERT INTO bonus_grants (user_id, day, minutes, source, granted_at) VALUES (?, ?, ?, ?, ?)").bind user).bind today.to_string).bind minutes).bind "request $id").bind now).execute tx)?
   tx.commit?
   get_request db id
 
@@ -360,10 +338,7 @@ pub struct ClientRow
 pub def list_clients db:SqlitePool -> Result[Array[ClientRow], String]
   rows: Array[(i64, String, Option[String])] = ((sqlx.query_as "SELECT id, hostname, last_seen FROM clients ORDER BY hostname").fetch_all_as db (fn (_row:sqlite.Row) = Ok (_row.get_int 0, _row.get_text 1, _row.get_opt_text 2)))?
   mut out: Array[ClientRow] = []
-  for _for24 in rows
-    mut id = _for24.0
-    mut hostname = _for24.1
-    mut last_seen = _for24.2
+  for (mut id, mut hostname, mut last_seen) in rows
     accounts = (((sqlx.query_as "SELECT a.name, a.is_admin AS admin, u.username AS kid, (a.decided = 0 AND a.is_admin = 0) AS new\n             FROM accounts a LEFT JOIN users u ON u.id = a.user_id\n             WHERE a.client_id = ? ORDER BY a.is_admin, a.name").bind id).fetch_all_as db AccountRow.from_row)?
     out.push (ClientRow { hostname: hostname, last_seen: last_seen, accounts: accounts })
   Ok out
@@ -377,37 +352,22 @@ pub def report_accounts db:SqlitePool client:i64 accounts:Array[screentime_commo
     match existed
       Some(id) ->
         (((((sqlx.query "UPDATE accounts SET is_admin = ?, last_seen = ? WHERE id = ?").bind a.admin).bind now).bind id).execute db)?
-        _ifl25 = (a.configured_kid, a.admin)
-        if ((_ifl25.0.is_some) and (_ifl25.1 == false))
-          mut kid = (_ifl25.0.unwrap)
+        if let (Some(mut kid), false) = (a.configured_kid, a.admin)
           undecided: bool = (((sqlx.query_scalar "SELECT decided = 0 AND user_id IS NULL FROM accounts WHERE id = ?").bind id).fetch_one_as db (fn (_row:sqlite.Row) = Ok ((_row.get_int 0) != 0)))?
           if (undecided and true)
-            kid = (ensure_user db kid default_minutes)?
-            ((((sqlx.query "UPDATE accounts SET user_id = ?, decided = 1 WHERE id = ?").bind kid).bind id).execute db)?
+            kid_id = (ensure_user db kid default_minutes)?
+            ((((sqlx.query "UPDATE accounts SET user_id = ?, decided = 1 WHERE id = ?").bind kid_id).bind id).execute db)?
       None ->
-        _mv29 = do
-          _ms26 = (a.configured_kid, a.admin)
-          mut _mf27 = false
-          mut _mres28: Option[Option[i64]] = None
-          if not _mf27
-            if ((_ms26.0.is_some) and (_ms26.1 == false))
-              mut kid = (_ms26.0.unwrap)
-              _mf27 = true
-              _mres28 = Some (Some ((ensure_user db kid default_minutes)?))
-          if not _mf27
-            _mf27 = true
-            _mres28 = Some (None)
-          _mres28.unwrap
-        kid = _mv29
+        kid = match (a.configured_kid, a.admin)
+          (Some(mut kid), false) -> Some ((ensure_user db kid default_minutes)?)
+          _ -> None
         (((((((((sqlx.query "INSERT INTO accounts (client_id, name, is_admin, user_id, decided, first_seen, last_seen)\n                     VALUES (?, ?, ?, ?, ?, ?, ?)").bind client).bind a.name).bind a.admin).bind kid).bind kid.is_some).bind now).bind now).execute db)?
   rows: Array[(i64, String)] = (((sqlx.query_as "SELECT id, name FROM accounts WHERE client_id = ?").bind client).fetch_all_as db (fn (_row:sqlite.Row) = Ok (_row.get_int 0, _row.get_text 1)))?
-  for _for30 in rows
-    mut id = _for30.0
-    mut name = _for30.1
+  for (mut id, mut name) in rows
     if not (accounts.any (fn (a:screentime_common.LocalAccount) = a.name.eq_ignore_ascii_case name))
       (((sqlx.query "DELETE FROM accounts WHERE id = ?").bind id).execute db)?
   limited: Array[(String, String)] = (((sqlx.query_as "SELECT a.name, u.username FROM accounts a JOIN users u ON u.id = a.user_id\n         WHERE a.client_id = ? AND a.is_admin = 0 ORDER BY a.name").bind client).fetch_all_as db (fn (_row:sqlite.Row) = Ok (_row.get_text 0, _row.get_text 1)))?
-  Ok (limited.map (fn (_cp0) = screentime_common.AccountMapping { account: _cp0.0, kid: _cp0.1 }))
+  Ok (limited.map (fn ((a, b)) = screentime_common.AccountMapping { account: a, kid: b }))
 
 ## Assign a computer's account to a kid (by username), or to nobody.
 pub def set_account db:SqlitePool hostname:String account:String kid:Option[i64] -> Result[bool, String]

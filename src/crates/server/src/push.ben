@@ -24,8 +24,7 @@ const VAPID_SETTING: String = "vapid_private_key"
 ## The server's VAPID key pair, created and saved on first use.
 pub def vapid_keypair db:SqlitePool -> Result[ES256KeyPair, String]
   saved: Option[String] = (((sqlx.query_scalar "SELECT value FROM settings WHERE key = ?").bind VAPID_SETTING).fetch_optional_as db (fn (_row:sqlite.Row) = Ok (_row.get_opt_text 0)))?
-  if let Some(_ifb0) = saved
-    mut saved = _ifb0
+  if let Some(mut saved) = saved
     bytes = ((Base64UrlUnpadded.decode_vec saved).map_err (fn (e) = "$e"))?
     return (ES256KeyPair.from_bytes bytes).map_err (fn (e) = "$e")
   kp = ES256KeyPair.generate
@@ -67,13 +66,13 @@ pub def subscription_count db:SqlitePool -> Result[i64, String]
 
 def builder_for endpoint:String p256dh:String auth:String -> Result[WebPushBuilder, String]
   key = ((Base64UrlUnpadded.decode_vec p256dh).map_err (fn (e) = "p256dh: $e"))?
-  _auth1 = ((Base64UrlUnpadded.decode_vec auth).map_err (fn (e) = "auth: $e"))?
-  if not (_auth1.length == 16)
+  auth_val = ((Base64UrlUnpadded.decode_vec auth).map_err (fn (e) = "auth: $e"))?
+  if not (auth_val.length == 16)
     return (Err "auth secret must be 16 bytes")
-  _prs2 = endpoint.parse[i64]
-  _ctx3 = (if (_prs2.is_some) == true then Ok (_prs2.unwrap) else Err "parse error")
-  _ctx4 = (PublicKey.from_sec1_bytes key)
-  Ok (WebPushBuilder.new ((if (_ctx3.is_ok) == true then Ok (_ctx3.unwrap) else Err "endpoint")?) ((if (_ctx4.is_ok) == true then Ok (_ctx4.unwrap) else Err "p256dh")?) (Auth.clone_from_slice _auth1))
+  if endpoint.is_empty
+    return (Err "endpoint")
+  ctx_2 = (PublicKey.from_sec1_bytes key)
+  Ok (WebPushBuilder.new endpoint ((if (ctx_2.is_ok) == true then Ok (ctx_2.unwrap) else Err "p256dh")?) (Auth.clone_from_slice auth_val))
 
 ## What the service worker turns into a notification.
 @derive(Debug, Json, FromJson, Eq)
@@ -94,17 +93,13 @@ pub struct PayloadAction
   url: String
 
 pub def request_payload row:RequestRow page_url:String quick:Array[(u32, String)] -> Payload
-  _mv6 = do
-    _m5 = row.requested_minutes
-    match _m5
-      Some(m) -> "$m more minutes"
-      None -> "more time"
-  asked = _mv6
+  asked = match row.requested_minutes
+    Some(m) -> "$m more minutes"
+    None -> "more time"
   mut body = "Asking for $asked on ${row.host}."
-  if let Some(_ifb7) = row.reason
-    reason = _ifb7
+  if let Some(reason) = row.reason
     body += " “$reason”"
-  Payload { title: "${row.username} wants more screen time", body: body, url: page_url, tag: Some "request-${row.username}", actions: quick.map (fn (_cp0) = PayloadAction { title: "+${_cp0.0} min", url: _cp0.1 }) }
+  Payload { title: "${row.username} wants more screen time", body: body, url: page_url, tag: Some "request-${row.username}", actions: quick.map (fn ((a, b)) = PayloadAction { title: "+${a} min", url: b }) }
 
 ## Send `payload` to every subscribed browser, dropping subscriptions the push service says are gone.
 ## Returns how many deliveries were accepted.
@@ -113,58 +108,45 @@ pub def send_all db:SqlitePool http:Client contact:String payload:Payload -> Res
   if subs.is_empty
     return Ok 0
   body = (Ok (payload.to_json))?
-  _blk10 = do
+  built: Array[(i64, Result[WebPushPayload, String])] = do
     kp = (vapid_keypair db)?
-    _call9 = subs.map fn (_cp0)
-      mut id = _cp0.0
-      mut endpoint = _cp0.1
-      mut p256dh = _cp0.2
-      mut auth = _cp0.3
-      _call8 = (builder_for endpoint p256dh auth).and_then fn (b:WebPushBuilder)
+    subs.map fn ((mut id, mut endpoint, mut p256dh, mut auth))
+      mut req = (builder_for endpoint p256dh auth).and_then fn (b:WebPushBuilder)
         ((b.build body.bytes (Some kp) contact)).map_err (fn (e) = "$e")
-      mut req = _call8
       (id, req)
-    _call9
-  built: Array[(i64, Result[WebPushPayload, String])] = _blk10
   mut delivered = 0
-  for _for11 in built
-    mut id = _for11.0
-    mut request = _for11.1
-    _blk13 = do
+  for (mut id, mut request) in built
+    result = do
       mut (parts, body) = (request?).into_parts
       mut req = ((http.post "${parts.uri}").body body).r_header "Urgency" "high"
-      for _for12 in parts.headers
-        mut name = _for12.0
-        mut value = _for12.1
+      for (mut name, mut value) in parts.headers
         req = req.r_header name value
       Ok (req.send?)
-    result = _blk13
-    mut _mf14 = false
-    if not _mf14
+    mut matched = false
+    if not matched
       if (result.is_ok)
         mut resp = (result.unwrap)
         if (resp.status.is_success)
-          _mf14 = true
+          matched = true
           delivered += 1
-    if not _mf14
+    if not matched
       if (result.is_ok)
         mut resp = (result.unwrap)
-        _ms15 = resp.status.as_u16
-        if ((_ms15 == 404) or (_ms15 == 410))
-          _mf14 = true
+        if resp.status.as_u16 is 404 | 410
+          matched = true
           log.info ("id=$id " + "push subscription expired, removing")
           (((sqlx.query "DELETE FROM push_subscriptions WHERE id = ?").bind id).execute db)?
-    if not _mf14
+    if not matched
       if (result.is_ok)
         mut resp = (result.unwrap)
-        _mf14 = true
+        matched = true
         status = resp.status
-        _body16 = resp.text ?? ""
-        log.warn ("id=$id status=$status body=$_body16 " + "push rejected")
-    if not _mf14
+        body_val = resp.text ?? ""
+        log.warn ("id=$id status=$status body=$body_val " + "push rejected")
+    if not matched
       match result
         Err(e) ->
-          _mf14 = true
+          matched = true
           log.warn ("id=$id " + "push failed: $e")
         _ -> ()
   Ok delivered
@@ -172,8 +154,8 @@ pub def send_all db:SqlitePool http:Client contact:String payload:Payload -> Res
 @test
 def test_vapid_key_is_created_once -> ()
   dir = fs.TempDir.new.unwrap
-  _fmt17 = (dir.path.join "t.db").display
-  db = (db.open_db "sqlite://$_fmt17").unwrap
+  formatted = (dir.path.join "t.db").display
+  db = (db.open_db "sqlite://$formatted").unwrap
   a = (public_key db).unwrap
   b = (public_key db).unwrap
   assert_eq a b
