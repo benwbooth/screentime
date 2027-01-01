@@ -6,13 +6,13 @@ import crypto
 import argon2
 import axum
 import tokens
-from app_state import AppState
-from app_error import AppError
-from app_error import AppResult
-from argon2 import PasswordHash
-from argon2 import SaltString
-from argon2 import Argon2
-from datetime import Utc
+pub from app_state import AppState
+pub from app_error import AppError
+pub from app_error import AppResult
+pub from argon2 import PasswordHash
+pub from argon2 import SaltString
+pub from argon2 import Argon2
+pub from datetime import Utc
 
 pub const SESSION_COOKIE: String = "screentime_session"
 ## Signed out after this long without the parent doing anything.
@@ -32,7 +32,7 @@ pub def hash_password password:String -> Result[String, String]
 pub def verify_password hash:String password:String -> bool
   ((PasswordHash.new hash).map (fn (h) = (Argon2.default_val.verify_password password.bytes h).is_ok)) ?? false
 
-def cookie_value parts:Parts name:String -> Option[String]
+pub def cookie_value parts:Parts name:String -> Option[String]
   call_res = (((parts.headers.get_all "cookie").filter_map (fn (v) = v.to_str.ok)).flat_map (fn (v) = v.split ";")).filter_map fn (kv)
     split_src = kv.trim
     delim = "="
@@ -57,8 +57,8 @@ impl FromRequestParts[AppState] for Admin
 
 ## A machine running the client daemon, from its bearer token.
 pub struct Client
-  id: i64
-  hostname: String
+  pub id: i64
+  pub hostname: String
 
 impl FromRequestParts[AppState] for Client
   type Rejection = AppError
@@ -74,7 +74,7 @@ impl FromRequestParts[AppState] for Client
     Ok (Client { id: id, hostname: hostname })
 
 @test
-def test_password_round_trip -> ()
+pub def test_password_round_trip -> ()
   h = (hash_password "hunter2").unwrap
   assert (verify_password h "hunter2")
   assert (not (verify_password h "hunter3"))

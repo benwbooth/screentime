@@ -4,49 +4,49 @@ import fs
 import path
 import datetime
 import log
-from screentime_common import Decision
-from screentime_common import Policy
-from screentime_common import TimeRequest
-from screentime_common import apply_override
-from screentime_common import evaluate
-from datetime import Duration
-from datetime import NaiveDate
-from datetime import NaiveDateTime
+pub from screentime_common import Decision
+pub from screentime_common import Policy
+pub from screentime_common import TimeRequest
+pub from screentime_common import apply_override
+pub from screentime_common import evaluate
+pub from datetime import Duration
+pub from datetime import NaiveDate
+pub from datetime import NaiveDateTime
 
 @derive(Debug, Eq, Json, FromJson)
 pub struct Usage
-  day: NaiveDate
-  minutes: u32
+  pub day: NaiveDate
+  pub minutes: u32
 
 ## Time a parent granted on this machine with "My parent is here".
 @derive(Debug, Eq, Json, FromJson)
 pub struct LocalGrant
-  day: NaiveDate
+  pub day: NaiveDate
   ## Added to the day's allowance like a bonus from the server.
-  bonus_minutes: u32
+  pub bonus_minutes: u32
   ## Lets the user stay on through downtime until this time.
-  override_until: Option[NaiveDateTime]
+  pub override_until: Option[NaiveDateTime]
 
 @derive(Debug, Default, Json, FromJson)
 pub struct State
-  policies: Dict[String, Policy]
-  usage: Dict[String, Usage]
-  pending_requests: Array[TimeRequest]
+  pub policies: Dict[String, Policy]
+  pub usage: Dict[String, Usage]
+  pub pending_requests: Array[TimeRequest]
   @serde(default)
-  local_grants: Dict[String, LocalGrant]
+  pub local_grants: Dict[String, LocalGrant]
   ## The latest trusted time seen. Time never runs backwards past it, so setting the clock
   ## back while offline doesn't reopen used-up time or downtime.
   ## Which local accounts are limited as which kid, as last received from the server.
   @serde(default)
-  account_map: Option[Array[screentime_common.AccountMapping]]
+  pub account_map: Option[Array[screentime_common.AccountMapping]]
   ## Hash of the parent PIN set in the web UI; "My parent is here" accepts it.
   @serde(default)
-  parent_pin_hash: Option[String]
+  pub parent_pin_hash: Option[String]
   ## The administrator who last approved time here, offered first next time.
   @serde(default)
-  last_admin: Option[String]
+  pub last_admin: Option[String]
   @serde(default)
-  trusted_time: Option[datetime.DateTime]
+  pub trusted_time: Option[datetime.DateTime]
 
 impl State
   pub def default -> State
@@ -140,7 +140,7 @@ impl State
 
 
 @test
-def test_a_damaged_save_falls_back_instead_of_failing -> ()
+pub def test_a_damaged_save_falls_back_instead_of_failing -> ()
   dir = fs.TempDir.new.unwrap
   mut s = State.default_val
   s.last_admin = Some "dad"
@@ -159,7 +159,7 @@ test "a_damaged_save_falls_back_instead_of_failing"
   test_a_damaged_save_falls_back_instead_of_failing
 
 @test
-def test_usage_resets_each_day_and_survives_reload -> ()
+pub def test_usage_resets_each_day_and_survives_reload -> ()
   dir = fs.TempDir.new.unwrap
   mon = (datetime.NaiveDate.from_ymd_opt 2026 11 2).unwrap
   tue = mon.succ_opt.unwrap
@@ -177,7 +177,7 @@ test "usage_resets_each_day_and_survives_reload"
   test_usage_resets_each_day_and_survives_reload
 
 @test
-def test_parent_grant_without_policy_and_through_downtime -> ()
+pub def test_parent_grant_without_policy_and_through_downtime -> ()
   now = ((datetime.NaiveDate.from_ymd_opt 2026 11 2).unwrap.and_hms_opt 22 0 0).unwrap
   mut s = State.default_val
   assert ((s.decide "kid" now).0 is Decision.Denied(_))

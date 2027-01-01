@@ -8,19 +8,19 @@ import os
 import process
 import rpassword
 import screentime_common
-from net import UnixListener
-from net import UnixStream
-from screentime_common import CLIENT_SOCKET
-from screentime_common import Decision
-from screentime_common import SocketRequest
-from screentime_common import SocketResponse
+pub from net import UnixListener
+pub from net import UnixStream
+pub from screentime_common import CLIENT_SOCKET
+pub from screentime_common import Decision
+pub from screentime_common import SocketRequest
+pub from screentime_common import SocketResponse
 
-const USAGE: String = "usage:\n  screentime-greeter                       interactive login with screentime check & time request\n  screentime-greeter --users               list limited accounts and status\n  screentime-greeter --status USER         check login status for USER\n  screentime-greeter --request USER [MINUTES] [REASON...]  request more time\n  screentime-greeter --login USER [CMD...] log in USER via $GREETD_SOCK"
+pub const USAGE: String = "usage:\n  screentime-greeter                       interactive login with screentime check & time request\n  screentime-greeter --users               list limited accounts and status\n  screentime-greeter --status USER         check login status for USER\n  screentime-greeter --request USER [MINUTES] [REASON...]  request more time\n  screentime-greeter --login USER [CMD...] log in USER via $GREETD_SOCK"
 
-def screentime_socket_path -> String
+pub def screentime_socket_path -> String
   (env.get "SCREENTIME_SOCKET") ?? CLIENT_SOCKET
 
-def send_screentime_at sock_path:String request:SocketRequest -> Result[SocketResponse, String]
+pub def send_screentime_at sock_path:String request:SocketRequest -> Result[SocketResponse, String]
   stream_r = UnixStream.connect sock_path
   if stream_r.is_err
     return Err "connecting to $sock_path: ${stream_r.unwrap_err}"
@@ -32,7 +32,7 @@ def send_screentime_at sock_path:String request:SocketRequest -> Result[SocketRe
   res: Result[SocketResponse, String] = json.try_parse reply
   res
 
-def send_screentime request:SocketRequest -> Result[SocketResponse, String]
+pub def send_screentime request:SocketRequest -> Result[SocketResponse, String]
   send_screentime_at screentime_socket_path request
 
 ## ── greetd_ipc sync-codec framing (4-byte native LE u32 length + UTF-8 JSON) ─
@@ -74,22 +74,22 @@ pub def greetd_roundtrip stream:UnixStream req_json:String -> Result[json.Json, 
   raw = (greetd_read_frame stream)?
   json.try_parse raw
 
-def greetd_cancel stream:UnixStream -> ()
+pub def greetd_cancel stream:UnixStream -> ()
   _ = greetd_roundtrip stream "{\"type\":\"cancel_session\"}"
 
-def prompt_line label:String -> Result[String, String]
+pub def prompt_line label:String -> Result[String, String]
   print "$label"
   mut s = ""
   (fs.stdin.read_line s)?
   Ok s.trim
 
-def build_cmd_json cmd:Array[String] -> String
+pub def build_cmd_json cmd:Array[String] -> String
   mut parts: Array[String] = []
   for c in cmd
     parts.push (json.quote c)
   "[${parts.join ","}]"
 
-def run_greetd_login sock_path:String username:String cmd:Array[String] -> Result[(), String]
+pub def run_greetd_login sock_path:String username:String cmd:Array[String] -> Result[(), String]
   stream_r = UnixStream.connect sock_path
   if stream_r.is_err
     return Err "connecting to greetd socket $sock_path: ${stream_r.unwrap_err}"
@@ -134,7 +134,7 @@ def run_greetd_login sock_path:String username:String cmd:Array[String] -> Resul
     return Err "greetd start_session failed: $desc"
   Ok ()
 
-def handle_denied_user username:String reason:String -> Result[bool, String]
+pub def handle_denied_user username:String reason:String -> Result[bool, String]
   print "Screen time limit for $username: $reason"
   print "Options: [r] Request more time, [p] Parent override, [q] Cancel"
   choice = (prompt_line "Choice [r/p/q]: ")?
@@ -169,7 +169,7 @@ def handle_denied_user username:String reason:String -> Result[bool, String]
       _ -> return Err "unexpected response to parent override"
   Ok false
 
-def check_before_login username:String -> Result[bool, String]
+pub def check_before_login username:String -> Result[bool, String]
   rep_r = send_screentime (SocketRequest.CheckLogin username)
   if rep_r.is_err
     ## If screentime daemon is unreachable, fail open to PAM/greetd so PAM enforces policy.
@@ -184,7 +184,7 @@ def check_before_login username:String -> Result[bool, String]
     SocketResponse.Error(msg) -> Err msg
     _ -> Ok true
 
-def print_users -> Result[(), String]
+pub def print_users -> Result[(), String]
   rep = (send_screentime SocketRequest.ListUsers)?
   match rep
     SocketResponse.Users(users) ->
@@ -194,7 +194,7 @@ def print_users -> Result[(), String]
     SocketResponse.Error(msg) -> Err msg
     _ -> Ok ()
 
-def main -> Result[(), String]
+pub def main -> Result[(), String]
   args = env.args.skip 1
   if args.length >= 1 and (args[0] == "--help" or args[0] == "-h")
     print USAGE
@@ -262,7 +262,7 @@ def main -> Result[(), String]
   run_greetd_login sock_opt.unwrap username cmd
 
 @test
-def _test_greetd_ipc_framing -> ()
+pub def _test_greetd_ipc_framing -> ()
   payload = "{\"type\":\"create_session\",\"username\":\"alice\"}"
   frame = greetd_encode_frame payload
   assert_eq frame.length (4 + payload.length)
@@ -272,7 +272,7 @@ def _test_greetd_ipc_framing -> ()
   assert_eq (frame[3] as i64) 0
 
 @test
-def _test_greetd_ipc_socket_roundtrip -> ()
+pub def _test_greetd_ipc_socket_roundtrip -> ()
   sock = "/tmp/screentime-greeter-test-${os.getpid}.sock"
   _ = fs.remove_file sock
   listener = (UnixListener.bind sock).unwrap

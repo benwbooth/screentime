@@ -8,9 +8,9 @@ import log
 import router_netgear
 import string
 import sync
-from router_netgear import RouterConfig
-from router_netgear import Outcome
-from router_netgear import RouterSession
+pub from router_netgear import RouterConfig
+pub from router_netgear import Outcome
+pub from router_netgear import RouterSession
 
 ## Longest a script may run.
 pub const TIME_LIMIT: i64 = 60 * 1000
@@ -22,20 +22,20 @@ pub const DEFAULT_STATUS: String = "// Built-in Netgear Nighthawk RS200v2 contro
 
 ## ── Lightweight Pure-BenLang Custom Script Evaluator ─────────────────────────
 
-struct Tok
-  kind: String
-  text: String
+pub struct Tok
+  pub kind: String
+  pub text: String
 
-def _is_ident_start b:i64 -> bool
+pub def _is_ident_start b:i64 -> bool
   (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 95 or b == 36
 
-def _is_ident_char b:i64 -> bool
+pub def _is_ident_char b:i64 -> bool
   (_is_ident_start b) or (b >= 48 and b <= 57)
 
-def _is_digit b:i64 -> bool
+pub def _is_digit b:i64 -> bool
   b >= 48 and b <= 57
 
-def _tokenize src:String -> Result[Array[Tok], String]
+pub def _tokenize src:String -> Result[Array[Tok], String]
   mut out: Array[Tok] = []
   n = src.length
   mut i: i64 = 0
@@ -124,51 +124,51 @@ def _tokenize src:String -> Result[Array[Tok], String]
   out.push (Tok { kind: "eof", text: "" })
   Ok out
 
-struct EvalCtx
-  toks: Array[Tok]
-  pos: i64
-  router: RouterConfig
-  sess: RouterSession
-  vars: Dict[String, json.Json]
-  returned: bool
-  ret_val: json.Json
-  failed: bool
-  err_msg: String
-  bad_pw: bool
+pub struct EvalCtx
+  pub toks: Array[Tok]
+  pub pos: i64
+  pub router: RouterConfig
+  pub sess: RouterSession
+  pub vars: Dict[String, json.Json]
+  pub returned: bool
+  pub ret_val: json.Json
+  pub failed: bool
+  pub err_msg: String
+  pub bad_pw: bool
 
 impl EvalCtx
-  def peek self -> Tok
+  pub def peek self -> Tok
     if self.pos < self.toks.length
       return self.toks[self.pos]
     Tok { kind: "eof", text: "" }
 
-  def next inout self -> Tok
+  pub def next inout self -> Tok
     t = self.peek
     if self.pos < self.toks.length
       self.pos += 1
     t
 
-  def match_op inout self s:String -> bool
+  pub def match_op inout self s:String -> bool
     t = self.peek
     if t.kind == "op" and t.text == s
       self.pos += 1
       return true
     false
 
-  def match_id inout self s:String -> bool
+  pub def match_id inout self s:String -> bool
     t = self.peek
     if t.kind == "id" and t.text == s
       self.pos += 1
       return true
     false
 
-  def set_err inout self msg:String bad_pw:bool -> ()
+  pub def set_err inout self msg:String bad_pw:bool -> ()
     if not self.failed
       self.failed = true
       self.err_msg = msg
       self.bad_pw = bad_pw
 
-def _val_to_str v:json.Json -> String
+pub def _val_to_str v:json.Json -> String
   if v.is_null
     return "null"
   if let Some(s) = v.as_str
@@ -179,17 +179,17 @@ def _val_to_str v:json.Json -> String
     return "$n"
   v.raw
 
-def _val_truthy v:json.Json -> bool
+pub def _val_truthy v:json.Json -> bool
   v.is_truthy
 
-def _val_eq a:json.Json b:json.Json -> bool
+pub def _val_eq a:json.Json b:json.Json -> bool
   if a.is_null and b.is_null
     return true
   if a.kind != b.kind
     return false
   a.raw == b.raw
 
-def _eval_http inout ctx:EvalCtx arg:json.Json -> json.Json
+pub def _eval_http inout ctx:EvalCtx arg:json.Json -> json.Json
   method = (arg.get "method").as_str ?? "GET"
   raw_url = (arg.get "url").as_str ?? ""
   timeout_s = (arg.get "timeout").as_i64 ?? 10
@@ -218,24 +218,24 @@ def _eval_http inout ctx:EvalCtx arg:json.Json -> json.Json
         ("body", json.from_str r.body),
       ]
 
-def _parse_expr inout ctx:EvalCtx -> json.Json
+pub def _parse_expr inout ctx:EvalCtx -> json.Json
   _parse_or ctx
 
-def _parse_or inout ctx:EvalCtx -> json.Json
+pub def _parse_or inout ctx:EvalCtx -> json.Json
   mut left = _parse_and ctx
   while (not ctx.failed) and (ctx.match_op "||")
     right = _parse_and ctx
     left = if _val_truthy left then left else right
   left
 
-def _parse_and inout ctx:EvalCtx -> json.Json
+pub def _parse_and inout ctx:EvalCtx -> json.Json
   mut left = _parse_eq ctx
   while (not ctx.failed) and (ctx.match_op "&&")
     right = _parse_eq ctx
     left = if _val_truthy left then right else left
   left
 
-def _parse_eq inout ctx:EvalCtx -> json.Json
+pub def _parse_eq inout ctx:EvalCtx -> json.Json
   mut left = _parse_rel ctx
   while not ctx.failed
     if (ctx.match_op "===") or (ctx.match_op "==")
@@ -248,7 +248,7 @@ def _parse_eq inout ctx:EvalCtx -> json.Json
       break
   left
 
-def _parse_rel inout ctx:EvalCtx -> json.Json
+pub def _parse_rel inout ctx:EvalCtx -> json.Json
   mut left = _parse_add ctx
   while not ctx.failed
     t = ctx.peek
@@ -269,7 +269,7 @@ def _parse_rel inout ctx:EvalCtx -> json.Json
       break
   left
 
-def _parse_add inout ctx:EvalCtx -> json.Json
+pub def _parse_add inout ctx:EvalCtx -> json.Json
   mut left = _parse_unary ctx
   while not ctx.failed
     if ctx.match_op "+"
@@ -285,7 +285,7 @@ def _parse_add inout ctx:EvalCtx -> json.Json
       break
   left
 
-def _parse_unary inout ctx:EvalCtx -> json.Json
+pub def _parse_unary inout ctx:EvalCtx -> json.Json
   if ctx.match_id "await"
     return _parse_unary ctx
   if ctx.match_op "!"
@@ -296,7 +296,7 @@ def _parse_unary inout ctx:EvalCtx -> json.Json
     return json.from_i64 (-(v.as_i64 ?? 0))
   _parse_postfix ctx
 
-def _parse_call_args inout ctx:EvalCtx -> Array[json.Json]
+pub def _parse_call_args inout ctx:EvalCtx -> Array[json.Json]
   mut args: Array[json.Json] = []
   if not (ctx.match_op ")")
     while not ctx.failed
@@ -308,7 +308,7 @@ def _parse_call_args inout ctx:EvalCtx -> Array[json.Json]
         break
   args
 
-def _parse_postfix inout ctx:EvalCtx -> json.Json
+pub def _parse_postfix inout ctx:EvalCtx -> json.Json
   ## Handle `new Error(...)` and `new RouterError(...)`
   if ctx.match_id "new"
     cls = ctx.next
@@ -390,7 +390,7 @@ def _parse_postfix inout ctx:EvalCtx -> json.Json
       break
   val
 
-def _parse_primary inout ctx:EvalCtx -> json.Json
+pub def _parse_primary inout ctx:EvalCtx -> json.Json
   t = ctx.next
   if t.kind == "str"
     return json.from_str t.text
@@ -452,7 +452,7 @@ def _parse_primary inout ctx:EvalCtx -> json.Json
   ctx.set_err "syntax error: unexpected token '${t.text}'" false
   json.null_val
 
-def _exec_stmt inout ctx:EvalCtx -> ()
+pub def _exec_stmt inout ctx:EvalCtx -> ()
   while ctx.match_op ";"
     ()
   t = ctx.peek
@@ -500,7 +500,7 @@ def _exec_stmt inout ctx:EvalCtx -> ()
       return ()
     _ = ctx.match_op ";"
 
-def _eval_custom_script code:String router:RouterConfig -> Outcome
+pub def _eval_custom_script code:String router:RouterConfig -> Outcome
   toks = match _tokenize code
     Ok(ts) -> ts
     Err(e) -> return Outcome.failed e []
@@ -542,7 +542,7 @@ pub def run code:String router:RouterConfig -> Outcome
   t.join
 
 @test
-def test_returns_values_and_logs -> ()
+pub def test_returns_values_and_logs -> ()
   cfg = RouterConfig { url: "http://127.0.0.1:9", user: "admin", password: "pw" }
   o = run_blocking "console.log('hi', 1, {a: 2}); return router.user === 'admin' && btoa('pw') === 'cHc=';" cfg TIME_LIMIT
   assert o.ok
@@ -558,7 +558,7 @@ test "returns_values_and_logs"
   test_returns_values_and_logs
 
 @test
-def test_errors_come_back_as_messages -> ()
+pub def test_errors_come_back_as_messages -> ()
   cfg = RouterConfig { url: "http://127.0.0.1:9", user: "admin", password: "pw" }
   o = run_blocking "throw new Error('nope')" cfg TIME_LIMIT
   assert (not o.ok)
@@ -575,7 +575,7 @@ test "errors_come_back_as_messages"
   test_errors_come_back_as_messages
 
 @test
-def test_default_scripts_compile -> ()
+pub def test_default_scripts_compile -> ()
   cfg = RouterConfig { url: "http://127.0.0.1:9", user: "admin", password: "pw" }
   for code in [DEFAULT_ON, DEFAULT_OFF, DEFAULT_STATUS]
     o = run_blocking code cfg 2000

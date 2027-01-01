@@ -11,14 +11,14 @@ import net
 import path
 import pinning
 import string
-from path import Path
-from screentime_common import AccountsReply
-from screentime_common import AccountsReport
-from screentime_common import Policy
-from screentime_common import TimeRequest
-from screentime_common import UsageReport
+pub from path import Path
+pub from screentime_common import AccountsReply
+pub from screentime_common import AccountsReport
+pub from screentime_common import Policy
+pub from screentime_common import TimeRequest
+pub from screentime_common import UsageReport
 
-def _open_libssl -> i64
+pub def _open_libssl -> i64
   unsafe
     mut h = ffi.dlopen ""
     if h != 0 and (ffi.dlsym h "SSL_CTX_set_cert_verify_callback") != 0
@@ -31,7 +31,7 @@ def _open_libssl -> i64
       return h
     ffi.dlopen "libssl.so"
 
-def _open_libcrypto -> i64
+pub def _open_libcrypto -> i64
   unsafe
     mut h = ffi.dlopen ""
     if h != 0 and (ffi.dlsym h "X509_STORE_CTX_get0_cert") != 0
@@ -44,7 +44,7 @@ def _open_libcrypto -> i64
       return h
     ffi.dlopen "libcrypto.so"
 
-def _open_libcurl -> i64
+pub def _open_libcurl -> i64
   unsafe
     mut h = ffi.dlopen ""
     if h != 0 and (ffi.dlsym h "curl_easy_init") != 0
@@ -54,20 +54,20 @@ def _open_libcurl -> i64
       return h
     ffi.dlopen "libcurl.so"
 
-def _open_libc -> i64
+pub def _open_libc -> i64
   unsafe
     mut h = ffi.dlopen ""
     if h != 0 and (ffi.dlsym h "open_memstream") != 0
       return h
     ffi.dlopen "libc.so.6"
 
-def _hex_lower_nibble n:i64 -> String
+pub def _hex_lower_nibble n:i64 -> String
   digits = "0123456789abcdef"
   str_from_byte (str_byte_at digits (n & 15))
 
 ## OpenSSL cert verify callback for SHA-256 pinning.
 ## `arg` points to a 288-byte buffer: [0..32) = expected 32-byte SHA-256 pin, [32..288) = mismatch error cstr.
-def _ssl_verify_cb store_ctx:i64 arg:i64 -> i64
+pub def _ssl_verify_cb store_ctx:i64 arg:i64 -> i64
   if store_ctx == 0 or arg == 0
     return 0
   hc = _open_libcrypto
@@ -124,7 +124,7 @@ def _ssl_verify_cb store_ctx:i64 arg:i64 -> i64
   ok
 
 ## libcurl `CURLOPT_SSL_CTX_FUNCTION` callback installing `_ssl_verify_cb`.
-def _ssl_ctx_cb _curl:i64 ssl_ctx:i64 userptr:i64 -> i64
+pub def _ssl_ctx_cb _curl:i64 ssl_ctx:i64 userptr:i64 -> i64
   hs = _open_libssl
   if hs != 0 and ssl_ctx != 0
     unsafe
@@ -133,7 +133,7 @@ def _ssl_ctx_cb _curl:i64 ssl_ctx:i64 userptr:i64 -> i64
         _ = ffi.call3 fn_set_cb ssl_ctx (ffi.fn_ptr _ssl_verify_cb) userptr
   0
 
-def _curl_pinned_request method:String url:String headers:Array[String] body:String pin_bytes:Array[u8] timeout_ms:i64 -> http.HttpResponse
+pub def _curl_pinned_request method:String url:String headers:Array[String] body:String pin_bytes:Array[u8] timeout_ms:i64 -> http.HttpResponse
   mut empty_b: Array[u8] = []
   mut empty_h: Array[http.HttpHeader] = []
   hc = _open_libcurl
@@ -284,15 +284,15 @@ def _curl_pinned_request method:String url:String headers:Array[String] body:Str
     error: out_err
 
 pub struct ServerApi
-  base: String
-  token: Option[String]
-  ca_path: String
-  pin_hex: String
+  pub base: String
+  pub token: Option[String]
+  pub ca_path: String
+  pub pin_hex: String
 
-struct HttpReply
-  status: i64
-  date_hdr: String
-  body: String
+pub struct HttpReply
+  pub status: i64
+  pub date_hdr: String
+  pub body: String
 
 impl ServerApi
   pub def new base:String token:Option[String] ca_file:Option[Path] fingerprint:Option[Array[u8]] -> Result[ServerApi, String]
@@ -306,7 +306,7 @@ impl ServerApi
         return Err "reading $ca_path: no such file"
     Ok (ServerApi { base, token, ca_path, pin_hex })
 
-  def _request self method:String path_suffix:String json_body:String -> Result[HttpReply, String]
+  pub def _request self method:String path_suffix:String json_body:String -> Result[HttpReply, String]
     url = "${self.base}$path_suffix"
     mut hdrs: Array[String] = []
     if let Some(t) = self.token
@@ -368,7 +368,7 @@ impl ServerApi
     Ok ()
 
 @test
-def test_server_api_http_request -> ()
+pub def test_server_api_http_request -> ()
   listener = (net.TcpListener.bind "127.0.0.1:0").unwrap
   addr = listener.local_addr.unwrap
   spawn fn ()

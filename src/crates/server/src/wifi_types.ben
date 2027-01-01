@@ -1,15 +1,15 @@
 ## Shared Wi-Fi controller synchronization state used by `AppState` and `wifi`.
 import sync
-from sync import Notify
+pub from sync import Notify
 
 ## What the server last did to the router, for the UI.
 @derive(Debug, Default, Json)
 pub struct RouterStatus
   ## What the server last set the Wi-Fi to; `None` until it has since starting.
-  on: Option[bool]
-  last_changed_at: Option[String]
-  last_error: Option[String]
-  last_error_at: Option[String]
+  pub on: Option[bool]
+  pub last_changed_at: Option[String]
+  pub last_error: Option[String]
+  pub last_error_at: Option[String]
 
 impl RouterStatus
   pub def default -> RouterStatus
@@ -22,11 +22,11 @@ impl RouterStatus
 
 @derive(Default)
 pub struct Wifi
-  settings: Mutex[()]
+  pub settings: Mutex[()]
   ## Held while a router script runs.
-  router_busy: Mutex[()]
-  router: Mutex[RouterStatus]
-  wake: Notify
+  pub router_busy: Mutex[()]
+  pub router: Mutex[RouterStatus]
+  pub wake: Notify
 
 impl Wifi
   pub def default -> Wifi

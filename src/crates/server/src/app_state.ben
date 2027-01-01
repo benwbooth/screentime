@@ -1,18 +1,18 @@
 ## Shared server application state extracted so sub-modules compile without cycles.
 import sqlx
 import sync
-from config import Config
-from notify import Notifier
-from sqlx import SqlitePool
-from wifi_types import Wifi
+pub from config import Config
+pub from notify import Notifier
+pub from sqlx import SqlitePool
+pub from wifi_types import Wifi
 
 pub struct AppState
-  db: SqlitePool
-  config: Config
-  notifier: Notifier
+  pub db: SqlitePool
+  pub config: Config
+  pub notifier: Notifier
   ## Recent failed admin logins, for throttling.
-  login_failures: Mutex[Array[i64]]
-  wifi: Wifi
+  pub login_failures: Mutex[Array[i64]]
+  pub wifi: Wifi
 
 impl AppState
   pub def new db:SqlitePool config:Config -> AppState

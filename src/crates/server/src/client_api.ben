@@ -7,25 +7,25 @@ import axum
 import db
 import wifi
 import push
-from app_state import AppState
-from auth import Client
-from app_error import AppError
-from app_error import AppResult
-from screentime_common import AccountsReply
-from screentime_common import AccountsReport
-from screentime_common import Policy
-from screentime_common import TimeRequest
-from screentime_common import UsageReport
-from axum import AxumPath
-from axum import Response
-from axum import State
-from axum import StatusCode
-from axum import get
-from axum import post
-from axum import Router
-from datetime import Local
+pub from app_state import AppState
+pub from auth import Client
+pub from app_error import AppError
+pub from app_error import AppResult
+pub from screentime_common import AccountsReply
+pub from screentime_common import AccountsReport
+pub from screentime_common import Policy
+pub from screentime_common import TimeRequest
+pub from screentime_common import UsageReport
+pub from axum import AxumPath
+pub from axum import Response
+pub from axum import State
+pub from axum import StatusCode
+pub from axum import get
+pub from axum import post
+pub from axum import Router
+pub from datetime import Local
 
-def _ben_utf8_chars s:String -> Array[String]
+pub def _ben_utf8_chars s:String -> Array[String]
   mut out: Array[String] = []
   n = s.length
   mut i: i64 = 0
@@ -44,7 +44,7 @@ def _ben_utf8_chars s:String -> Array[String]
     out.push s[i:end]
     i = end
   out
-def _ben_arr_take_str xs:Array[String] k:i64 -> Array[String]
+pub def _ben_arr_take_str xs:Array[String] k:i64 -> Array[String]
   mut out: Array[String] = []
   mut i: i64 = 0
   while i < xs.length and i < k
@@ -60,18 +60,18 @@ pub def valid_username name:String -> bool
   scrutinee = chars.next
   ((((scrutinee.is_some) and ((((scrutinee.unwrap) >= "a") and ((scrutinee.unwrap) <= "z")) or ((scrutinee.unwrap) == "_"))) and (name.length <= 32)) and (chars.all (fn (c:String) = ((c >= "a") and (c <= "z")) or ((c >= "0") and (c <= "9")) or (c == "_") or (c == "-")))) and (name != wifi.USER)
 
-def check_username name:String -> AppResult[()]
+pub def check_username name:String -> AppResult[()]
   if valid_username name
     Ok ()
   else
     Err (AppError.BadRequest "invalid username")
 
-def _json_response body:String -> Response
+pub def _json_response body:String -> Response
   mut resp = axum.response_text body StatusCode.OK.code
   resp.headers.insert "content-type" (axum.HeaderValue.from_static "application/json; charset=utf-8")
   resp
 
-def policy arg:State[AppState] client:Client arg_2:axum.AxumPath[String] -> AppResult[Response]
+pub def policy arg:State[AppState] client:Client arg_2:axum.AxumPath[String] -> AppResult[Response]
   mut s = arg.inner
   mut username = arg_2.inner
   (check_username username)?
@@ -81,7 +81,7 @@ def policy arg:State[AppState] client:Client arg_2:axum.AxumPath[String] -> AppR
   Ok (_json_response p.to_json)
 
 ## The computer has locked the kid's sessions for a quick lock (or found none to lock).
-def ack_quick_lock arg:State[AppState] client:Client arg_2:axum.AxumPath[(String, i64)] -> AppResult[StatusCode]
+pub def ack_quick_lock arg:State[AppState] client:Client arg_2:axum.AxumPath[(String, i64)] -> AppResult[StatusCode]
   mut s = arg.inner
   mut username = (arg_2.inner).0
   mut id = (arg_2.inner).1
@@ -92,7 +92,7 @@ def ack_quick_lock arg:State[AppState] client:Client arg_2:axum.AxumPath[(String
   log.info ("user=$username host=${client.hostname} id=$id " + "quick lock done")
   Ok StatusCode.NO_CONTENT
 
-def _parse_usage_json raw_body:String -> AppResult[UsageReport]
+pub def _parse_usage_json raw_body:String -> AppResult[UsageReport]
   parsed = match json.try_parse raw_body
     Ok(v) -> v
     Err(_) -> return Err (AppError.BadRequest "invalid usage json")
@@ -116,7 +116,7 @@ def _parse_usage_json raw_body:String -> AppResult[UsageReport]
     return Err (AppError.BadRequest "negative local_bonus_minutes")
   Ok (UsageReport { username: username, host: host, day: day, active_minutes: trunc_u32 active_i, local_bonus_minutes: trunc_u32 bonus_i })
 
-def usage arg:State[AppState] client:Client raw_body:String -> AppResult[StatusCode]
+pub def usage arg:State[AppState] client:Client raw_body:String -> AppResult[StatusCode]
   mut s = arg.inner
   mut report = (_parse_usage_json raw_body)?
   (check_username report.username)?
@@ -141,7 +141,7 @@ def usage arg:State[AppState] client:Client raw_body:String -> AppResult[StatusC
     spawn task
   Ok StatusCode.NO_CONTENT
 
-def request_time arg:State[AppState] client:Client arg_2:axum.Json[TimeRequest] -> AppResult[StatusCode]
+pub def request_time arg:State[AppState] client:Client arg_2:axum.Json[TimeRequest] -> AppResult[StatusCode]
   mut s = arg.inner
   mut req = arg_2.inner
   (check_username req.username)?
@@ -159,7 +159,7 @@ def request_time arg:State[AppState] client:Client arg_2:axum.Json[TimeRequest] 
   Ok StatusCode.CREATED
 
 ## The computer reports its local accounts; the reply says which are limited and as which kid.
-def accounts arg:State[AppState] client:Client arg_2:axum.Json[AccountsReport] -> AppResult[Response]
+pub def accounts arg:State[AppState] client:Client arg_2:axum.Json[AccountsReport] -> AppResult[Response]
   mut s = arg.inner
   mut report = arg_2.inner
   if report.accounts.length > 500
@@ -175,7 +175,7 @@ def accounts arg:State[AppState] client:Client arg_2:axum.Json[AccountsReport] -
   Ok (_json_response reply.to_json)
 
 @test
-def test_usernames -> ()
+pub def test_usernames -> ()
   assert (valid_username "kid")
   assert (valid_username "_svc-1")
   assert (not (valid_username ""))

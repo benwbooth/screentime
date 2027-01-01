@@ -2,11 +2,11 @@
 import json
 import path
 import datetime
-from datetime import Duration
-from datetime import NaiveDate
-from datetime import NaiveDateTime
-from datetime import NaiveTime
-from datetime import Weekday
+pub from datetime import Duration
+pub from datetime import NaiveDate
+pub from datetime import NaiveDateTime
+pub from datetime import NaiveTime
+pub from datetime import Weekday
 
 ## Bonus time choices offered in the UI and in phone notifications.
 @derive(Debug, Eq, Json, FromJson)
@@ -40,17 +40,17 @@ impl BonusIncrement
 ## window starts on; a window whose `end` is not after `start` runs past midnight.
 @derive(Debug, Eq, Json, FromJson)
 pub struct DowntimeWindow
-  days: Array[Weekday]
-  start: NaiveTime
+  pub days: Array[Weekday]
+  pub start: NaiveTime
   @serde(rename = "end")
-  r_end: NaiveTime
+  pub r_end: NaiveTime
 
 impl DowntimeWindow
-  def crosses_midnight self -> bool
+  pub def crosses_midnight self -> bool
     self.r_end <= self.start
 
   ## The end of the occurrence of this window that contains `now`, if any.
-  def active_until self now:NaiveDateTime -> Option[NaiveDateTime]
+  pub def active_until self now:NaiveDateTime -> Option[NaiveDateTime]
     today = now.date
     t = now.time
     if (self.days.contains today.weekday) and (t >= self.start)
@@ -69,31 +69,31 @@ impl DowntimeWindow
     None
 
   ## The next start of this window strictly after `now`, looking up to a week ahead.
-  def next_start self now:NaiveDateTime -> Option[NaiveDateTime]
+  pub def next_start self now:NaiveDateTime -> Option[NaiveDateTime]
     ((((0..=7).map (fn (d) = now.date + (datetime.Duration.days d))).filter (fn (day) = self.days.contains day.weekday)).map (fn (day) = day.and_time self.start)).find (fn (start) = (start.cmp now) > 0)
 
 
 ## Effective policy for one user, as served to clients for a given day.
 @derive(Debug, Eq, Json, FromJson)
 pub struct Policy
-  username: String
+  pub username: String
   ## The local day `bonus_minutes` applies to.
-  day: NaiveDate
+  pub day: NaiveDate
   ## `None` means no daily limit, only downtime.
-  daily_allowance_minutes: Option[u32]
-  bonus_minutes: u32
-  downtime: Array[DowntimeWindow]
+  pub daily_allowance_minutes: Option[u32]
+  pub bonus_minutes: u32
+  pub downtime: Array[DowntimeWindow]
   ## A parent has locked this kid out of this computer (or all of them) until they unlock it.
   @serde(default)
-  locked: bool
+  pub locked: bool
   ## Time taken away from the web UI beyond what the server's own numbers can absorb; it comes
   ## off time a parent approved at this computer.
   @serde(default)
-  taken_minutes: u32
+  pub taken_minutes: u32
   ## A parent pressed "Lock now": lock the kid's sessions once, acknowledge this id, and don't
   ## keep them locked. Sent only for a couple of minutes and until this computer acknowledges.
   @serde(default, skip_serializing_if = "Option::is_none")
-  quick_lock: Option[i64]
+  pub quick_lock: Option[i64]
 
 @derive(Debug, Eq, Json, FromJson)
 @serde(tag = "kind", rename_all = "snake_case")
@@ -189,10 +189,10 @@ pub const WARNING_THRESHOLDS: Array[u32] = [10, 5, 1]
 ## A request for more time, raised from the greeter or the in-session applet.
 @derive(Debug, Eq, Json, FromJson)
 pub struct TimeRequest
-  username: String
-  host: String
-  requested_minutes: Option[u32]
-  reason: Option[String]
+  pub username: String
+  pub host: String
+  pub requested_minutes: Option[u32]
+  pub reason: Option[String]
 
 @derive(Debug, Eq, Json, FromJson)
 @serde(tag = "status", rename_all = "snake_case")
@@ -204,41 +204,41 @@ pub enum RequestStatus
 ## A local account on a computer, as the client reports it.
 @derive(Debug, Eq, Json, FromJson)
 pub struct LocalAccount
-  name: String
+  pub name: String
   ## Administrators can't be limited and are never offered for it.
-  admin: bool
+  pub admin: bool
   ## The kid this account was set up for locally (install settings), used only the first time
   ## the server sees the account, so existing setups carry over.
   @serde(default)
-  configured_kid: Option[String]
+  pub configured_kid: Option[String]
 
 @derive(Debug, Eq, Json, FromJson)
 pub struct AccountsReport
-  accounts: Array[LocalAccount]
+  pub accounts: Array[LocalAccount]
 
 ## One limited account on a computer and the kid (server username) whose time it uses.
 @derive(Debug, Eq, Json, FromJson)
 pub struct AccountMapping
-  account: String
-  kid: String
+  pub account: String
+  pub kid: String
 
 @derive(Debug, Eq, Json, FromJson)
 pub struct AccountsReply
-  limited: Array[AccountMapping]
+  pub limited: Array[AccountMapping]
   ## Argon2 hash of the parent PIN set in the web UI, accepted by "My parent is here".
   @serde(default)
-  parent_pin_hash: Option[String]
+  pub parent_pin_hash: Option[String]
 
 ## Usage report a client sends to the server.
 @derive(Debug, Eq, Json, FromJson)
 pub struct UsageReport
-  username: String
-  host: String
-  day: NaiveDate
-  active_minutes: u32
+  pub username: String
+  pub host: String
+  pub day: NaiveDate
+  pub active_minutes: u32
   ## Minutes a parent granted on this machine today with "My parent is here".
   @serde(default)
-  local_bonus_minutes: u32
+  pub local_bonus_minutes: u32
 
 ## Path of the local socket the client daemon listens on for PAM and greeter queries.
 pub const CLIENT_SOCKET: String = "/run/screentime/client.sock"
@@ -263,9 +263,9 @@ pub enum SocketRequest
 
 @derive(Debug, Eq, Json, FromJson)
 pub struct UserStatus
-  username: String
-  decision: Decision
-  used_minutes: u32
+  pub username: String
+  pub decision: Decision
+  pub used_minutes: u32
 
 ## One JSON line sent back by the client daemon.
 @derive(Debug, Eq, Json, FromJson)
@@ -281,24 +281,24 @@ pub enum SocketResponse
   Admins(admins: Array[String], last: Option[String])
   Error(message: String)
 
-def at date:String time:String -> NaiveDateTime
+pub def at date:String time:String -> NaiveDateTime
   (datetime.NaiveDateTime.parse_from_str "$date $time" "%Y-%m-%d %H:%M").unwrap
 
-def t s:String -> NaiveTime
+pub def t s:String -> NaiveTime
   (datetime.NaiveTime.parse_from_str s "%H:%M").unwrap
 
-def policy -> Policy
+pub def policy -> Policy
   Policy { username: "kid", day: (datetime.NaiveDate.from_ymd_opt 2026 11 2).unwrap, daily_allowance_minutes: Some 120, bonus_minutes: 30, taken_minutes: 0, quick_lock: None, downtime: [DowntimeWindow { days: [Weekday.Sun, Weekday.Mon, Weekday.Tue, Weekday.Wed, Weekday.Thu], start: t "21:00", r_end: t "07:00" }], locked: false }
 
 @test
-def test_no_policy_fails_closed -> ()
+pub def test_no_policy_fails_closed -> ()
   assert_eq (evaluate None (at "2026-11-02" "12:00") 0) (Decision.Denied DenyReason.NoPolicy)
 
 test "no_policy_fails_closed"
   test_no_policy_fails_closed
 
 @test
-def test_allowance_plus_bonus -> ()
+pub def test_allowance_plus_bonus -> ()
   p = policy
   assert_eq (evaluate (Some p) (at "2026-11-02" "12:00") 100) (Decision.Allowed (Some 50))
   assert_eq (evaluate (Some p) (at "2026-11-02" "12:00") 150) (Decision.Denied DenyReason.OutOfTime)
@@ -307,7 +307,7 @@ test "allowance_plus_bonus"
   test_allowance_plus_bonus
 
 @test
-def test_bonus_expires_with_the_day -> ()
+pub def test_bonus_expires_with_the_day -> ()
   p = policy
   assert_eq (evaluate (Some p) (at "2026-11-03" "12:00") 100) (Decision.Allowed (Some 20))
 
@@ -315,7 +315,7 @@ test "bonus_expires_with_the_day"
   test_bonus_expires_with_the_day
 
 @test
-def test_downtime_crossing_midnight -> ()
+pub def test_downtime_crossing_midnight -> ()
   p = policy
   assert_eq (evaluate (Some p) (at "2026-11-02" "22:00") 0) (Decision.Denied (DenyReason.Downtime (at "2026-11-03" "07:00")))
   assert (evaluate (Some p) (at "2026-11-03" "06:00") 0 is Decision.Denied(_))
@@ -325,7 +325,7 @@ test "downtime_crossing_midnight"
   test_downtime_crossing_midnight
 
 @test
-def test_remaining_capped_by_next_downtime -> ()
+pub def test_remaining_capped_by_next_downtime -> ()
   p = policy
   assert_eq (evaluate (Some p) (at "2026-11-02" "20:45") 0) (Decision.Allowed (Some 15))
 
@@ -333,7 +333,7 @@ test "remaining_capped_by_next_downtime"
   test_remaining_capped_by_next_downtime
 
 @test
-def test_unlimited_without_downtime -> ()
+pub def test_unlimited_without_downtime -> ()
   mut p = policy
   p.daily_allowance_minutes = None
   p.downtime.clear
@@ -343,7 +343,7 @@ test "unlimited_without_downtime"
   test_unlimited_without_downtime
 
 @test
-def test_same_day_window -> ()
+pub def test_same_day_window -> ()
   mut p = policy
   p.downtime = [DowntimeWindow { days: [Weekday.Mon], start: t "15:00", r_end: t "17:00" }]
   assert (evaluate (Some p) (at "2026-11-02" "16:00") 0 is Decision.Denied(_))
@@ -353,7 +353,7 @@ test "same_day_window"
   test_same_day_window
 
 @test
-def test_parent_override_beats_downtime_and_extends_remaining -> ()
+pub def test_parent_override_beats_downtime_and_extends_remaining -> ()
   p = policy
   now = at "2026-11-02" "22:00"
   denied = evaluate (Some p) now 0
@@ -366,7 +366,7 @@ test "parent_override_beats_downtime_and_extends_remaining"
   test_parent_override_beats_downtime_and_extends_remaining
 
 @test
-def test_time_approved_at_the_computer_runs_out_like_any_other -> ()
+pub def test_time_approved_at_the_computer_runs_out_like_any_other -> ()
   mut p = policy
   p.daily_allowance_minutes = Some 0
   p.bonus_minutes = 0
@@ -379,7 +379,7 @@ test "time_approved_at_the_computer_runs_out_like_any_other"
   test_time_approved_at_the_computer_runs_out_like_any_other
 
 @test
-def test_a_lock_beats_everything_even_time_approved_at_the_computer -> ()
+pub def test_a_lock_beats_everything_even_time_approved_at_the_computer -> ()
   mut p = policy
   p.locked = true
   now = at "2026-11-02" "12:00"
@@ -393,7 +393,7 @@ test "a_lock_beats_everything_even_time_approved_at_the_computer"
   test_a_lock_beats_everything_even_time_approved_at_the_computer
 
 @test
-def test_protocol_round_trip -> ()
+pub def test_protocol_round_trip -> ()
   line = (Ok ((SocketRequest.CheckLogin "kid").to_json)).unwrap
   assert_eq line "{\"op\":\"check_login\",\"username\":\"kid\"}"
   resp = SocketResponse.Decision (Decision.Denied DenyReason.OutOfTime) 120

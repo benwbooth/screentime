@@ -4,28 +4,28 @@ import sqlite
 import log
 import sqlx
 import screentime_common
-from tokens import hash_token
-from tokens import new_token
-from sqlx import SqliteConnectOptions
-from sqlx import SqliteJournalMode
-from sqlx import SqlitePoolOptions
-from screentime_common import DowntimeWindow
-from screentime_common import Policy
-from screentime_common import UsageReport
-from datetime import NaiveDate
-from datetime import Utc
-from datetime import Weekday
-from sqlx import SqlitePool
+pub from tokens import hash_token
+pub from tokens import new_token
+pub from sqlx import SqliteConnectOptions
+pub from sqlx import SqliteJournalMode
+pub from sqlx import SqlitePoolOptions
+pub from screentime_common import DowntimeWindow
+pub from screentime_common import Policy
+pub from screentime_common import UsageReport
+pub from datetime import NaiveDate
+pub from datetime import Utc
+pub from datetime import Weekday
+pub from sqlx import SqlitePool
 
 pub type Allowances = Array[Option[u32]]
-def days_to_mask days:Array[Weekday] -> i64
+pub def days_to_mask days:Array[Weekday] -> i64
   mut acc = 0
   for d in days
     mut m = acc
     acc = m | (1 << d.num_days_from_monday)
   acc
 
-def _weekday_from_idx i:i64 -> Option[Weekday]
+pub def _weekday_from_idx i:i64 -> Option[Weekday]
   if i == 0
     return Some Weekday.Mon
   if i == 1
@@ -42,10 +42,10 @@ def _weekday_from_idx i:i64 -> Option[Weekday]
     return Some Weekday.Sun
   None
 
-def mask_to_days mask:i64 -> Array[Weekday]
+pub def mask_to_days mask:i64 -> Array[Weekday]
   ((0..7).filter (fn (i) = (mask & (1 << i)) != 0)).filter_map _weekday_from_idx
 
-def now -> String
+pub def now -> String
   datetime.Utc.now.to_rfc3339
 
 pub def user_id db:SqlitePool username:String -> Result[Option[i64], String]
@@ -116,9 +116,9 @@ pub def add_bonus db:SqlitePool user:i64 day:NaiveDate minutes:i64 source:String
 
 @derive(Debug, Json, Eq)
 pub struct HostUsage
-  host: String
-  active_minutes: u32
-  local_bonus_minutes: u32
+  pub host: String
+  pub active_minutes: u32
+  pub local_bonus_minutes: u32
 
 pub def usage db:SqlitePool user:i64 day:NaiveDate -> Result[Array[HostUsage], String]
   rows: Array[(String, i64, i64)] = ((((sqlx.query_as "SELECT host, active_minutes, local_bonus_minutes FROM usage WHERE user_id = ? AND day = ? ORDER BY host").bind user).bind day.to_string).fetch_all_as db (fn (_row:sqlite.Row) = Ok (_row.get_text 0, _row.get_int 1, _row.get_int 2)))?
@@ -148,23 +148,23 @@ pub def record_usage db:SqlitePool user:i64 host:String report:UsageReport -> Re
   Ok ()
 
 ## A pause longer than this between minutes of use starts a new session.
-const SESSION_GAP_MINUTES: i64 = 3
+pub const SESSION_GAP_MINUTES: i64 = 3
 ## One day of a kid's use across all computers: the total and how it spread over the hours.
 @derive(Debug, Json)
 pub struct DayHistory
-  day: NaiveDate
-  minutes: u32
+  pub day: NaiveDate
+  pub minutes: u32
   ## Minutes in each hour, midnight first; all zero for days before hours were recorded.
-  hours: Array[u32]
+  pub hours: Array[u32]
   ## Stretches of continuous use, earliest first; empty for days before they were recorded.
-  sessions: Array[PlaySession]
+  pub sessions: Array[PlaySession]
 
 @derive(Debug, Json)
 pub struct PlaySession
-  host: String
-  started_at: String
-  ended_at: String
-  minutes: i64
+  pub host: String
+  pub started_at: String
+  pub ended_at: String
+  pub minutes: i64
 
 impl PlaySession
   pub def from_row r:sqlite.Row -> Result[PlaySession, String]
@@ -266,21 +266,21 @@ pub def ack_quick_lock db:SqlitePool user:i64 host:String id:i64 -> Result[(), S
 
 @derive(Debug, Json, Eq)
 pub struct RequestRow
-  id: i64
-  username: String
-  host: String
-  requested_minutes: Option[i64]
-  reason: Option[String]
-  status: String
-  granted_minutes: Option[i64]
-  created_at: String
-  resolved_at: Option[String]
+  pub id: i64
+  pub username: String
+  pub host: String
+  pub requested_minutes: Option[i64]
+  pub reason: Option[String]
+  pub status: String
+  pub granted_minutes: Option[i64]
+  pub created_at: String
+  pub resolved_at: Option[String]
 
 impl RequestRow
   pub def from_row r:sqlite.Row -> Result[RequestRow, String]
     Ok (RequestRow { id: r.get_int_by "id", username: r.get_text_by "username", host: r.get_text_by "host", requested_minutes: r.get_opt_int_by "requested_minutes", reason: r.get_opt_text_by "reason", status: r.get_text_by "status", granted_minutes: r.get_opt_int_by "granted_minutes", created_at: r.get_text_by "created_at", resolved_at: r.get_opt_text_by "resolved_at" })
 
-const REQUEST_COLUMNS: String = "r.id, u.username, r.host, r.requested_minutes, r.reason, r.status,\n    r.granted_minutes, r.created_at, r.resolved_at\n    FROM time_requests r JOIN users u ON u.id = r.user_id"
+pub const REQUEST_COLUMNS: String = "r.id, u.username, r.host, r.requested_minutes, r.reason, r.status,\n    r.granted_minutes, r.created_at, r.resolved_at\n    FROM time_requests r JOIN users u ON u.id = r.user_id"
 ## Store a new pending request and return it with the token for its notification links.
 pub def create_request db:SqlitePool user:i64 host:String minutes:Option[u32] reason:Option[String] -> Result[(RequestRow, String), String]
   token = new_token
@@ -322,12 +322,12 @@ pub def add_client db:SqlitePool hostname:String -> Result[String, String]
 
 @derive(Debug, Json, Eq)
 pub struct AccountRow
-  name: String
-  admin: bool
+  pub name: String
+  pub admin: bool
   ## The kid's username, or None for not limited.
-  kid: Option[String]
+  pub kid: Option[String]
   ## Reported but never assigned by a parent.
-  new: bool
+  pub new: bool
 
 impl AccountRow
   pub def from_row r:sqlite.Row -> Result[AccountRow, String]
@@ -335,9 +335,9 @@ impl AccountRow
 
 @derive(Debug, Json, Eq)
 pub struct ClientRow
-  hostname: String
-  last_seen: Option[String]
-  accounts: Array[AccountRow]
+  pub hostname: String
+  pub last_seen: Option[String]
+  pub accounts: Array[AccountRow]
 
 pub def list_clients db:SqlitePool -> Result[Array[ClientRow], String]
   rows: Array[(i64, String, Option[String])] = ((sqlx.query_as "SELECT id, hostname, last_seen FROM clients ORDER BY hostname").fetch_all_as db (fn (_row:sqlite.Row) = Ok (_row.get_int 0, _row.get_text 1, _row.get_opt_text 2)))?
@@ -396,7 +396,7 @@ pub def create_session db:SqlitePool idle:TimeDelta -> Result[String, String]
   (((sqlx.query "DELETE FROM sessions WHERE expires_at <= ?").bind created.to_rfc3339).execute db)?
   Ok token
 
-const ADMIN_HASH_SETTING: String = "admin_password_hash"
+pub const ADMIN_HASH_SETTING: String = "admin_password_hash"
 ## The admin password hash set from the web UI, if it has been changed there.
 pub def admin_password_hash db:SqlitePool -> Result[Option[String], String]
   Ok ((((sqlx.query_scalar "SELECT value FROM settings WHERE key = ?").bind ADMIN_HASH_SETTING).fetch_optional_as db (fn (_row:sqlite.Row) = Ok (_row.get_opt_text 0)))?)
@@ -414,7 +414,7 @@ pub def delete_session db:SqlitePool token:String -> Result[(), String]
   Ok ()
 
 @test
-def test_weekday_mask_round_trip -> ()
+pub def test_weekday_mask_round_trip -> ()
   days = [Weekday.Mon, Weekday.Wed, Weekday.Sun]
   assert_eq (days_to_mask days) 0b1000101
   assert_eq (mask_to_days (days_to_mask days)) days
@@ -426,10 +426,10 @@ test "weekday_mask_round_trip"
 ## reads first and then writes can't wait for another writer: SQLite fails it at once with
 ## "database is locked" instead of using the busy timeout, which is what several clients
 ## reporting usage at the same moment ran into.
-def write_tx db:SqlitePool -> Result[Transaction[Sqlite], String]
+pub def write_tx db:SqlitePool -> Result[Transaction[Sqlite], String]
   db.begin_with "BEGIN IMMEDIATE"
 
-def _embedded_migrations -> Array[(i64, String, String)]
+pub def _embedded_migrations -> Array[(i64, String, String)]
   [
     (1, "0001_init.sql", @embed_str("../migrations/0001_init.sql")),
     (2, "0002_web_push.sql", @embed_str("../migrations/0002_web_push.sql")),

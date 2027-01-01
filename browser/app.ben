@@ -1,20 +1,20 @@
-def message msg:i32 -> ()
+pub def message msg:i32 -> ()
   text (el "status") msg
   hide (el "status") (not yes msg)
 
-def ask path:String tag:String -> ()
+pub def ask path:String tag:String -> ()
   fetch_json "GET" (lit path) 0 tag (load "view")
 
-def post path:i32 body:i32 tag:String -> ()
+pub def post path:i32 body:i32 tag:String -> ()
   fetch_json "POST" path body tag (load "view")
 
-def put path:i32 body:i32 -> ()
+pub def put path:i32 body:i32 -> ()
   fetch_json "PUT" path body "saved" (load "view")
 
-def idle_timer -> ()
+pub def idle_timer -> ()
   later "idle" 300000 "idle" 0
 
-def login -> ()
+pub def login -> ()
   save "view" obj
   save "overview" 0
   save "wifi" 0
@@ -32,12 +32,12 @@ def login -> ()
   message 0
   set_field (el "submit") "disabled" (flag false)
 
-def sidebar hidden:bool -> ()
+pub def sidebar hidden:bool -> ()
   toggle (g document_ref "documentElement") "sidebar-hidden" hidden
   attr (el "menu") "aria-expanded" (if hidden then lit "false" else lit "true")
   local_set (lit "screentime.sidebarHidden") (if hidden then lit "1" else lit "0")
 
-def resize n:f64 -> ()
+pub def resize n:f64 -> ()
   if n >= 180.0 and n <= 420.0
     attr (g document_ref "documentElement") "style" (cat (cat (lit "--sidebar-w:") (fixed n 0)) (lit "px"))
     local_set (lit "screentime.sidebarWidth") (fixed n 0)
@@ -65,10 +65,10 @@ pub def start -> ()
   save "days" (intref 7)
   ask "/api/overview" "overview"
 
-def page id:String -> bool
+pub def page id:String -> bool
   eq (load "page") id
 
-def route -> ()
+pub def route -> ()
   if not yes (load "overview")
     return ()
   save "view" obj

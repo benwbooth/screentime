@@ -5,19 +5,19 @@ import log
 import net
 import screentime_client.parent as parent
 import screentime_common
-from screentime_client.agent import Agent
-from screentime_client.agent import Platform
-from screentime_client.agent import Session
-from screentime_client.config import Config
-from screentime_client.logind import Logind
-from net import UnixListener
-from net import IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UnixStream, UnixListener, TcpStream, TcpListener
+pub from screentime_client.agent import Agent
+pub from screentime_client.agent import Platform
+pub from screentime_client.agent import Session
+pub from screentime_client.config import Config
+pub from screentime_client.logind import Logind
+pub from net import UnixListener
+pub from net import IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UnixStream, UnixListener, TcpStream, TcpListener
 
 ## The Linux daemon: logind for sessions, PAM for "My parent is here", a Unix socket for
 ## the PAM module, greeter and CLI.
-struct Linux
-  logind: Logind
-  admin_group: String
+pub struct Linux
+  pub logind: Logind
+  pub admin_group: String
 
 impl Platform for Linux
   def sessions self -> Result[Array[Session], String]
@@ -34,7 +34,7 @@ impl Platform for Linux
   def admins self -> Array[String]
     (parent.group_members self.admin_group).filter (fn (u) = u != "root")
 
-def bind_socket path:Path -> Result[UnixListener, String]
+pub def bind_socket path:Path -> Result[UnixListener, String]
   if let Some(dir) = Some (path.parent)
     (fs.mkdir_p dir)?
   fs.remove_file path

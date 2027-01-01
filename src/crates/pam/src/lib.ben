@@ -4,35 +4,35 @@ import json
 import fs
 import libc
 import net
-from screentime_common import CLIENT_SOCKET
-from screentime_common import Decision
-from screentime_common import SocketRequest
-from screentime_common import SocketResponse
-from net import UnixStream
-from screentime_common import DenyReason
-from net import UnixListener
-from net import IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UnixStream, UnixListener, TcpStream, TcpListener
+pub from screentime_common import CLIENT_SOCKET
+pub from screentime_common import Decision
+pub from screentime_common import SocketRequest
+pub from screentime_common import SocketResponse
+pub from net import UnixStream
+pub from screentime_common import DenyReason
+pub from net import UnixListener
+pub from net import IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UnixStream, UnixListener, TcpStream, TcpListener
 
-const PAM_SUCCESS: i64 = 0
-const PAM_PERM_DENIED: i64 = 6
-const PAM_IGNORE: i64 = 25
-const PAM_CONV: i64 = 5
-const PAM_ERROR_MSG: i64 = 3
-const DAEMON_TIMEOUT: i64 = 3 * 1000
+pub const PAM_SUCCESS: i64 = 0
+pub const PAM_PERM_DENIED: i64 = 6
+pub const PAM_IGNORE: i64 = 25
+pub const PAM_CONV: i64 = 5
+pub const PAM_ERROR_MSG: i64 = 3
+pub const DAEMON_TIMEOUT: i64 = 3 * 1000
 @repr(C)
-struct PamMessage
-  msg_style: i64
-  msg: i64
-
-@repr(C)
-struct PamResponse
-  resp: i64
-  resp_retcode: i64
+pub struct PamMessage
+  pub msg_style: i64
+  pub msg: i64
 
 @repr(C)
-struct PamConv
-  conv: Option[fn (i64, Ptr[PamMessage], Ptr[PamResponse], i64) -> i64]
-  appdata_ptr: i64
+pub struct PamResponse
+  pub resp: i64
+  pub resp_retcode: i64
+
+@repr(C)
+pub struct PamConv
+  pub conv: Option[fn (i64, Ptr[PamMessage], Ptr[PamResponse], i64) -> i64]
+  pub appdata_ptr: i64
 
 @link("pam")
 extern "C"
@@ -41,8 +41,8 @@ extern "C"
 
 @derive(Debug, Eq)
 pub struct Args
-  users: Array[String]
-  socket: String
+  pub users: Array[String]
+  pub socket: String
 
 pub def parse_args args:Array[String] -> Args
   mut parsed = Args { users: [], socket: CLIENT_SOCKET }
@@ -74,7 +74,7 @@ pub def check args:Args user:String -> Verdict
     Ok(mut other) -> Verdict.Deny "Screen time service gave an unexpected answer: $other"
     Err(e) -> Verdict.Deny "Screen time service is not available ($e)."
 
-def ask_daemon socket:String user:String -> Result[SocketResponse, String]
+pub def ask_daemon socket:String user:String -> Result[SocketResponse, String]
   mut stream = (UnixStream.connect socket)?
   (stream.set_read_timeout (Some DAEMON_TIMEOUT))?
   (stream.set_write_timeout (Some DAEMON_TIMEOUT))?
@@ -84,7 +84,7 @@ def ask_daemon socket:String user:String -> Result[SocketResponse, String]
   (stream.read_line reply)?
   Ok ((json.try_parse reply)?)
 
-def c_args argc:i64 argv:i64 -> Array[String]
+pub def c_args argc:i64 argv:i64 -> Array[String]
   if argv == 0 or argc <= 0
     return []
   mut out: Array[String] = []
@@ -98,7 +98,7 @@ def c_args argc:i64 argv:i64 -> Array[String]
   out
 
 ## Show `text` to the user through the application's conversation function, if it has one.
-def show_error pamh:i64 text:String -> ()
+pub def show_error pamh:i64 text:String -> ()
   if pamh == 0
     return ()
   unsafe
@@ -142,7 +142,7 @@ def show_error pamh:i64 text:String -> ()
       ffi.free cp
   ()
 
-def acct_mgmt pamh:i64 argc:i64 argv:i64 -> i64
+pub def acct_mgmt pamh:i64 argc:i64 argv:i64 -> i64
   args = parse_args (c_args argc argv)
   mut rc_user: i64 = PAM_PERM_DENIED
   mut user_ptr: i64 = 0
@@ -172,7 +172,7 @@ def acct_mgmt pamh:i64 argc:i64 argv:i64 -> i64
 pub def pam_sm_acct_mgmt pamh:i64 _flags:i64 argc:i64 argv:i64 -> i64
   acct_mgmt pamh argc argv
 
-def fake_daemon reply:String -> (fs.TempDir, String)
+pub def fake_daemon reply:String -> (fs.TempDir, String)
   dir = fs.TempDir.new.unwrap
   path = dir.path.join "s.sock"
   listener = (UnixListener.bind path).unwrap
@@ -186,11 +186,11 @@ def fake_daemon reply:String -> (fs.TempDir, String)
   spawn task
   (dir, path)
 
-def args socket:String -> Args
+pub def args socket:String -> Args
   parse_args ["users=kid,kid2", "socket=$socket"[:]]
 
 @test
-def test_parses_args -> ()
+pub def test_parses_args -> ()
   assert_eq (parse_args ["users=a,b", "socket=/x"]) (Args { users: ["a", "b"], socket: "/x" })
   assert_eq (parse_args []).socket CLIENT_SOCKET
 
@@ -198,7 +198,7 @@ test "parses_args"
   test_parses_args
 
 @test
-def test_unmanaged_user_never_touches_daemon -> ()
+pub def test_unmanaged_user_never_touches_daemon -> ()
   assert_eq (check (args "/nonexistent") "dad") Verdict.Ignore
   assert_eq (check (args "/nonexistent") "root") Verdict.Ignore
 
@@ -206,14 +206,14 @@ test "unmanaged_user_never_touches_daemon"
   test_unmanaged_user_never_touches_daemon
 
 @test
-def test_missing_daemon_denies_managed_user -> ()
+pub def test_missing_daemon_denies_managed_user -> ()
   assert (check (args "/nonexistent") "kid" is Verdict.Deny(_))
 
 test "missing_daemon_denies_managed_user"
   test_missing_daemon_denies_managed_user
 
 @test
-def test_follows_daemon_decision -> ()
+pub def test_follows_daemon_decision -> ()
   (_d, s) = fake_daemon "{\"reply\":\"decision\",\"decision\":{\"decision\":\"allowed\",\"remaining_minutes\":30},\"used_minutes\":5}\n"
   assert_eq (check (args s) "kid") Verdict.Allow
   mut (_d, s) = fake_daemon "{\"reply\":\"decision\",\"decision\":{\"decision\":\"denied\",\"reason\":{\"kind\":\"out_of_time\"}},\"used_minutes\":120}\n"
@@ -223,7 +223,7 @@ test "follows_daemon_decision"
   test_follows_daemon_decision
 
 @test
-def test_garbage_or_unmanaged_reply_denies -> ()
+pub def test_garbage_or_unmanaged_reply_denies -> ()
   (_d, s) = fake_daemon "not json\n"
   assert (check (args s) "kid" is Verdict.Deny(_))
   mut (_d, s) = fake_daemon "{\"reply\":\"unmanaged\"}\n"

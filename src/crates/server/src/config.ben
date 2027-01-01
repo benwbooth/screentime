@@ -3,7 +3,7 @@ import fs
 import env
 import path
 
-def _ben_trim_end_matches s:String pat:String -> String
+pub def _ben_trim_end_matches s:String pat:String -> String
   if pat.is_empty
     return s
   mut cur = s
@@ -12,25 +12,25 @@ def _ben_trim_end_matches s:String pat:String -> String
   cur
 @derive(Debug, Default)
 pub struct Config
-  listen: String
-  db_url: String
+  pub listen: String
+  pub db_url: String
   ## TLS certificate and key in PEM. Without them the server speaks plain HTTP,
   ## which is only meant for running behind a TLS-terminating reverse proxy.
-  tls: Option[(Path, Path)]
+  pub tls: Option[(Path, Path)]
   ## Argon2 PHC string for the admin password.
-  admin_password_hash: Option[String]
+  pub admin_password_hash: Option[String]
   ## Where links in notifications point, e.g. `https://screentime.example:8443`.
-  public_url: String
+  pub public_url: String
   ## Full ntfy topic URL, e.g. `https://ntfy.sh/some-long-random-topic`.
-  ntfy_url: Option[String]
-  ntfy_token: Option[String]
+  pub ntfy_url: Option[String]
+  pub ntfy_token: Option[String]
   ## Topic the notification buttons answer on. Defaults to the ntfy topic plus `-answers`.
-  ntfy_reply_url: Option[String]
-  vapid_subject: Option[String]
+  pub ntfy_reply_url: Option[String]
+  pub vapid_subject: Option[String]
   ## The built web UI. Defaults to `../share/screentime/web` next to the executable.
-  web_dir: Option[Path]
+  pub web_dir: Option[Path]
   ## Daily minutes for a user the server hasn't seen before.
-  default_allowance_minutes: u32
+  pub default_allowance_minutes: u32
 
 impl Config
   pub def default -> Config

@@ -1,8 +1,8 @@
 ## Auto-ported from error.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
 import log
 import axum
-from axum import StatusCode
-from axum import Response
+pub from axum import StatusCode
+pub from axum import Response
 
 @derive(Debug)
 pub enum AppError

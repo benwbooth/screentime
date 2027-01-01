@@ -8,11 +8,11 @@ import sqlx
 import db
 import notify
 import reqwest
-from app_state import AppState
-from notify import parse_reply
-from reqwest import Client
+pub from app_state import AppState
+pub from notify import parse_reply
+pub from reqwest import Client
 
-const REPLY_SINCE: String = "ntfy_reply_since"
+pub const REPLY_SINCE: String = "ntfy_reply_since"
 
 ## Follow the ntfy reply topic and apply grants from notification buttons. Runs forever.
 pub def follow_replies state:AppState -> ()
@@ -31,7 +31,7 @@ pub def follow_replies state:AppState -> ()
       _ -> ()
     sync.sleep_ms backoff
 
-def follow_once state:AppState http:Client reply_url:String -> Result[(), String]
+pub def follow_once state:AppState http:Client reply_url:String -> Result[(), String]
   since: String = ((((sqlx.query_scalar "SELECT value FROM settings WHERE key = ?").bind REPLY_SINCE).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_opt_text 0)))?) ?? "10m"
   mut req = (http.get "$reply_url/json").query [("since", since)]
   if let Some(t) = state.notifier.token
@@ -46,13 +46,13 @@ def follow_once state:AppState http:Client reply_url:String -> Result[(), String
   Ok ()
 
 @derive(FromJson)
-struct NtfyEvent
-  id: String
-  event: String
+pub struct NtfyEvent
+  pub id: String
+  pub event: String
   @serde(default)
-  message: String
+  pub message: String
 
-def handle_reply_line state:AppState line:Array[u8] -> Result[(), String]
+pub def handle_reply_line state:AppState line:Array[u8] -> Result[(), String]
   let Ok(mut ev) = (json.try_parse line).map (fn (_jv:json.Json) -> NtfyEvent = _jv) else
     return Ok ()
   if ev.event != "message"

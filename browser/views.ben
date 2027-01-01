@@ -1,19 +1,19 @@
-def line a:i32 b:i32 -> i32
+pub def line a:i32 b:i32 -> i32
   if not yes a
     return b
   if not yes b
     return a
   cat (cat a (lit " · ")) b
 
-def mins m:i32 -> i32
+pub def mins m:i32 -> i32
   cat m (lit " min")
 
-def card parent:i32 title:i32 -> i32
+pub def card parent:i32 title:i32 -> i32
   box = create parent "section" "card"
   _ = label box "h2" "" title
   box
 
-def input box:i32 title:i32 kind:String v:i32 -> i32
+pub def input box:i32 title:i32 kind:String v:i32 -> i32
   ctl = create (label box "label" "" title) "input" ""
   attr ctl "type" (lit kind)
   if eq (g ctl "type") "checkbox"
@@ -22,7 +22,7 @@ def input box:i32 title:i32 kind:String v:i32 -> i32
     set_field ctl "value" v
   ctl
 
-def single parent:i32 caption:i32 prompt:String kind:String tag:String data:i32 -> i32
+pub def single parent:i32 caption:i32 prompt:String kind:String tag:String data:i32 -> i32
   form = create parent "form" "flow"
   ctl = input form (lit prompt) kind 0
   attr ctl "required" (lit "")
@@ -32,10 +32,10 @@ def single parent:i32 caption:i32 prompt:String kind:String tag:String data:i32 
   _ = label form "button" "primary" caption
   ctl
 
-def url user:i32 suffix:String -> i32
+pub def url user:i32 suffix:String -> i32
   cat (cat (lit "/api/users/") (encode (g user "username"))) (lit suffix)
 
-def requests root:i32 items:i32 -> ()
+pub def requests root:i32 items:i32 -> ()
   mut i:i32 = 0
   while i < size_of items
     x = at items i
@@ -48,7 +48,7 @@ def requests root:i32 items:i32 -> ()
     _ = button box (lit "Deny") "deny" path
     i += 1
 
-def has values:i32 v:i32 -> bool
+pub def has values:i32 v:i32 -> bool
   mut i:i32 = 0
   while i < size_of values
     if same (at values i) v
@@ -56,7 +56,7 @@ def has values:i32 v:i32 -> bool
     i += 1
   false
 
-def lock_buttons box:i32 u:i32 computer:i32 -> ()
+pub def lock_buttons box:i32 u:i32 computer:i32 -> ()
   row = create box "div" "flow"
   locked = has (g u "locks") (fallback computer (lit "*"))
   x = pair "user" u
@@ -66,7 +66,7 @@ def lock_buttons box:i32 u:i32 computer:i32 -> ()
   if not locked
     _ = button row (lit "Quick lock") "quick" x
 
-def today root:i32 u:i32 -> ()
+pub def today root:i32 u:i32 -> ()
   box = card root (g u "name")
   left = g u "time_left"
   time = if left == 0 then lit "No daily limit" else cat (mins left) (lit " left")
@@ -88,10 +88,10 @@ def today root:i32 u:i32 -> ()
   if not yes (g u "wifi")
     set_field (single box (lit "Rename") "Display name" "text" "rename" u) "value" (g u "name")
 
-def weekdays -> i32
+pub def weekdays -> i32
   split (lit "Mon Tue Wed Thu Fri Sat Sun") " "
 
-def window_row box:i32 w:i32 -> ()
+pub def window_row box:i32 w:i32 -> ()
   row = create box "fieldset" ""
   days = weekdays
   flow = create row "div" "flow"
@@ -105,7 +105,7 @@ def window_row box:i32 w:i32 -> ()
   _ = input row (lit "End") "time" (fallback (g w "end") (fallback (g w "r_end") (lit "07:00")))
   _ = button row (lit "Remove window") "remove" row
 
-def schedule root:i32 u:i32 -> ()
+pub def schedule root:i32 u:i32 -> ()
   box = card root (g u "name")
   _ = label box "p" "" (lit "Daily minutes. Leave blank for unlimited time.")
   group = create box "div" "days"
@@ -130,7 +130,7 @@ def schedule root:i32 u:i32 -> ()
   _ = button box (lit "Add window") "addWindow" windows
   _ = button box (lit "Save downtime") "downtime" x
 
-def save_schedule x:i32 limits:bool -> ()
+pub def save_schedule x:i32 limits:bool -> ()
   u = g x "user"
   items = list
   mut i:i32 = 0
@@ -166,7 +166,7 @@ def save_schedule x:i32 limits:bool -> ()
       i += 1
     put (url u "/downtime") items
 
-def history data:i32 -> ()
+pub def history data:i32 -> ()
   root = el "content"
   bar = create root "div" "flow"
   _ = button bar (lit "Week") "days" (intref 7)
@@ -195,7 +195,7 @@ def history data:i32 -> ()
 
     i += 1
 
-def machines root:i32 data:i32 -> ()
+pub def machines root:i32 data:i32 -> ()
   clients = g data "clients"
   users = g data "users"
   _ = single root (lit "Add machine") "Hostname" "text" "machine" 0
@@ -228,7 +228,7 @@ def machines root:i32 data:i32 -> ()
     _ = button box (lit "Remove machine") "delete" path
     i += 1
 
-def settings root:i32 -> ()
+pub def settings root:i32 -> ()
   box = card root (lit "Account")
   x = obj
   set_field x "old" (input box (lit "Current password") "password" 0)
@@ -237,7 +237,7 @@ def settings root:i32 -> ()
   _ = button box (lit "Sign out") "logout" 0
   ask "/api/push" "push"
 
-def wifi root:i32 w:i32 -> ()
+pub def wifi root:i32 w:i32 -> ()
   box = card root (lit "Router")
   if not yes w
     _ = label box "p" "" (lit "Wi-Fi management is unavailable.")
@@ -255,7 +255,7 @@ def wifi root:i32 w:i32 -> ()
   _ = button box (lit "Save router settings") "wifi" x
   _ = button root (lit "Edit router scripts") "scripts" 0
 
-def scripts data:i32 -> ()
+pub def scripts data:i32 -> ()
   if yes (el "outcome")
     return ()
   root = el "content"
@@ -275,7 +275,7 @@ def scripts data:i32 -> ()
     i += 1
   attr (create root "pre" "") "id" (lit "outcome")
 
-def action tag:i32 x:i32 node:i32 -> ()
+pub def action tag:i32 x:i32 node:i32 -> ()
   v = value (g x "input")
   data = g x "data"
   if eq tag "user"

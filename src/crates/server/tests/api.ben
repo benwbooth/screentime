@@ -19,41 +19,41 @@ import base64ct
 import screentime_server.push
 import url
 import screentime_server.wifi
-from screentime_common import DowntimeWindow
-from screentime_common import Policy
-from screentime_common import UsageReport
-from screentime_server import AppState
-from screentime_server.config import Config
-from screentime_server import open_db
-from screentime_server import router
-from axum import Router
-from axum import Body
-from axum import Request
-from axum import StatusCode
-from datetime import Local
-from datetime import NaiveTime
-from datetime import Weekday
-from http_body_util import BodyExt
-from base64ct import Base64UrlUnpadded
-from axum import Request as AxRequest
-from base64ct import Base64
-from net import IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UnixStream, UnixListener, TcpStream, TcpListener
+pub from screentime_common import DowntimeWindow
+pub from screentime_common import Policy
+pub from screentime_common import UsageReport
+pub from screentime_server import AppState
+pub from screentime_server.config import Config
+pub from screentime_server import open_db
+pub from screentime_server import router
+pub from axum import Router
+pub from axum import Body
+pub from axum import Request
+pub from axum import StatusCode
+pub from datetime import Local
+pub from datetime import NaiveTime
+pub from datetime import Weekday
+pub from http_body_util import BodyExt
+pub from base64ct import Base64UrlUnpadded
+pub from axum import Request as AxRequest
+pub from base64ct import Base64
+pub from net import IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UnixStream, UnixListener, TcpStream, TcpListener
 
-def _ben_trim_start_matches s:String pat:String -> String
+pub def _ben_trim_start_matches s:String pat:String -> String
   if pat.is_empty
     return s
   mut cur = s
   while cur.starts_with pat
     cur = cur[pat.length:]
   cur
-type Received = Array[(Array[(String, String)], Array[u8])]
+pub type Received = Array[(Array[(String, String)], Array[u8])]
 
-struct TestServer
-  app: Router
-  state: AppState
-  _dir: fs.TempDir
+pub struct TestServer
+  pub app: Router
+  pub state: AppState
+  pub _dir: fs.TempDir
 
-def server config:Config -> TestServer
+pub def server config:Config -> TestServer
   dir = fs.TempDir.new.unwrap
   formatted = (dir.path.join "t.db").display
   pool = (open_db "sqlite://$formatted").unwrap
@@ -63,7 +63,7 @@ def server config:Config -> TestServer
   TestServer { app: router state, state: state, _dir: dir }
 
 impl TestServer
-  def call self method:String uri:String auth:Option[String] body:Option[json.Json] -> (StatusCode, Array[(String, String)], String)
+  pub def call self method:String uri:String auth:Option[String] body:Option[json.Json] -> (StatusCode, Array[(String, String)], String)
     mut req = (Request.builder.method method).uri uri
     if let Some(a) = auth
       req = if (a.starts_with "screentime_session=") == true then (req.r_header "cookie" a) else (req.r_header "authorization" "Bearer $a")
@@ -78,12 +78,12 @@ impl TestServer
     bytes = resp.into_body.unwrap.to_bytes
     (status, headers, bytes)
 
-  def policy self token:String user:String -> Policy
+  pub def policy self token:String user:String -> Policy
     (status, _, body) = self.call "GET" "/api/client/policy/$user" (Some token) None
     assert_eq status StatusCode.OK
     (json.try_parse body).unwrap
 
-  def admin_cookie self -> String
+  pub def admin_cookie self -> String
     (status, headers, _) = self.call "POST" "/api/login" None (Some (Dict { "password": "correct horse" }))
     assert_eq status StatusCode.NO_CONTENT
     cookie = (headers.find (fn (pair) = pair.0 == "set-cookie")).unwrap.1
@@ -91,13 +91,13 @@ impl TestServer
     (cookie.split ";").next.unwrap
 
 
-def with_password -> Config
+pub def with_password -> Config
   mut updated = Config.default
   updated.admin_password_hash = Some (auth.hash_password "correct horse").unwrap
   updated
 
 @test
-def test_client_api_needs_a_valid_token -> ()
+pub def test_client_api_needs_a_valid_token -> ()
   s = server Config.default_val
   assert_eq (s.call "GET" "/api/client/policy/kid" None None).0 StatusCode.UNAUTHORIZED
   assert_eq (s.call "GET" "/api/client/policy/kid" (Some "nope") None).0 StatusCode.UNAUTHORIZED
@@ -112,7 +112,7 @@ test "client_api_needs_a_valid_token"
   test_client_api_needs_a_valid_token
 
 @test
-def test_allowance_is_shared_across_machines -> ()
+pub def test_allowance_is_shared_across_machines -> ()
   s = server Config.default_val
   pc1 = (db.add_client s.state.db "pc1").unwrap
   pc2 = (db.add_client s.state.db "pc2").unwrap
@@ -129,7 +129,7 @@ test "allowance_is_shared_across_machines"
   test_allowance_is_shared_across_machines
 
 @test
-def test_earned_bonus_time_is_shared_across_machines_too -> ()
+pub def test_earned_bonus_time_is_shared_across_machines_too -> ()
   s = server Config.default_val
   pc1 = (db.add_client s.state.db "pc1").unwrap
   pc2 = (db.add_client s.state.db "pc2").unwrap
@@ -147,7 +147,7 @@ test "earned_bonus_time_is_shared_across_machines_too"
   test_earned_bonus_time_is_shared_across_machines_too
 
 @test
-def test_time_a_parent_added_at_a_computer_counts_everywhere -> ()
+pub def test_time_a_parent_added_at_a_computer_counts_everywhere -> ()
   mut updated = with_password
   updated.default_allowance_minutes = 0
   s = server updated
@@ -175,7 +175,7 @@ test "time_a_parent_added_at_a_computer_counts_everywhere"
   test_time_a_parent_added_at_a_computer_counts_everywhere
 
 @test
-def test_notification_link_grants_once -> ()
+pub def test_notification_link_grants_once -> ()
   s = server Config.default_val
   pc1 = (db.add_client s.state.db "pc1").unwrap
   uid = (db.ensure_user s.state.db "kid" 120).unwrap
@@ -199,7 +199,7 @@ test "notification_link_grants_once"
   test_notification_link_grants_once
 
 @test
-def test_admin_login_and_settings -> ()
+pub def test_admin_login_and_settings -> ()
   s = server with_password
   assert_eq (s.call "GET" "/api/overview" None None).0 StatusCode.UNAUTHORIZED
   assert_eq (s.call "GET" "/api/overview" (Some "screentime_session=forged") None).0 StatusCode.UNAUTHORIZED
@@ -241,7 +241,7 @@ test "admin_login_and_settings"
   test_admin_login_and_settings
 
 @test
-def test_login_is_throttled -> ()
+pub def test_login_is_throttled -> ()
   s = server with_password
   for _ in 0..5
     assert_eq (s.call "POST" "/api/login" None (Some (Dict { "password": "nope" }))).0 StatusCode.UNAUTHORIZED
@@ -251,7 +251,7 @@ test "login_is_throttled"
   test_login_is_throttled
 
 @test
-def test_no_password_means_no_login -> ()
+pub def test_no_password_means_no_login -> ()
   s = server Config.default_val
   assert_eq (s.call "POST" "/api/login" None (Some (Dict { "password": "" }))).0 StatusCode.SERVICE_UNAVAILABLE
 
@@ -261,10 +261,10 @@ test "no_password_means_no_login"
 ## A stand-in ntfy server: publishing stores a message on a topic, and `/{topic}/json` returns
 ## the stored messages as JSON lines and closes, which the server treats as a reconnect.
 ## (topic, headers, body) for each published message.
-type Published = Array[(String, Array[(String, String)], String)]
+pub type Published = Array[(String, Array[(String, String)], String)]
 @derive(Default)
-struct FakeNtfy
-  topics: Mutex[Published]
+pub struct FakeNtfy
+  pub topics: Mutex[Published]
 
 impl FakeNtfy
   pub def default -> FakeNtfy
@@ -273,7 +273,7 @@ impl FakeNtfy
   pub def default_val -> FakeNtfy = FakeNtfy.default
 
 impl FakeNtfy
-  def start self -> SocketAddr
+  pub def start self -> SocketAddr
     publish = self
     subscribe = self
     call_res = axum.post fn (pair:axum.AxumPath[String], headers:HeaderMap, body:String)
@@ -310,10 +310,10 @@ impl FakeNtfy
     spawn task
     addr
 
-  def on self topic:String -> Array[(Array[(String, String)], String)]
+  pub def on self topic:String -> Array[(Array[(String, String)], String)]
     (self.topics.get.filter (fn (pair) = pair.0 == topic)).map (fn (pair) = (pair.1, pair.2))
 
-  def wait_for self topic:String count:i64 -> ()
+  pub def wait_for self topic:String count:i64 -> ()
     for _ in 0..200
       if (self.on topic).length >= count
         return ()
@@ -322,7 +322,7 @@ impl FakeNtfy
 
 
 @test
-def test_ntfy_buttons_answer_through_ntfy -> ()
+pub def test_ntfy_buttons_answer_through_ntfy -> ()
   ntfy = FakeNtfy.default_val
   addr = ntfy.start
   mut updated = Config.default
@@ -377,7 +377,7 @@ test "ntfy_buttons_answer_through_ntfy"
   test_ntfy_buttons_answer_through_ntfy
 
 @test
-def test_request_sends_encrypted_web_push_with_grant_buttons -> ()
+pub def test_request_sends_encrypted_web_push_with_grant_buttons -> ()
   seen: Mutex[Received] = Mutex.new []
   record = seen
   call_res = axum.post fn (headers:HeaderMap, body:Bytes)
@@ -435,7 +435,7 @@ test "request_sends_encrypted_web_push_with_grant_buttons"
   test_request_sends_encrypted_web_push_with_grant_buttons
 
 @test
-def test_change_password_from_the_ui -> ()
+pub def test_change_password_from_the_ui -> ()
   s = server with_password
   old_session = s.admin_cookie
   other_session = s.admin_cookie
@@ -474,7 +474,7 @@ test "change_password_from_the_ui"
   test_change_password_from_the_ui
 
 @test
-def test_computers_report_accounts_and_parents_assign_them -> ()
+pub def test_computers_report_accounts_and_parents_assign_them -> ()
   s = server with_password
   pc1 = (db.add_client s.state.db "Ryan-PC").unwrap
   report = Dict { "accounts": [Dict { "name": "ryany", "admin": false, "configured_kid": "ryan" }, Dict { "name": "chloe", "admin": false }, Dict { "name": "benbo", "admin": true, "configured_kid": "ryan" }] }
@@ -511,7 +511,7 @@ test "computers_report_accounts_and_parents_assign_them"
   test_computers_report_accounts_and_parents_assign_them
 
 @test
-def test_an_undecided_account_follows_a_later_install_setting -> ()
+pub def test_an_undecided_account_follows_a_later_install_setting -> ()
   s = server with_password
   mac = (db.add_client s.state.db "m1").unwrap
   first = Dict { "accounts": [Dict { "name": "bbooth", "admin": true }] }
@@ -530,7 +530,7 @@ test "an_undecided_account_follows_a_later_install_setting"
   test_an_undecided_account_follows_a_later_install_setting
 
 @test
-def test_parents_can_lock_and_take_time_away -> ()
+pub def test_parents_can_lock_and_take_time_away -> ()
   s = server with_password
   pc1 = (db.add_client s.state.db "Ryan-PC").unwrap
   pc2 = (db.add_client s.state.db "Chloe-PC").unwrap
@@ -577,7 +577,7 @@ test "parents_can_lock_and_take_time_away"
   test_parents_can_lock_and_take_time_away
 
 @test
-def test_a_quick_lock_is_offered_once_per_computer_and_expires -> ()
+pub def test_a_quick_lock_is_offered_once_per_computer_and_expires -> ()
   s = server with_password
   pc1 = (db.add_client s.state.db "Ryan-PC").unwrap
   pc2 = (db.add_client s.state.db "Chloe-PC").unwrap
@@ -610,7 +610,7 @@ test "a_quick_lock_is_offered_once_per_computer_and_expires"
   test_a_quick_lock_is_offered_once_per_computer_and_expires
 
 @test
-def test_the_web_password_approves_time_at_the_computers -> ()
+pub def test_the_web_password_approves_time_at_the_computers -> ()
   s = server with_password
   pc1 = (db.add_client s.state.db "Ryan-PC").unwrap
   me = s.admin_cookie
@@ -631,7 +631,7 @@ test "the_web_password_approves_time_at_the_computers"
   test_the_web_password_approves_time_at_the_computers
 
 @test
-def test_history_has_daily_totals_and_hours -> ()
+pub def test_history_has_daily_totals_and_hours -> ()
   s = server with_password
   me = s.admin_cookie
   pc1 = (db.add_client s.state.db "pc1").unwrap
@@ -658,7 +658,7 @@ test "history_has_daily_totals_and_hours"
   test_history_has_daily_totals_and_hours
 
 @test
-def test_web_ui_revalidates_by_content_not_date -> ()
+pub def test_web_ui_revalidates_by_content_not_date -> ()
   web = fs.TempDir.new.unwrap
   (fs.write_text (web.path.join "index.html") "<html>v1</html>").unwrap
   mut updated = Config.default
@@ -715,7 +715,7 @@ test "web_ui_revalidates_by_content_not_date"
   test_web_ui_revalidates_by_content_not_date
 
 @test
-def test_sessions_end_after_five_idle_minutes -> ()
+pub def test_sessions_end_after_five_idle_minutes -> ()
   s = server with_password
   cookie = s.admin_cookie
   helper = fn ()
@@ -774,7 +774,7 @@ test "sessions_end_after_five_idle_minutes"
   test_sessions_end_after_five_idle_minutes
 
 @test
-def test_taking_time_away_comes_off_time_approved_at_the_computer -> ()
+pub def test_taking_time_away_comes_off_time_approved_at_the_computer -> ()
   s = server Config.default_val
   pc1 = (db.add_client s.state.db "pc1").unwrap
   pc2 = (db.add_client s.state.db "pc2").unwrap
@@ -792,7 +792,7 @@ test "taking_time_away_comes_off_time_approved_at_the_computer"
   test_taking_time_away_comes_off_time_approved_at_the_computer
 
 @test
-def test_time_left_stops_at_zero -> ()
+pub def test_time_left_stops_at_zero -> ()
   mut updated = with_password
   updated.default_allowance_minutes = 0
   s = server updated
@@ -817,7 +817,7 @@ test "time_left_stops_at_zero"
   test_time_left_stops_at_zero
 
 @test
-def test_a_new_request_replaces_the_kids_older_one -> ()
+pub def test_a_new_request_replaces_the_kids_older_one -> ()
   s = server with_password
   me = s.admin_cookie
   kid = (db.ensure_user s.state.db "kid" 0).unwrap
@@ -839,13 +839,13 @@ test "a_new_request_replaces_the_kids_older_one"
 ## A stand-in for the Netgear router's web admin: one password, a session cookie, the Advanced
 ## Wireless page with its one-time token, and the form post that switches the radios.
 @derive(Default)
-struct FakeRouter
+pub struct FakeRouter
   ## wl_enable_router of each accepted change, in order.
-  changes: Array[String]
-  logins: u32
-  logouts: u32
+  pub changes: Array[String]
+  pub logins: u32
+  pub logouts: u32
   ## What the radios are set to now. The real router starts with them on.
-  radios_on: bool
+  pub radios_on: bool
 
 impl FakeRouter
   pub def default -> FakeRouter
@@ -856,7 +856,7 @@ impl FakeRouter
       radios_on: false
   pub def default_val -> FakeRouter = FakeRouter.default
 
-def fake_router password:String -> (String, Mutex[FakeRouter])
+pub def fake_router password:String -> (String, Mutex[FakeRouter])
   seen = Mutex.new (FakeRouter { changes: [], logins: 0, logouts: 0, radios_on: true })
   state = seen
   helper = fn (ctx:axum.RequestContext) -> axum.Response
@@ -978,7 +978,7 @@ def fake_router password:String -> (String, Mutex[FakeRouter])
   spawn task
   ("http://$addr", seen)
 
-def wait_for done_in:fn () -> bool -> ()
+pub def wait_for done_in:fn () -> bool -> ()
   mut done = done_in
   for _ in 0..200
     if (done ())
@@ -987,7 +987,7 @@ def wait_for done_in:fn () -> bool -> ()
   panic "timed out"
 
 @test
-def test_wifi_is_a_built_in_user_that_switches_the_router -> ()
+pub def test_wifi_is_a_built_in_user_that_switches_the_router -> ()
   s = server with_password
   me = s.admin_cookie
   me_val = Some me
@@ -1061,7 +1061,7 @@ test "wifi_is_a_built_in_user_that_switches_the_router"
   test_wifi_is_a_built_in_user_that_switches_the_router
 
 @test
-def test_wifi_minutes_count_while_it_is_on -> ()
+pub def test_wifi_minutes_count_while_it_is_on -> ()
   s = server with_password
   id = (db.user_id s.state.db "wifi").unwrap.unwrap
   today = datetime.Local.now.date_naive
@@ -1077,7 +1077,7 @@ test "wifi_minutes_count_while_it_is_on"
   test_wifi_minutes_count_while_it_is_on
 
 @test
-def test_wifi_reports_a_refused_router_login -> ()
+pub def test_wifi_reports_a_refused_router_login -> ()
   s = server with_password
   me = s.admin_cookie
   me_val = Some me
@@ -1109,7 +1109,7 @@ test "wifi_reports_a_refused_router_login"
   test_wifi_reports_a_refused_router_login
 
 @test
-def test_wifi_already_on_is_left_alone -> ()
+pub def test_wifi_already_on_is_left_alone -> ()
   s = server with_password
   me = s.admin_cookie
   me_val = Some me
@@ -1140,7 +1140,7 @@ test "wifi_already_on_is_left_alone"
   test_wifi_already_on_is_left_alone
 
 @test
-def test_router_scripts_can_be_edited_and_tested -> ()
+pub def test_router_scripts_can_be_edited_and_tested -> ()
   s = server with_password
   me = s.admin_cookie
   me_val = Some me

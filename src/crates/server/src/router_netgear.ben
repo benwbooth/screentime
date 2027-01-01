@@ -10,21 +10,21 @@ import string
 
 @derive(Debug, Json)
 pub struct RouterConfig
-  url: String
-  user: String
-  password: String
+  pub url: String
+  pub user: String
+  pub password: String
 
 @derive(Debug, Default, Json)
 pub struct Outcome
-  ok: bool
+  pub ok: bool
   ## What the script returned (for status: true, false or null).
-  value: json.Json
+  pub value: json.Json
   ## Why it failed.
-  message: Option[String]
+  pub message: Option[String]
   ## The router refused the password.
-  bad_password: bool
+  pub bad_password: bool
   ## Log lines recorded during execution.
-  logs: Array[String]
+  pub logs: Array[String]
 
 impl Outcome
   pub def default -> Outcome
@@ -45,22 +45,22 @@ impl Outcome
   pub def succeeded value:json.Json logs:Array[String] -> Outcome
     Outcome { ok: true, value, message: None, bad_password: false, logs }
 
-const USER_AGENT: String = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36"
+pub const USER_AGENT: String = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36"
 
 ## Persistent libcurl cookie-jar HTTP session for talking to the router (zero temp files).
 ## Mirrors Rust `reqwest::blocking::Client::builder().cookie_store(true).user_agent(USER_AGENT)`.
 pub struct RouterSession
-  base_url: String
-  http_sess: http_client.HttpSession
-  logs: Array[String]
+  pub base_url: String
+  pub http_sess: http_client.HttpSession
+  pub logs: Array[String]
 
-def _trim_trailing_slash s:String -> String
+pub def _trim_trailing_slash s:String -> String
   mut cur = s
   while cur.ends_with "/"
     cur = cur[0:(cur.length - 1)]
   cur
 
-def _hex_upper n:i64 -> String
+pub def _hex_upper n:i64 -> String
   digits = "0123456789ABCDEF"
   str_from_byte (str_byte_at digits (n & 15))
 
@@ -144,19 +144,19 @@ pub def encode_twice pw:String -> String
   inner = encoding.base64_encode pw
   encoding.base64_encode "$r0$inner$r1"
 
-struct RouterErr
-  message: String
-  bad_password: bool
+pub struct RouterErr
+  pub message: String
+  pub bad_password: bool
 
-struct AdvPage
-  token: String
-  wl: String
-  wla: String
+pub struct AdvPage
+  pub token: String
+  pub wl: String
+  pub wla: String
 
-def _is_digit b:i64 -> bool
+pub def _is_digit b:i64 -> bool
   b >= 48 and b <= 57
 
-def _is_space b:i64 -> bool
+pub def _is_space b:i64 -> bool
   b == 32 or b == 9 or b == 10 or b == 13
 
 ## Extracts the digits after `/apply.cgi?/WLG_adv.htm timestamp=` or `%20timestamp=`.
@@ -204,11 +204,11 @@ pub def extract_radio_var html:String name:String -> String
     search_from = search_from + rel + needle.length
   ""
 
-def _looks_like_login_page html:String -> bool
+pub def _looks_like_login_page html:String -> bool
   low = html.to_ascii_lower
   (low.contains "admin_login") or (low.contains "type=\"password\"") or (low.contains "type='password'") or (low.contains "type=password")
 
-def _login inout sess:RouterSession router:RouterConfig -> Result[(), RouterErr]
+pub def _login inout sess:RouterSession router:RouterConfig -> Result[(), RouterErr]
   form = [
     ("submit_flag", "admin_login"),
     ("username", router.user),
@@ -226,11 +226,11 @@ def _login inout sess:RouterSession router:RouterConfig -> Result[(), RouterErr]
     return Err (RouterErr { message: "the router refused the login (wrong password, or locked out after too many tries)", bad_password: true })
   Ok ()
 
-def _logout inout sess:RouterSession -> ()
+pub def _logout inout sess:RouterSession -> ()
   _ = sess.request "GET" "/LGO_logout.htm" [] [] "" 5000
   ()
 
-def _advanced_wireless inout sess:RouterSession -> Result[AdvPage, RouterErr]
+pub def _advanced_wireless inout sess:RouterSession -> Result[AdvPage, RouterErr]
   page = match sess.request "GET" "/WLG_adv.htm" [] [] "" 10000
     Ok(r) -> r
     Err(e) -> return Err (RouterErr { message: e, bad_password: false })
@@ -249,7 +249,7 @@ def _advanced_wireless inout sess:RouterSession -> Result[AdvPage, RouterErr]
 ## Full "Advanced Wireless" form for Netgear Nighthawk RS200v2.
 ## Only wl_enable_router / wla_enable_router (plus enable_ap / enable_ap_an when turning on) change;
 ## 6 GHz radio is left untouched.
-def _build_adv_form want_on:bool -> Array[(String, String)]
+pub def _build_adv_form want_on:bool -> Array[(String, String)]
   en = if want_on then "1" else "0"
   mut form: Array[(String, String)] = [
     ("submit_flag", "wlan_adv"),
@@ -426,7 +426,7 @@ pub def check_status router:RouterConfig -> Outcome
   Outcome.succeeded json.null_val logs
 
 @test
-def test_encode_twice_and_parsers -> ()
+pub def test_encode_twice_and_parsers -> ()
   enc = encode_twice "secret123"
   outer = (encoding.base64_decode enc) ?? ""
   assert (outer.length >= 2)
@@ -446,7 +446,7 @@ test "encode_twice_and_parsers"
   test_encode_twice_and_parsers
 
 @test
-def test_netgear_mock_flow -> ()
+pub def test_netgear_mock_flow -> ()
   listener = (net.TcpListener.bind "127.0.0.1:0").unwrap
   addr = listener.local_addr.unwrap
   ## Spawn a minimal Netgear HTTP mock handling 3 requests for check_status: login, WLG_adv.htm, logout
@@ -476,7 +476,7 @@ test "netgear_mock_flow"
   test_netgear_mock_flow
 
 @test
-def test_netgear_switch_and_error_cases -> ()
+pub def test_netgear_switch_and_error_cases -> ()
   ## 1. turn_off when radios are on -> sends apply POST with wl_enable_router=0, wla_enable_router=0, wla_6g_enable_router=1
   l1 = (net.TcpListener.bind "127.0.0.1:0").unwrap
   a1 = l1.local_addr.unwrap

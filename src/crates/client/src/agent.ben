@@ -8,30 +8,30 @@ import datetime
 import log
 import argon2
 import screentime_common
-from config import Config
-from server import ServerApi
-from state import State
-from screentime_common import AccountMapping
-from screentime_common import AccountsReport
-from screentime_common import Decision
-from screentime_common import DenyReason
-from screentime_common import LocalAccount
-from screentime_common import SocketRequest
-from screentime_common import SocketResponse
-from screentime_common import TimeRequest
-from screentime_common import UsageReport
-from screentime_common import UserStatus
-from screentime_common import WARNING_THRESHOLDS
-from datetime import DateTime
-from datetime import Local
-from datetime import NaiveDateTime
-from datetime import TimeDelta
-from datetime import Utc
-from argon2 import Argon2
-from argon2 import PasswordHash
-from argon2 import SaltString
+pub from config import Config
+pub from server import ServerApi
+pub from state import State
+pub from screentime_common import AccountMapping
+pub from screentime_common import AccountsReport
+pub from screentime_common import Decision
+pub from screentime_common import DenyReason
+pub from screentime_common import LocalAccount
+pub from screentime_common import SocketRequest
+pub from screentime_common import SocketResponse
+pub from screentime_common import TimeRequest
+pub from screentime_common import UsageReport
+pub from screentime_common import UserStatus
+pub from screentime_common import WARNING_THRESHOLDS
+pub from datetime import DateTime
+pub from datetime import Local
+pub from datetime import NaiveDateTime
+pub from datetime import TimeDelta
+pub from datetime import Utc
+pub from argon2 import Argon2
+pub from argon2 import PasswordHash
+pub from argon2 import SaltString
 
-def _ben_utf8_chars s:String -> Array[String]
+pub def _ben_utf8_chars s:String -> Array[String]
   mut out: Array[String] = []
   n = s.length
   mut i: i64 = 0
@@ -50,7 +50,7 @@ def _ben_utf8_chars s:String -> Array[String]
     out.push s[i:end]
     i = end
   out
-def _ben_arr_take_str xs:Array[String] k:i64 -> Array[String]
+pub def _ben_arr_take_str xs:Array[String] k:i64 -> Array[String]
   mut out: Array[String] = []
   mut i: i64 = 0
   while i < xs.length and i < k
@@ -60,29 +60,29 @@ def _ben_arr_take_str xs:Array[String] k:i64 -> Array[String]
 ## How often sessions are checked. Usage is accumulated in seconds and stored in whole minutes.
 pub const TICK: i64 = 15 * 1000
 ## How often the server is asked for changes, so a parent's lock or added time lands within seconds.
-const SYNC: i64 = 15 * 1000
+pub const SYNC: i64 = 15 * 1000
 ## Minimum gap between two time requests from the same user.
-const REQUEST_COOLDOWN: i64 = 120 * 1000
+pub const REQUEST_COOLDOWN: i64 = 120 * 1000
 ## Upper bound on bytes read from one socket connection.
-const MAX_REQUEST_BYTES: u64 = 64 * 1024
+pub const MAX_REQUEST_BYTES: u64 = 64 * 1024
 ## Wrong parent passwords allowed within `PARENT_LOCKOUT` before the check is refused.
-const PARENT_MAX_FAILURES: i64 = 5
-const PARENT_LOCKOUT: i64 = (10 * 60) * 1000
-const PARENT_FAILURE_DELAY: i64 = 3 * 1000
+pub const PARENT_MAX_FAILURES: i64 = 5
+pub const PARENT_LOCKOUT: i64 = (10 * 60) * 1000
+pub const PARENT_FAILURE_DELAY: i64 = 3 * 1000
 ## A signed-in session of some user, as the platform sees it.
 @derive(Debug)
 pub struct Session
-  id: String
-  user: String
+  pub id: String
+  pub user: String
   ## Being used right now: unlocked and in front of someone.
-  in_use: bool
-  locked: bool
+  pub in_use: bool
+  pub locked: bool
 
 ## Which local accounts are limited, and the kid (server username) each one counts against.
 @derive(Debug, Default)
-struct Managed
-  users: Array[String]
-  server_names: Dict[String, String]
+pub struct Managed
+  pub users: Array[String]
+  pub server_names: Dict[String, String]
 
 impl Managed
   pub def default -> Managed
@@ -92,10 +92,10 @@ impl Managed
   pub def default_val -> Managed = Managed.default
 
 impl Managed
-  def from_mappings mappings:Array[AccountMapping] -> Managed
+  pub def from_mappings mappings:Array[AccountMapping] -> Managed
     Managed { users: mappings.map (fn (m:AccountMapping) = m.account), server_names: mappings.map (fn (m:AccountMapping) = (m.account, m.kid)) }
 
-  def mappings self -> Array[AccountMapping]
+  pub def mappings self -> Array[AccountMapping]
     self.users.map fn (u:String)
       AccountMapping { account: u, kid: (self.server_names.get u) ?? u }
 
@@ -127,20 +127,20 @@ pub protocol Platform
     ()
 
 @derive(Default)
-struct Tracking
+pub struct Tracking
   ## Active seconds not yet folded into a whole minute of usage.
-  seconds: u64
+  pub seconds: u64
   ## When the user's sessions were first found out of time, for the lock-then-end grace.
-  denied_since: Option[i64]
+  pub denied_since: Option[i64]
   ## The smallest warning threshold already shown, reset when time is added.
-  last_warning: Option[u32]
-  last_request: Option[i64]
+  pub last_warning: Option[u32]
+  pub last_request: Option[i64]
   ## Whether the user was signed in while still allowed at the last tick. The grace period is
   ## only for time running out mid-session; signing in while already out of time gets none.
-  in_allowed_session: bool
+  pub in_allowed_session: bool
   ## Set after the first enforcement since the agent started. Sessions that already exist at
   ## that point (the agent was just installed or restarted) get the grace period.
-  seen: bool
+  pub seen: bool
 
 impl Tracking
   pub def default -> Tracking
@@ -154,31 +154,31 @@ impl Tracking
   pub def default_val -> Tracking = Tracking.default
 
 pub struct Agent[P: Platform]
-  config: Config
-  managed: Mutex[Managed]
-  platform: P
-  state: Mutex[State]
-  tracking: Mutex[Dict[String, Tracking]]
-  api: Option[ServerApi]
-  warnings: Channel[(String, u32)]
+  pub config: Config
+  pub managed: Mutex[Managed]
+  pub platform: P
+  pub state: Mutex[State]
+  pub tracking: Mutex[Dict[String, Tracking]]
+  pub api: Option[ServerApi]
+  pub warnings: Channel[(String, u32)]
   ## Times of recent wrong "My parent is here" passwords, for the lockout.
-  parent_failures: Mutex[Array[i64]]
+  pub parent_failures: Mutex[Array[i64]]
   ## Set once the first sync with the server has been attempted. Nothing is enforced before
   ## then, so a fresh install or restart never acts on a missing or stale schedule.
-  synced_once: sync.AtomicBool
+  pub synced_once: sync.AtomicBool
   ## Ticks early when poked, e.g. by Windows the moment someone signs in.
-  wake: Notify
+  pub wake: Notify
   ## How far this machine's clock is behind the server's. Setting the PC's clock back (in
   ## the BIOS, say) doesn't buy time while the server is reachable.
-  clock_offset: Mutex[TimeDelta]
+  pub clock_offset: Mutex[TimeDelta]
   ## The last quick lock carried out for each kid (server username), so a quick lock whose
   ## acknowledgement didn't reach the server isn't carried out again.
-  quick_locks_done: Mutex[Dict[String, i64]]
+  pub quick_locks_done: Mutex[Dict[String, i64]]
 
 ## After an out-of-time sign-in is sent back to the sign-in screen, how long until it's ended.
-const FRESH_SIGN_IN_GRACE: i64 = 10 * 1000
+pub const FRESH_SIGN_IN_GRACE: i64 = 10 * 1000
 ## Clock differences smaller than this are network delay and rounding, not tampering.
-const CLOCK_TOLERANCE: TimeDelta = TimeDelta.seconds 90
+pub const CLOCK_TOLERANCE: TimeDelta = TimeDelta.seconds 90
 ## The smallest warning threshold that `remaining` has reached, if any.
 pub def warning_bucket remaining:u32 -> Option[u32]
   (WARNING_THRESHOLDS.filter (fn (t) = remaining <= t)).min
@@ -205,11 +205,11 @@ impl[P: Platform] Agent[P]
     chan = make_chan[i64] 0
     Ok (Agent { managed: Mutex.new managed, config: config, platform: platform, state: Mutex.new state, tracking: Mutex.new (Dict {}), api: api, warnings: (chan, chan).0, parent_failures: Mutex.new [], synced_once: sync.AtomicBool.new config_has_no_server, wake: sync.Notify.new, clock_offset: Mutex.new offset, quick_locks_done: Mutex.new (Dict {}) })
 
-  def managed_users self -> Array[String]
+  pub def managed_users self -> Array[String]
     self.managed.get.users
 
   ## The limited account's own spelling of `user` (Windows names are case-insensitive).
-  def managed_name self user:String -> Option[String]
+  pub def managed_name self user:String -> Option[String]
     lock = self.managed
     mut m = lock.raw_lock
     mut lock_held = true
@@ -219,15 +219,15 @@ impl[P: Platform] Agent[P]
         lock.unlock
     m.users.find (fn (u:String) = if (false) == true then (u.eq_ignore_ascii_case user) else (u == user))
 
-  def is_managed self user:String -> bool
+  pub def is_managed self user:String -> bool
     (self.managed_name user).is_some
 
   ## The kid (server username) a limited account counts against.
-  def server_name self user:String -> String
+  pub def server_name self user:String -> String
     (self.managed.get.server_names.get user) ?? user
 
   ## Report this computer's accounts and adopt the server's mapping of them to kids.
-  def sync_accounts self api:ServerApi -> ()
+  pub def sync_accounts self api:ServerApi -> ()
     mut accounts = self.platform.local_accounts
     if accounts.is_empty
       return ()
@@ -268,7 +268,7 @@ impl[P: Platform] Agent[P]
   pub def now self -> NaiveDateTime
     self.now_utc.to_local.naive_local
 
-  def note_server_time self server:datetime.DateTime -> ()
+  pub def note_server_time self server:datetime.DateTime -> ()
     offset = server.signed_duration_since datetime.Utc.now
     abs_off = if offset.secs < 0 then datetime.duration_new (0 - offset.secs) (0 - offset.nanos) else offset
     offset_val = if abs_off < CLOCK_TOLERANCE then TimeDelta.zero else offset
@@ -299,7 +299,7 @@ impl[P: Platform] Agent[P]
       if let Err(e) = self.tick elapsed
         log.error "tick failed: $e"
 
-  def tick self elapsed:i64 -> Result[(), String]
+  pub def tick self elapsed:i64 -> Result[(), String]
     now_utc = self.now_utc
     now = now_utc.to_local.naive_local
     today = now.date
@@ -336,7 +336,7 @@ impl[P: Platform] Agent[P]
     self.state.unlock
     _save_res
 
-  def enforce self user:String sessions:Array[Session] decision:Decision -> ()
+  pub def enforce self user:String sessions:Array[Session] decision:Decision -> ()
     _tmtx = self.tracking
     mut tracking = _tmtx.raw_lock
     defer
@@ -409,7 +409,7 @@ impl[P: Platform] Agent[P]
       None -> t.last_warning = None
     tracking.insert user t
 
-  def sync_loop self -> ()
+  pub def sync_loop self -> ()
     let Some(mut api) = self.api else
       return ()
     while true
@@ -471,7 +471,7 @@ impl[P: Platform] Agent[P]
       self.synced_once.store true 0
 
   ## Carry out a parent's quick lock and acknowledge it to the server.
-  def quick_lock self api:ServerApi kid:String id:i64 -> ()
+  pub def quick_lock self api:ServerApi kid:String id:i64 -> ()
     if not (self.carry_out_quick_lock kid id)
       return ()
     if let Err(e) = api.ack_quick_lock kid id
@@ -480,7 +480,7 @@ impl[P: Platform] Agent[P]
   ## Lock every unlocked session of the kid's accounts once. Nothing keeps them locked:
   ## unlocking again works as usual, and usage and the kid's limits are untouched. False when
   ## the sessions couldn't be listed, to try again at the next sync while the server offers it.
-  def carry_out_quick_lock self kid:String id:i64 -> bool
+  pub def carry_out_quick_lock self kid:String id:i64 -> bool
     if (self.quick_locks_done.get.get kid).is_some_and (fn (done) = done >= id)
       return true
     _sess_res = self.platform.sessions
@@ -533,7 +533,7 @@ impl[P: Platform] Agent[P]
       (write_line s response)?
     Ok ()
 
-  def stream_warnings self username:String inout writer:net.UnixStream -> Result[(), String]
+  pub def stream_warnings self username:String inout writer:net.UnixStream -> Result[(), String]
     let Some(mut username) = self.managed_name username else
       return write_line writer SocketResponse.Unmanaged
     mut rx = self.warnings.subscribe
@@ -567,13 +567,13 @@ impl[P: Platform] Agent[P]
           _ -> ()
     ()
 
-  def status self username:String -> SocketResponse
+  pub def status self username:String -> SocketResponse
     let Some(mut username) = self.managed_name username else
       return SocketResponse.Unmanaged
     (decision, used_minutes) = self.state.get.decide username self.now
     SocketResponse.Decision decision used_minutes
 
-  def answer self request:SocketRequest -> SocketResponse
+  pub def answer self request:SocketRequest -> SocketResponse
     match request
       SocketRequest.CheckLogin(username) -> self.status username
       SocketRequest.Status(username) -> self.status username
@@ -620,7 +620,7 @@ impl[P: Platform] Agent[P]
       SocketRequest.Subscribe(_) -> panic "handled by the connection loop"
       _ -> panic "non-exhaustive match"
 
-  def parent_grant self username:String minutes:u32 admin:String password:String -> SocketResponse
+  pub def parent_grant self username:String minutes:u32 admin:String password:String -> SocketResponse
     let Some(mut username) = self.managed_name username else
       return SocketResponse.Unmanaged
     if (minutes == 0) or (minutes > (24 * 60))
@@ -665,18 +665,18 @@ impl[P: Platform] Agent[P]
     SocketResponse.Granted minutes
 
 
-def pin_matches hash:String pin:String -> bool
+pub def pin_matches hash:String pin:String -> bool
   (PasswordHash.new hash).is_ok_and (fn (h) = (Argon2.default_val.verify_password pin.bytes h).is_ok)
 
-def write_line inout writer:net.UnixStream response:SocketResponse -> Result[(), String]
+pub def write_line inout writer:net.UnixStream response:SocketResponse -> Result[(), String]
   line = "${response.to_json}\n"
   (writer.write_bytes line.bytes)?
   Ok ()
 
 @derive(Default)
-struct Fake
-  fake_log: Mutex[Array[String]]
-  fake_sessions: Mutex[Array[Session]]
+pub struct Fake
+  pub fake_log: Mutex[Array[String]]
+  pub fake_sessions: Mutex[Array[Session]]
 
 impl Fake
   pub def default -> Fake
@@ -695,17 +695,17 @@ impl Platform for Fake
     self.fake_log.with_lock (fn (guard) = guard.push "end $user")
     Ok ()
 
-def agent dir:Path grace:i64 -> Agent[Fake]
+pub def agent dir:Path grace:i64 -> Agent[Fake]
   config = Config { server: None, token: None, ca_file: None, server_fingerprint: None, users: ["kid"], server_names: Dict {}, state_dir: dir, socket: dir.join "s", grace: grace, sign_out: true, host: "test", admin_group: "wheel", pam_service: "x", pam_confdir: None }
   (Agent.new config Fake.default_val).unwrap
 
-def session -> Array[Session]
+pub def session -> Array[Session]
   [Session { id: "1", user: "kid", in_use: true, locked: false }]
 
-def OUT -> Decision = Decision.Denied DenyReason.OutOfTime
-def OK -> Decision = Decision.Allowed (Some 30)
+pub def OUT -> Decision = Decision.Denied DenyReason.OutOfTime
+pub def OK -> Decision = Decision.Allowed (Some 30)
 @test
-def test_time_running_out_mid_session_locks_then_ends_after_grace -> ()
+pub def test_time_running_out_mid_session_locks_then_ends_after_grace -> ()
   dir = fs.TempDir.new.unwrap
   a = agent dir.path 50
   a.enforce "kid" session OK
@@ -719,7 +719,7 @@ test "time_running_out_mid_session_locks_then_ends_after_grace"
   test_time_running_out_mid_session_locks_then_ends_after_grace
 
 @test
-def test_without_sign_out_sessions_stay_locked_and_are_relocked -> ()
+pub def test_without_sign_out_sessions_stay_locked_and_are_relocked -> ()
   dir = fs.TempDir.new.unwrap
   mut a = agent dir.path 1
   a.config.sign_out = false
@@ -742,7 +742,7 @@ test "without_sign_out_sessions_stay_locked_and_are_relocked"
   test_without_sign_out_sessions_stay_locked_and_are_relocked
 
 @test
-def test_a_quick_lock_locks_once_and_is_not_repeated -> ()
+pub def test_a_quick_lock_locks_once_and_is_not_repeated -> ()
   dir = fs.TempDir.new.unwrap
   a = agent dir.path (120 * 1000)
   a.platform.fake_sessions.set [Session { id: "1", user: "kid", in_use: true, locked: false }, Session { id: "2", user: "kid", in_use: false, locked: true }, Session { id: "3", user: "someone", in_use: true, locked: false }]
@@ -760,7 +760,7 @@ test "a_quick_lock_locks_once_and_is_not_repeated"
   test_a_quick_lock_locks_once_and_is_not_repeated
 
 @test
-def test_no_time_can_be_approved_while_locked -> ()
+pub def test_no_time_can_be_approved_while_locked -> ()
   dir = fs.TempDir.new.unwrap
   a = agent dir.path (120 * 1000)
   salt = (SaltString.encode_b64 "0123456789abcdef".bytes).unwrap
@@ -779,7 +779,7 @@ test "no_time_can_be_approved_while_locked"
   test_no_time_can_be_approved_while_locked
 
 @test
-def test_parent_pin_approves_time -> ()
+pub def test_parent_pin_approves_time -> ()
   dir = fs.TempDir.new.unwrap
   a = agent dir.path (120 * 1000)
   salt = (SaltString.encode_b64 "0123456789abcdef".bytes).unwrap
@@ -799,7 +799,7 @@ test "parent_pin_approves_time"
   test_parent_pin_approves_time
 
 @test
-def test_already_signed_in_when_the_agent_starts_gets_the_grace_period -> ()
+pub def test_already_signed_in_when_the_agent_starts_gets_the_grace_period -> ()
   dir = fs.TempDir.new.unwrap
   a = agent dir.path (120 * 1000)
   a.enforce "kid" session OUT
@@ -809,7 +809,7 @@ test "already_signed_in_when_the_agent_starts_gets_the_grace_period"
   test_already_signed_in_when_the_agent_starts_gets_the_grace_period
 
 @test
-def test_no_schedule_yet_never_ends_a_session -> ()
+pub def test_no_schedule_yet_never_ends_a_session -> ()
   dir = fs.TempDir.new.unwrap
   a = agent dir.path 1
   none = Decision.Denied DenyReason.NoPolicy
@@ -822,7 +822,7 @@ test "no_schedule_yet_never_ends_a_session"
   test_no_schedule_yet_never_ends_a_session
 
 @test
-def test_signing_in_while_out_of_time_gets_no_grace -> ()
+pub def test_signing_in_while_out_of_time_gets_no_grace -> ()
   dir = fs.TempDir.new.unwrap
   a = agent dir.path (120 * 1000)
   a.enforce "kid" [] OUT
@@ -841,7 +841,7 @@ test "signing_in_while_out_of_time_gets_no_grace"
   test_signing_in_while_out_of_time_gets_no_grace
 
 @test
-def test_signing_back_in_after_being_ended_gets_no_grace_either -> ()
+pub def test_signing_back_in_after_being_ended_gets_no_grace_either -> ()
   dir = fs.TempDir.new.unwrap
   a = agent dir.path 10
   a.enforce "kid" session OK
@@ -857,7 +857,7 @@ test "signing_back_in_after_being_ended_gets_no_grace_either"
   test_signing_back_in_after_being_ended_gets_no_grace_either
 
 @test
-def test_warning_buckets -> ()
+pub def test_warning_buckets -> ()
   assert_eq (warning_bucket 30) None
   assert_eq (warning_bucket 10) (Some 10)
   assert_eq (warning_bucket 7) (Some 10)

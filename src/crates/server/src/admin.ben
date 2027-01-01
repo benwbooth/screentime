@@ -8,36 +8,36 @@ import db
 import push
 import auth
 import wifi
-from app_state import AppState
-from auth import Admin
-from auth import SESSION_COOKIE
-from auth import SESSION_IDLE
-from auth import verify_password
-from client_api import valid_username
-from db import Allowances
-from db import ClientRow
-from db import HostUsage
-from db import RequestRow
-from app_error import AppError
-from app_error import AppResult
-from screentime_common import Decision
-from screentime_common import DowntimeWindow
-from screentime_common import evaluate
-from axum import AxumPath
-from axum import Query
-from axum import State
-from axum import HeaderMap
-from axum import StatusCode
-from axum import Response
-from axum import delete
-from axum import get
-from axum import post
-from axum import put
-from axum import Router
-from datetime import Local
-from datetime import NaiveDate
+pub from app_state import AppState
+pub from auth import Admin
+pub from auth import SESSION_COOKIE
+pub from auth import SESSION_IDLE
+pub from auth import verify_password
+pub from client_api import valid_username
+pub from db import Allowances
+pub from db import ClientRow
+pub from db import HostUsage
+pub from db import RequestRow
+pub from app_error import AppError
+pub from app_error import AppResult
+pub from screentime_common import Decision
+pub from screentime_common import DowntimeWindow
+pub from screentime_common import evaluate
+pub from axum import AxumPath
+pub from axum import Query
+pub from axum import State
+pub from axum import HeaderMap
+pub from axum import StatusCode
+pub from axum import Response
+pub from axum import delete
+pub from axum import get
+pub from axum import post
+pub from axum import put
+pub from axum import Router
+pub from datetime import Local
+pub from datetime import NaiveDate
 
-def _ben_utf8_chars s:String -> Array[String]
+pub def _ben_utf8_chars s:String -> Array[String]
   mut out: Array[String] = []
   n = s.length
   mut i: i64 = 0
@@ -56,12 +56,12 @@ def _ben_utf8_chars s:String -> Array[String]
     out.push s[i:end]
     i = end
   out
-def _json_response body:String -> Response
+pub def _json_response body:String -> Response
   mut resp = axum.response_text body StatusCode.OK.code
   resp.headers.insert "content-type" (axum.HeaderValue.from_static "application/json; charset=utf-8")
   resp
 
-def _join_json items:Array[String] -> String
+pub def _join_json items:Array[String] -> String
   mut s = "["
   mut i: i64 = 0
   while i < items.length
@@ -72,19 +72,19 @@ def _join_json items:Array[String] -> String
   s += "]"
   s
 
-const LOGIN_MAX_FAILURES: i64 = 5
-const LOGIN_LOCKOUT: i64 = (10 * 60) * 1000
+pub const LOGIN_MAX_FAILURES: i64 = 5
+pub const LOGIN_LOCKOUT: i64 = (10 * 60) * 1000
 pub def routes -> Router[AppState]
   ((((((((((((((((((((((((((Router.new.route "/api/login" (post login)).route "/api/logout" (post logout)).route "/api/password" (post change_password)).route "/api/keepalive" (post keepalive)).route "/api/history" (get history)).route "/api/overview" (get overview)).route "/api/users" (post add_user)).route "/api/users/{username}" (get user)).route "/api/users/{username}/allowances" (put set_allowances)).route "/api/users/{username}/downtime" (put set_downtime)).route "/api/users/{username}/bonus" (post add_bonus)).route "/api/users/{username}/lock" (put set_lock)).route "/api/users/{username}/quick-lock" (post quick_lock)).route "/api/requests" (get requests)).route "/api/requests/{id}/resolve" (post resolve_request)).route "/api/clients" ((get clients).post add_client)).route "/api/clients/{hostname}" (delete remove_client)).route "/api/clients/{hostname}/accounts/{account}" (put set_account)).route "/api/users/{username}/name" (put set_name)).route "/api/push" (get push_info)).route "/api/push/subscribe" (post push_subscribe)).route "/api/push/unsubscribe" (post push_unsubscribe)).route "/api/push/test" (post push_test)).route "/api/wifi" (get wifi)).route "/api/wifi/settings" (put wifi_settings)).route "/api/wifi/scripts" (get wifi_scripts)).route "/api/wifi/test" (post wifi_test)
 
 @derive(FromJson)
-struct LoginBody
-  password: String
+pub struct LoginBody
+  pub password: String
 
 pub const MIN_PASSWORD_CHARS: i64 = 7
 ## Check the admin password, with the shared throttle. A password changed in the web UI is
 ## stored in the database and takes precedence over the configured hash.
-def check_password s:AppState password:String -> AppResult[bool]
+pub def check_password s:AppState password:String -> AppResult[bool]
   let Some(mut hash) = ((db.admin_password_hash s.db)?).or_else (fn () = s.config.admin_password_hash) else
     return Ok false
   mut failures = s.login_failures.lock
@@ -106,11 +106,11 @@ def check_password s:AppState password:String -> AppResult[bool]
     sync.sleep_ms (1 * 1000)
   Ok ok
 
-def session_cookie s:AppState token:String -> String
+pub def session_cookie s:AppState token:String -> String
   secure = if (s.config.public_url.starts_with "https://") == true then "; Secure" else ""
   "${auth.SESSION_COOKIE}=$token; Path=/; HttpOnly; SameSite=Strict$secure"
 
-def login arg:State[AppState] arg_2:axum.Json[LoginBody] -> AppResult[Response]
+pub def login arg:State[AppState] arg_2:axum.Json[LoginBody] -> AppResult[Response]
   mut s = arg.inner
   mut body = arg_2.inner
   if s.config.admin_password_hash.is_none and ((db.admin_password_hash s.db)?).is_none
@@ -123,12 +123,12 @@ def login arg:State[AppState] arg_2:axum.Json[LoginBody] -> AppResult[Response]
   Ok resp
 
 @derive(FromJson)
-struct PasswordChange
-  current: String
-  new: String
+pub struct PasswordChange
+  pub current: String
+  pub new: String
 
 ## Change the admin password. Signs out every other session and gives this one a fresh cookie.
-def change_password arg:State[AppState] unused:Admin arg_2:axum.Json[PasswordChange] -> AppResult[Response]
+pub def change_password arg:State[AppState] unused:Admin arg_2:axum.Json[PasswordChange] -> AppResult[Response]
   mut s = arg.inner
   mut body = arg_2.inner
   if (_ben_utf8_chars body.new).length < MIN_PASSWORD_CHARS
@@ -145,7 +145,7 @@ def change_password arg:State[AppState] unused:Admin arg_2:axum.Json[PasswordCha
   resp.headers.insert "set-cookie" (axum.HeaderValue.from_static (session_cookie s token))
   Ok resp
 
-def logout arg:State[AppState] headers:HeaderMap -> AppResult[Response]
+pub def logout arg:State[AppState] headers:HeaderMap -> AppResult[Response]
   mut s = arg.inner
   call_res = (((headers.get_all "cookie").filter_map (fn (v) = v.to_str.ok)).flat_map (fn (v) = v.split ";")).filter_map fn (kv)
     split_src = kv.trim
@@ -162,26 +162,26 @@ def logout arg:State[AppState] headers:HeaderMap -> AppResult[Response]
 
 @derive(Json)
 pub struct UserOverview
-  username: String
+  pub username: String
   ## The built-in Wi-Fi user rather than a kid.
-  wifi: bool
+  pub wifi: bool
   ## What to call them in the UI; the username if no name was set.
-  name: String
+  pub name: String
   ## Monday first. `null` means no limit that day.
-  allowances: Allowances
-  downtime: Array[DowntimeWindow]
+  pub allowances: Allowances
+  pub downtime: Array[DowntimeWindow]
   ## Time added (positive) or taken away (negative) today.
-  bonus_today: i64
+  pub bonus_today: i64
   ## '*' when locked on every computer, otherwise the hostnames it's locked on.
-  locks: Array[String]
-  usage_today: Array[HostUsage]
-  used_today: u32
+  pub locks: Array[String]
+  pub usage_today: Array[HostUsage]
+  pub used_today: u32
   ## Time left today across all computers, never below zero; `None` with no daily limit.
-  time_left: Option[u32]
+  pub time_left: Option[u32]
   ## Where things stand across all machines, counting time a parent added at a computer.
-  decision: Decision
+  pub decision: Decision
 
-def user_overview s:AppState id:i64 username:String today:NaiveDate -> AppResult[UserOverview]
+pub def user_overview s:AppState id:i64 username:String today:NaiveDate -> AppResult[UserOverview]
   usage_today = (db.usage s.db id today)?
   used_today = (usage_today.map (fn (u) = u.active_minutes)).sum
   policy = (db.policy_for s.db id username "" today)?
@@ -192,14 +192,14 @@ def user_overview s:AppState id:i64 username:String today:NaiveDate -> AppResult
   Ok (UserOverview { wifi: username == wifi.USER, name: opt_val ?? username, decision: evaluate (Some policy) datetime.Local.now.naive_local 0, allowances: (db.allowances s.db id)?, downtime: policy.downtime, bonus_today: (db.bonus s.db id today)?, locks: (db.locks s.db id)?, usage_today: usage_today, used_today: used_today, time_left: call_res, username: username })
 
 @derive(Json)
-struct Overview
-  today: NaiveDate
-  users: Array[UserOverview]
-  pending_requests: Array[RequestRow]
-  clients: Array[ClientRow]
-  wifi: wifi.Overview
+pub struct Overview
+  pub today: NaiveDate
+  pub users: Array[UserOverview]
+  pub pending_requests: Array[RequestRow]
+  pub clients: Array[ClientRow]
+  pub wifi: wifi.Overview
 
-def overview arg:State[AppState] unused:Admin -> AppResult[Response]
+pub def overview arg:State[AppState] unused:Admin -> AppResult[Response]
   mut s = arg.inner
   today = datetime.Local.now.date_naive
   mut users: Array[UserOverview] = []
@@ -211,12 +211,12 @@ def overview arg:State[AppState] unused:Admin -> AppResult[Response]
   ov = Overview { today: today, users: users, pending_requests: pending_requests, clients: clients, wifi: wifi_ov }
   Ok (_json_response ov.to_json)
 
-def find_user s:AppState username:String -> AppResult[i64]
+pub def find_user s:AppState username:String -> AppResult[i64]
   match (db.user_id s.db username)?
     Some(val) -> Ok val
     None -> Err AppError.NotFound
 
-def user arg:State[AppState] unused:Admin arg_2:axum.AxumPath[String] -> AppResult[Response]
+pub def user arg:State[AppState] unused:Admin arg_2:axum.AxumPath[String] -> AppResult[Response]
   mut s = arg.inner
   mut username = arg_2.inner
   id = (find_user s username)?
@@ -224,10 +224,10 @@ def user arg:State[AppState] unused:Admin arg_2:axum.AxumPath[String] -> AppResu
   Ok (_json_response u.to_json)
 
 @derive(FromJson)
-struct NewUser
-  username: String
+pub struct NewUser
+  pub username: String
 
-def add_user arg:State[AppState] unused:Admin arg_2:axum.Json[NewUser] -> AppResult[StatusCode]
+pub def add_user arg:State[AppState] unused:Admin arg_2:axum.Json[NewUser] -> AppResult[StatusCode]
   mut s = arg.inner
   mut body = arg_2.inner
   if not (valid_username body.username)
@@ -235,7 +235,7 @@ def add_user arg:State[AppState] unused:Admin arg_2:axum.Json[NewUser] -> AppRes
   (db.ensure_user s.db body.username s.config.default_allowance_minutes)?
   Ok StatusCode.CREATED
 
-def set_allowances arg:State[AppState] unused:Admin arg_2:axum.AxumPath[String] arg_3:axum.Json[Allowances] -> AppResult[StatusCode]
+pub def set_allowances arg:State[AppState] unused:Admin arg_2:axum.AxumPath[String] arg_3:axum.Json[Allowances] -> AppResult[StatusCode]
   mut s = arg.inner
   mut username = arg_2.inner
   mut allowances = arg_3.inner
@@ -246,7 +246,7 @@ def set_allowances arg:State[AppState] unused:Admin arg_2:axum.AxumPath[String] 
   s.wifi.poke
   Ok StatusCode.NO_CONTENT
 
-def _parse_downtime_json raw_body:String -> AppResult[Array[DowntimeWindow]]
+pub def _parse_downtime_json raw_body:String -> AppResult[Array[DowntimeWindow]]
   parsed = match json.try_parse raw_body
     Ok(v) -> v
     Err(_) -> return Err (AppError.BadRequest "invalid downtime json")
@@ -283,7 +283,7 @@ def _parse_downtime_json raw_body:String -> AppResult[Array[DowntimeWindow]]
     windows.push (DowntimeWindow { days: days, start: start_t, r_end: end_t })
   Ok windows
 
-def set_downtime arg:State[AppState] unused:Admin arg_2:axum.AxumPath[String] raw_body:String -> AppResult[StatusCode]
+pub def set_downtime arg:State[AppState] unused:Admin arg_2:axum.AxumPath[String] raw_body:String -> AppResult[StatusCode]
   mut s = arg.inner
   mut username = arg_2.inner
   mut windows = (_parse_downtime_json raw_body)?
@@ -295,15 +295,15 @@ def set_downtime arg:State[AppState] unused:Admin arg_2:axum.AxumPath[String] ra
   Ok StatusCode.NO_CONTENT
 
 @derive(FromJson)
-struct Minutes
-  minutes: u32
+pub struct Minutes
+  pub minutes: u32
 
 @derive(FromJson)
-struct Adjustment
+pub struct Adjustment
   ## Positive adds time, negative takes it away.
-  minutes: i64
+  pub minutes: i64
 
-def add_bonus arg:State[AppState] unused:Admin arg_2:axum.AxumPath[String] arg_3:axum.Json[Adjustment] -> AppResult[StatusCode]
+pub def add_bonus arg:State[AppState] unused:Admin arg_2:axum.AxumPath[String] arg_3:axum.Json[Adjustment] -> AppResult[StatusCode]
   mut s = arg.inner
   mut username = arg_2.inner
   mut body = arg_3.inner
@@ -329,12 +329,12 @@ def add_bonus arg:State[AppState] unused:Admin arg_2:axum.AxumPath[String] arg_3
   Ok StatusCode.NO_CONTENT
 
 @derive(FromJson)
-struct LockBody
+pub struct LockBody
   ## A computer's hostname, or None for all computers.
-  computer: Option[String]
-  locked: bool
+  pub computer: Option[String]
+  pub locked: bool
 
-def set_lock arg:State[AppState] unused:Admin arg_2:axum.AxumPath[String] arg_3:axum.Json[LockBody] -> AppResult[StatusCode]
+pub def set_lock arg:State[AppState] unused:Admin arg_2:axum.AxumPath[String] arg_3:axum.Json[LockBody] -> AppResult[StatusCode]
   mut s = arg.inner
   mut username = arg_2.inner
   mut body = arg_3.inner
@@ -349,12 +349,12 @@ def set_lock arg:State[AppState] unused:Admin arg_2:axum.AxumPath[String] arg_3:
   Ok StatusCode.NO_CONTENT
 
 @derive(FromJson)
-struct QuickLockBody
+pub struct QuickLockBody
   ## A computer's hostname, or None for all computers.
-  computer: Option[String]
+  pub computer: Option[String]
 
 ## Lock the kid's screens once, without keeping them locked: they can sign back in as usual.
-def quick_lock arg:State[AppState] unused:Admin arg_2:axum.AxumPath[String] arg_3:axum.Json[QuickLockBody] -> AppResult[StatusCode]
+pub def quick_lock arg:State[AppState] unused:Admin arg_2:axum.AxumPath[String] arg_3:axum.Json[QuickLockBody] -> AppResult[StatusCode]
   mut s = arg.inner
   mut username = arg_2.inner
   mut body = arg_3.inner
@@ -370,11 +370,11 @@ def quick_lock arg:State[AppState] unused:Admin arg_2:axum.AxumPath[String] arg_
   Ok StatusCode.NO_CONTENT
 
 @derive(FromJson)
-struct RequestsQuery
+pub struct RequestsQuery
   @serde(default)
-  all: bool
+  pub all: bool
 
-def requests arg:State[AppState] unused:Admin arg_2:Query[RequestsQuery] -> AppResult[Response]
+pub def requests arg:State[AppState] unused:Admin arg_2:Query[RequestsQuery] -> AppResult[Response]
   mut s = arg.inner
   mut q = arg_2.inner
   rows = (db.list_requests s.db (not q.all) 200)?
@@ -383,7 +383,7 @@ def requests arg:State[AppState] unused:Admin arg_2:Query[RequestsQuery] -> AppR
     items.push r.to_json
   Ok (_json_response (_join_json items))
 
-def resolve_request arg:State[AppState] unused:Admin arg_2:axum.AxumPath[i64] arg_3:axum.Json[Minutes] -> AppResult[Response]
+pub def resolve_request arg:State[AppState] unused:Admin arg_2:axum.AxumPath[i64] arg_3:axum.Json[Minutes] -> AppResult[Response]
   mut s = arg.inner
   mut id = arg_2.inner
   mut body = arg_3.inner
@@ -394,7 +394,7 @@ def resolve_request arg:State[AppState] unused:Admin arg_2:axum.AxumPath[i64] ar
     None if ((db.get_request s.db id)?).is_some -> Ok (axum.response_text "already answered" StatusCode.CONFLICT.code)
     None -> Err AppError.NotFound
 
-def clients arg:State[AppState] unused:Admin -> AppResult[Response]
+pub def clients arg:State[AppState] unused:Admin -> AppResult[Response]
   mut s = arg.inner
   rows = (db.list_clients s.db)?
   mut items: Array[String] = []
@@ -403,15 +403,15 @@ def clients arg:State[AppState] unused:Admin -> AppResult[Response]
   Ok (_json_response (_join_json items))
 
 @derive(FromJson)
-struct NewClient
-  hostname: String
+pub struct NewClient
+  pub hostname: String
 
 @derive(Json)
-struct NewClientToken
-  hostname: String
-  token: String
+pub struct NewClientToken
+  pub hostname: String
+  pub token: String
 
-def add_client arg:State[AppState] unused:Admin arg_2:axum.Json[NewClient] -> AppResult[Response]
+pub def add_client arg:State[AppState] unused:Admin arg_2:axum.Json[NewClient] -> AppResult[Response]
   mut s = arg.inner
   mut body = arg_2.inner
   mut cond = ((not body.hostname.is_empty) and (body.hostname.length <= 253))
@@ -426,7 +426,7 @@ def add_client arg:State[AppState] unused:Admin arg_2:axum.Json[NewClient] -> Ap
   tok = NewClientToken { hostname: body.hostname, token: token }
   Ok (_json_response tok.to_json)
 
-def remove_client arg:State[AppState] unused:Admin arg_2:axum.AxumPath[String] -> AppResult[StatusCode]
+pub def remove_client arg:State[AppState] unused:Admin arg_2:axum.AxumPath[String] -> AppResult[StatusCode]
   mut s = arg.inner
   mut hostname = arg_2.inner
   if (db.remove_client s.db hostname)?
@@ -435,46 +435,46 @@ def remove_client arg:State[AppState] unused:Admin arg_2:axum.AxumPath[String] -
     Err AppError.NotFound
 
 @derive(Json)
-struct PushInfo
-  public_key: String
-  subscriptions: i64
+pub struct PushInfo
+  pub public_key: String
+  pub subscriptions: i64
 
-def push_info arg:State[AppState] unused:Admin -> AppResult[Response]
+pub def push_info arg:State[AppState] unused:Admin -> AppResult[Response]
   mut s = arg.inner
   info = PushInfo { public_key: (push.public_key s.db)?, subscriptions: (push.subscription_count s.db)? }
   Ok (_json_response info.to_json)
 
-def push_subscribe arg:State[AppState] unused:Admin arg_2:axum.Json[push.Subscription] -> AppResult[StatusCode]
+pub def push_subscribe arg:State[AppState] unused:Admin arg_2:axum.Json[push.Subscription] -> AppResult[StatusCode]
   mut s = arg.inner
   mut sub = arg_2.inner
   ((push.subscribe s.db sub).map_err (fn (e) = AppError.BadRequest "$e"))?
   Ok StatusCode.NO_CONTENT
 
 @derive(FromJson)
-struct Endpoint
-  endpoint: String
+pub struct Endpoint
+  pub endpoint: String
 
-def push_unsubscribe arg:State[AppState] unused:Admin arg_2:axum.Json[Endpoint] -> AppResult[StatusCode]
+pub def push_unsubscribe arg:State[AppState] unused:Admin arg_2:axum.Json[Endpoint] -> AppResult[StatusCode]
   mut s = arg.inner
   mut body = arg_2.inner
   (push.unsubscribe s.db body.endpoint)?
   Ok StatusCode.NO_CONTENT
 
 @derive(Json)
-struct Delivered
-  delivered: i64
+pub struct Delivered
+  pub delivered: i64
 
-def push_test arg:State[AppState] unused:Admin -> AppResult[Response]
+pub def push_test arg:State[AppState] unused:Admin -> AppResult[Response]
   mut s = arg.inner
   payload = push.Payload { title: "Notifications are working", body: "You'll get a notification like this when someone asks for more time.", url: "${s.config.public_url}/", tag: None, actions: [] }
   deliv = Delivered { delivered: (s.notifier.send_push s.db payload)? }
   Ok (_json_response deliv.to_json)
 
 @derive(FromJson)
-struct AccountKid
-  kid: Option[String]
+pub struct AccountKid
+  pub kid: Option[String]
 
-def set_account arg:State[AppState] unused:Admin arg_2:axum.AxumPath[(String, String)] arg_3:axum.Json[AccountKid] -> AppResult[StatusCode]
+pub def set_account arg:State[AppState] unused:Admin arg_2:axum.AxumPath[(String, String)] arg_3:axum.Json[AccountKid] -> AppResult[StatusCode]
   mut s = arg.inner
   mut hostname = (arg_2.inner).0
   mut account = (arg_2.inner).1
@@ -489,10 +489,10 @@ def set_account arg:State[AppState] unused:Admin arg_2:axum.AxumPath[(String, St
     Err AppError.NotFound
 
 @derive(FromJson)
-struct DisplayName
-  name: String
+pub struct DisplayName
+  pub name: String
 
-def set_name arg:State[AppState] unused:Admin arg_2:axum.AxumPath[String] arg_3:axum.Json[DisplayName] -> AppResult[StatusCode]
+pub def set_name arg:State[AppState] unused:Admin arg_2:axum.AxumPath[String] arg_3:axum.Json[DisplayName] -> AppResult[StatusCode]
   mut s = arg.inner
   mut username = arg_2.inner
   mut body = arg_3.inner
@@ -504,22 +504,22 @@ def set_name arg:State[AppState] unused:Admin arg_2:axum.AxumPath[String] arg_3:
   Ok StatusCode.NO_CONTENT
 
 ## The parent is still using the page: the Admin check itself pushes the idle sign-out back.
-def keepalive unused:Admin -> StatusCode
+pub def keepalive unused:Admin -> StatusCode
   StatusCode.NO_CONTENT
 
 @derive(FromJson)
-struct HistoryQuery
-  days: Option[u32]
+pub struct HistoryQuery
+  pub days: Option[u32]
 
 @derive(Json)
-struct KidHistory
-  username: String
-  wifi: bool
-  name: String
-  days: Array[db.DayHistory]
+pub struct KidHistory
+  pub username: String
+  pub wifi: bool
+  pub name: String
+  pub days: Array[db.DayHistory]
 
 ## Each kid's daily use for the last `days` days (default four weeks), with hourly detail.
-def history arg:State[AppState] unused:Admin arg_2:Query[HistoryQuery] -> AppResult[Response]
+pub def history arg:State[AppState] unused:Admin arg_2:Query[HistoryQuery] -> AppResult[Response]
   mut s = arg.inner
   mut q = arg_2._0
   clamped_in = q.days ?? 28
@@ -531,12 +531,12 @@ def history arg:State[AppState] unused:Admin arg_2:Query[HistoryQuery] -> AppRes
     items.push kh.to_json
   Ok (_json_response (_join_json items))
 
-def wifi arg:State[AppState] unused:Admin -> AppResult[Response]
+pub def wifi arg:State[AppState] unused:Admin -> AppResult[Response]
   mut s = arg.inner
   ov = (wifi.overview s)?
   Ok (_json_response ov.to_json)
 
-def wifi_settings arg:State[AppState] unused:Admin arg_2:axum.Json[SettingsChange] -> AppResult[Response]
+pub def wifi_settings arg:State[AppState] unused:Admin arg_2:axum.Json[SettingsChange] -> AppResult[Response]
   mut s = arg.inner
   mut body = arg_2.inner
   match wifi.change_settings s body
@@ -547,19 +547,19 @@ def wifi_settings arg:State[AppState] unused:Admin arg_2:axum.Json[SettingsChang
     Err(wifi.SettingsError.Other(e)) -> Err e
     _ -> panic "non-exhaustive match"
 
-def wifi_scripts arg:State[AppState] unused:Admin -> AppResult[Response]
+pub def wifi_scripts arg:State[AppState] unused:Admin -> AppResult[Response]
   mut s = arg.inner
   sc = (wifi.scripts s.db)?
   Ok (_json_response sc.to_json)
 
 @derive(FromJson)
-struct ScriptTest
-  script: Script
+pub struct ScriptTest
+  pub script: Script
   ## Run this instead of the saved script, e.g. unsaved edits.
-  code: Option[String]
+  pub code: Option[String]
 
 ## Run a router script now. On and off change the real Wi-Fi; the page asks first.
-def wifi_test arg:State[AppState] unused:Admin arg_2:axum.Json[ScriptTest] -> AppResult[Response]
+pub def wifi_test arg:State[AppState] unused:Admin arg_2:axum.Json[ScriptTest] -> AppResult[Response]
   mut s = arg.inner
   mut body = arg_2.inner
   log.info ("script=${body.script} " + "router script test from web")

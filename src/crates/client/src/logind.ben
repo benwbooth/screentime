@@ -1,19 +1,19 @@
 ## Auto-ported from logind.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
 import path
 import dbus
-from dbus import CacheProperties
-from dbus import ZbusConn as Connection
+pub from dbus import CacheProperties
+pub from dbus import ZbusConn as Connection
 
-type OwnedObjectPath = String
-struct ManagerProxy
-  proxy: dbus.ZbusProxy
+pub type OwnedObjectPath = String
+pub struct ManagerProxy
+  pub proxy: dbus.ZbusProxy
 
-struct ManagerProxyBuilder
-  conn: dbus.ZbusConn
-  dest: String
-  path: String
-  iface: String
-  cache: dbus.CacheProperties
+pub struct ManagerProxyBuilder
+  pub conn: dbus.ZbusConn
+  pub dest: String
+  pub path: String
+  pub iface: String
+  pub cache: dbus.CacheProperties
 
 impl ManagerProxyBuilder
   pub def path self p:String -> Result[ManagerProxyBuilder, String]
@@ -49,15 +49,15 @@ impl ManagerProxy
   pub def terminate_user self uid:u32 -> Result[(), String]
     self.proxy.call_void_u32 "TerminateUser" (uid as i64)
 
-struct SessionProxy
-  proxy: dbus.ZbusProxy
+pub struct SessionProxy
+  pub proxy: dbus.ZbusProxy
 
-struct SessionProxyBuilder
-  conn: dbus.ZbusConn
-  dest: String
-  path: String
-  iface: String
-  cache: dbus.CacheProperties
+pub struct SessionProxyBuilder
+  pub conn: dbus.ZbusConn
+  pub dest: String
+  pub path: String
+  pub iface: String
+  pub cache: dbus.CacheProperties
 
 impl SessionProxyBuilder
   pub def path self p:String -> Result[SessionProxyBuilder, String]
@@ -97,13 +97,13 @@ impl SessionProxy
 
 @derive(Debug)
 pub struct SessionInfo
-  id: String
-  uid: u32
-  user: String
-  active: bool
-  remote: bool
-  locked: bool
-  r_class: String
+  pub id: String
+  pub uid: u32
+  pub user: String
+  pub active: bool
+  pub remote: bool
+  pub locked: bool
+  pub r_class: String
 
 impl SessionInfo
   ## Whether this session is being used right now and should consume screen time.
@@ -112,13 +112,13 @@ impl SessionInfo
 
 
 pub struct Logind
-  conn: dbus.ZbusConn
+  pub conn: dbus.ZbusConn
 
 impl Logind
   pub def connect -> Result[Logind, String]
     Ok (Logind { conn: dbus.zbus_system? })
 
-  def manager self -> Result[ManagerProxy, String]
+  pub def manager self -> Result[ManagerProxy, String]
     ManagerProxy.new self.conn
 
   pub def sessions self -> Result[Array[SessionInfo], String]

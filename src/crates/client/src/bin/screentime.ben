@@ -6,17 +6,17 @@ import process
 import rpassword
 import net
 import screentime_common
-from screentime_common import CLIENT_SOCKET
-from screentime_common import Decision
-from screentime_common import SocketRequest
-from screentime_common import SocketResponse
-from net import IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UnixStream, UnixListener, TcpStream, TcpListener
+pub from screentime_common import CLIENT_SOCKET
+pub from screentime_common import Decision
+pub from screentime_common import SocketRequest
+pub from screentime_common import SocketResponse
+pub from net import IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UnixStream, UnixListener, TcpStream, TcpListener
 
-const USAGE: String = "usage:\n  screentime status [USER]\n  screentime users                           every limited account on this computer\n  screentime request [MINUTES] [REASON...]   ask a parent for more time\n  screentime parent USER MINUTES             my parent is here: approve time with an admin password"
-def connect path:String -> Result[UnixStream, String]
+pub const USAGE: String = "usage:\n  screentime status [USER]\n  screentime users                           every limited account on this computer\n  screentime request [MINUTES] [REASON...]   ask a parent for more time\n  screentime parent USER MINUTES             my parent is here: approve time with an admin password"
+pub def connect path:String -> Result[UnixStream, String]
   UnixStream.connect path
 
-def send request:SocketRequest -> Result[SocketResponse, String]
+pub def send request:SocketRequest -> Result[SocketResponse, String]
   default = if (false) == true then screentime_common.CLIENT_PIPE else CLIENT_SOCKET
   socket = (env.var "SCREENTIME_SOCKET") ?? default
   ctx = (connect socket)
@@ -28,18 +28,18 @@ def send request:SocketRequest -> Result[SocketResponse, String]
   (stream.read_line reply)?
   Ok ((json.try_parse reply)?)
 
-def current_user -> Result[String, String]
+pub def current_user -> Result[String, String]
   ctx = (env.var (if (false) == true then "USERNAME" else "USER"))
   if (ctx.is_ok) == true then Ok (ctx.unwrap) else Err "can't tell who is signed in"
 
-def prompt label:String -> Result[String, String]
+pub def prompt label:String -> Result[String, String]
   print "$label"
   1.flush?
   mut s = ""
   (fs.stdin.read_line s)?
   Ok s.trim
 
-def report response:SocketResponse -> Result[(), String]
+pub def report response:SocketResponse -> Result[(), String]
   match response
     SocketResponse.Decision(decision, used_minutes) ->
       match decision
@@ -64,7 +64,7 @@ def report response:SocketResponse -> Result[(), String]
     _ -> ()
   Ok ()
 
-def main -> Result[(), String]
+pub def main -> Result[(), String]
   args: Array[String] = env.args.skip 1
   request = do
     scrutinee = (args.map (fn (_s:String) = _s)).as_slice

@@ -1,15 +1,15 @@
 ## Regression test for web UI fallback_service + revalidate middleware (SIGSEGV fix).
 import axum
 import fs
-from axum import Body
-from axum import Request
-from axum import StatusCode
-from screentime_server import AppState
-from screentime_server import open_db
-from screentime_server import router
-from screentime_server.config import Config
+pub from axum import Body
+pub from axum import Request
+pub from axum import StatusCode
+pub from screentime_server import AppState
+pub from screentime_server import open_db
+pub from screentime_server import router
+pub from screentime_server.config import Config
 
-def _mk_app web_dir:fs.Path -> (axum.Router[AppState], fs.TempDir)
+pub def _mk_app web_dir:fs.Path -> (axum.Router[AppState], fs.TempDir)
   db_dir = fs.TempDir.new.unwrap
   db_path = (db_dir.path.join "t.db").display
   pool = (open_db "sqlite://$db_path").unwrap

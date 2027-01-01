@@ -1,5 +1,5 @@
 import ui
-def main -> ()
+pub def main -> ()
   login = ui.Column id="login" children=[
     ui.Label "Screen time" id="brand", ui.Label "Sign in to manage limits and requests." id="hint",
     ui.TextField id="password" placeholder="Password",ui.Button "Sign in" id="submit"

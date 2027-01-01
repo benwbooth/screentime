@@ -12,33 +12,33 @@ import screentime_server.certs as certs
 import screentime_server.tls as tls
 import string
 import sync
-from screentime_common import DowntimeWindow
-from screentime_common import Weekday
-from screentime_server import AppState
-from screentime_server import open_db
-from screentime_server import router
-from screentime_server.config import Config
+pub from screentime_common import DowntimeWindow
+pub from screentime_common import Weekday
+pub from screentime_server import AppState
+pub from screentime_server import open_db
+pub from screentime_server import router
+pub from screentime_server.config import Config
 
-def _tls_opts ca_pem:String -> http_client.RequestOptions
+pub def _tls_opts ca_pem:String -> http_client.RequestOptions
   mut opts = http_client.default_options 10000
   opts.verify_tls = true
   opts.ca_bundle = ca_pem
   opts.http_status_as_error = false
   opts
 
-def _http_opts -> http_client.RequestOptions
+pub def _http_opts -> http_client.RequestOptions
   mut opts = http_client.default_options 10000
   opts.verify_tls = false
   opts.http_status_as_error = false
   opts
 
-def _extract_cookie_pair set_cookie:String -> String
+pub def _extract_cookie_pair set_cookie:String -> String
   semi = str_index_of set_cookie ";"
   if semi >= 0
     return set_cookie[0:semi].trim
   set_cookie.trim
 
-def _mk_state web_dir:fs.Path pw:String -> (AppState, fs.TempDir)
+pub def _mk_state web_dir:fs.Path pw:String -> (AppState, fs.TempDir)
   db_dir = fs.TempDir.new.unwrap
   db_path = (db_dir.path.join "t.db").display
   pool = (open_db "sqlite://$db_path").unwrap

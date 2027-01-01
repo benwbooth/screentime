@@ -6,11 +6,11 @@ import sync
 import crypto
 import datetime
 import reqwest
-from datetime import NaiveDate
-from screentime_common import Decision
-from screentime_common import DenyReason
+pub from datetime import NaiveDate
+pub from screentime_common import Decision
+pub from screentime_common import DenyReason
 
-def _ben_fmt_hex val:i64 width:i64 upper:bool -> String
+pub def _ben_fmt_hex val:i64 width:i64 upper:bool -> String
   digits = if upper == true then "0123456789ABCDEF" else "0123456789abcdef"
   if val == 0
     mut z = "0"
@@ -28,14 +28,14 @@ def _ben_fmt_hex val:i64 width:i64 upper:bool -> String
   while out.length < width
     out = "0$out"
   out
-def _ben_trim_end_matches s:String pat:String -> String
+pub def _ben_trim_end_matches s:String pat:String -> String
   if pat.is_empty
     return s
   mut cur = s
   while cur.ends_with pat
     cur = cur[0:(cur.length - pat.length)]
   cur
-def _ben_utf8_chars s:String -> Array[String]
+pub def _ben_utf8_chars s:String -> Array[String]
   mut out: Array[String] = []
   n = s.length
   mut i: i64 = 0
@@ -70,11 +70,11 @@ pub enum ScreentimeError
   Offline(message: String)
   Failed(message: String)
 
-type ParentResult[T] = Result[T, ScreentimeError]
-def failed message:String -> ScreentimeError
+pub type ParentResult[T] = Result[T, ScreentimeError]
+pub def failed message:String -> ScreentimeError
   ScreentimeError.Failed message
 
-def runtime -> Runtime
+pub def runtime -> Runtime
   RT: Option[Runtime] = None
   helper = fn ()
     crypto.tls_default_provider.install_default
@@ -85,54 +85,54 @@ def runtime -> Runtime
   RT ?? block_val
 
 @derive(Debug, FromJson)
-struct ApiOverview
-  today: NaiveDate
-  users: Array[ApiUser]
-  pending_requests: Array[ApiRequest]
-  clients: Array[ApiClient]
+pub struct ApiOverview
+  pub today: NaiveDate
+  pub users: Array[ApiUser]
+  pub pending_requests: Array[ApiRequest]
+  pub clients: Array[ApiClient]
   @serde(default)
-  wifi: Option[ApiWifi]
+  pub wifi: Option[ApiWifi]
 
 @derive(Debug, FromJson)
-struct ApiUser
-  username: String
+pub struct ApiUser
+  pub username: String
   @serde(default)
-  wifi: bool
-  name: String
+  pub wifi: bool
+  pub name: String
   @serde(default)
-  time_left: Option[u32]
+  pub time_left: Option[u32]
   @serde(default)
-  bonus_today: i64
+  pub bonus_today: i64
   @serde(default)
-  locks: Array[String]
-  used_today: u32
-  decision: Decision
+  pub locks: Array[String]
+  pub used_today: u32
+  pub decision: Decision
 
 @derive(Debug, FromJson)
-struct ApiRequest
-  id: i64
-  username: String
-  host: String
-  requested_minutes: Option[i64]
-  reason: Option[String]
-  created_at: String
+pub struct ApiRequest
+  pub id: i64
+  pub username: String
+  pub host: String
+  pub requested_minutes: Option[i64]
+  pub reason: Option[String]
+  pub created_at: String
 
 @derive(Debug, FromJson)
-struct ApiClient
-  hostname: String
+pub struct ApiClient
+  pub hostname: String
 
 @derive(Debug, FromJson)
-struct ApiRouter
-  on: Option[bool]
-  last_error: Option[String]
-  last_error_at: Option[String]
+pub struct ApiRouter
+  pub on: Option[bool]
+  pub last_error: Option[String]
+  pub last_error_at: Option[String]
 
 @derive(Debug, FromJson)
-struct ApiWifi
-  enabled: bool
-  password_set: bool
-  wanted_on: Option[bool]
-  router: ApiRouter
+pub struct ApiWifi
+  pub enabled: bool
+  pub password_set: bool
+  pub wanted_on: Option[bool]
+  pub router: ApiRouter
 
 ## How a kid's time reads: plenty, nearly out, or none / blocked.
 @derive(Debug, Eq)
@@ -145,68 +145,68 @@ pub enum ScreentimeTone
 @derive(Debug, Eq)
 pub struct ScreentimeWifi
   ## Wi-Fi time switches the router (paused when false).
-  enabled: bool
+  pub enabled: bool
   ## The router's password is saved on the server (set up in the web UI).
-  password_set: bool
+  pub password_set: bool
   ## "Router: <what went wrong>".
-  error: Option[String]
+  pub error: Option[String]
   ## When it went wrong (RFC 3339).
-  error_at: Option[String]
+  pub error_at: Option[String]
 
 ## One kid (or the built-in Wi-Fi user) today.
 @derive(Debug, Eq)
 pub struct ScreentimeKid
-  username: String
-  name: String
+  pub username: String
+  pub name: String
   ## For the avatar.
-  initial: String
+  pub initial: String
   ## The headline: "45 min left", "No time left", "No daily limit".
-  left: String
-  tone: ScreentimeTone
+  pub left: String
+  pub tone: ScreentimeTone
   ## Allowed on right now (not out of time, in downtime or locked).
-  allowed: bool
+  pub allowed: bool
   ## Lines under it: what's stopping them, partial locks, time used,
   ## what the router is doing.
-  details: Array[String]
+  pub details: Array[String]
   ## Kept locked on every computer (for the Wi-Fi: locked off).
-  locked_all: bool
+  pub locked_all: bool
   ## The computers it's kept locked on (when not all).
-  locked_on: Array[String]
-  used_today: u32
+  pub locked_on: Array[String]
+  pub used_today: u32
   ## Time added (positive) or taken away (negative) today.
-  bonus_today: i64
+  pub bonus_today: i64
   ## Set for the Wi-Fi user.
-  wifi: Option[ScreentimeWifi]
+  pub wifi: Option[ScreentimeWifi]
 
 ## A kid asking for more time.
 @derive(Debug, Eq)
 pub struct ScreentimeRequest
-  id: i64
-  username: String
-  name: String
-  host: String
-  requested_minutes: Option[u32]
+  pub id: i64
+  pub username: String
+  pub name: String
+  pub host: String
+  pub requested_minutes: Option[u32]
   ## "wants 30 min more" / "wants more time".
-  asked: String
-  reason: Option[String]
+  pub asked: String
+  pub reason: Option[String]
   ## RFC 3339.
-  created_at: String
+  pub created_at: String
   ## For a notification: "Ryan wants 30 min more".
-  title: String
+  pub title: String
   ## For a notification: the reason, or which computer.
-  body: String
+  pub body: String
 
 @derive(Debug, Eq)
 pub struct ScreentimeOverview
   ## The server's today (YYYY-MM-DD).
-  today: String
-  requests: Array[ScreentimeRequest]
+  pub today: String
+  pub requests: Array[ScreentimeRequest]
   ## The kids (not the Wi-Fi).
-  kids: Array[ScreentimeKid]
+  pub kids: Array[ScreentimeKid]
   ## The Wi-Fi user, when the server has one.
-  wifi: Option[ScreentimeKid]
+  pub wifi: Option[ScreentimeKid]
   ## Computers' hostnames, for per-computer locks.
-  computers: Array[String]
+  pub computers: Array[String]
 
 ## "45 min", "1 h", "1 h 30 min" (as the web UI writes it).
 pub def screentime_minutes minutes:u32 -> String
@@ -236,7 +236,7 @@ pub def screentime_server server:String -> String
     "https://$s"
 
 ## What's stopping them, in words (the web UI's status line).
-def blocked_text decision:Decision today:NaiveDate -> Option[String]
+pub def blocked_text decision:Decision today:NaiveDate -> Option[String]
   match decision
     Decision.Allowed(_) | Decision.Denied(DenyReason.OutOfTime) -> None
     Decision.Denied(DenyReason.Downtime(until)) ->
@@ -252,7 +252,7 @@ def blocked_text decision:Decision today:NaiveDate -> Option[String]
     Decision.Denied(DenyReason.Locked) -> Some "Locked"
     _ -> panic "non-exhaustive match"
 
-def kid u:ApiUser today:NaiveDate wifi:Option[ApiWifi] -> ScreentimeKid
+pub def kid u:ApiUser today:NaiveDate wifi:Option[ApiWifi] -> ScreentimeKid
   match_val = match u.time_left
     Some(0) -> ("No time left", ScreentimeTone.Off)
     Some(mut m) ->
@@ -289,7 +289,7 @@ def kid u:ApiUser today:NaiveDate wifi:Option[ApiWifi] -> ScreentimeKid
     ScreentimeWifi { enabled: w.enabled, password_set: w.password_set, error: w.router.last_error.map (fn (e:String) = "Router: $e"), error_at: w.router.last_error_at }
   ScreentimeKid { username: u.username, name: if (wifi.is_some) == true then "Wi-Fi" else u.name, initial: ((_ben_utf8_chars u.name).next ?? "?").to_upper, left: left, tone: tone, allowed: (u.decision is Decision.Allowed(_)), details: details.flatten, locked_all: locked_all, locked_on: if (locked_all) == true then [] else u.locks, used_today: u.used_today, bonus_today: u.bonus_today, wifi: wifi_state }
 
-def overview_from o:ApiOverview -> ScreentimeOverview
+pub def overview_from o:ApiOverview -> ScreentimeOverview
   helper = fn (username:String)
     ((o.users.find (fn (u:ApiUser) = u.username == username)).map (fn (u:ApiUser) = u.name)) ?? username
   requests = o.pending_requests.map fn (r:ApiRequest)
@@ -311,13 +311,13 @@ def overview_from o:ApiOverview -> ScreentimeOverview
 
 ## Why a request didn't get through, in words (reqwest's top line says
 ## nothing; the cause underneath does).
-def offline_message e:String -> String
+pub def offline_message e:String -> String
   why = e.trim
   hint = if ((why.contains "timed out") or (why.contains "connect")) == true then " Screen time only answers on your home Wi-Fi or VPN." else ""
   "Can't reach the server: $why.$hint"
 
 ## A server's error reply in words.
-def plain_error status:u16 body:String -> String
+pub def plain_error status:u16 body:String -> String
   body_val = body.trim
   text = do
     if (body_val.is_empty or (body_val.length > 300)) or (body_val.starts_with "<")
@@ -339,13 +339,13 @@ def plain_error status:u16 body:String -> String
 
 ## The Screen time server and this phone's session on it.
 pub struct ScreentimeClient
-  server: String
+  pub server: String
   ## The admin password, for signing in again when a session ends.
-  password: Mutex[String]
-  token: Mutex[String]
+  pub password: Mutex[String]
+  pub token: Mutex[String]
   ## One sign-in at a time (parallel calls whose session ended share it).
-  signing_in: Mutex[()]
-  http: Client
+  pub signing_in: Mutex[()]
+  pub http: Client
 
 impl ScreentimeClient
   ## `password` is the saved admin password ("" none).
@@ -426,7 +426,7 @@ impl ScreentimeClient
 
 
 ## A username in a URL path (they're plain names; anything else escaped).
-def path_part s:String -> String
+pub def path_part s:String -> String
   s.bytes.map fn (b)
     match b
       65..=90 | 97..=122 | 48..=57 | 45 | 95 | 46 | 126 -> b as String
@@ -435,7 +435,7 @@ def path_part s:String -> String
 impl ScreentimeClient
   ## An API call with the session, signing in again (once) with the saved
   ## password when there's no session or it ended.
-  def call self method:String path:String body:Option[json.Json] -> Result[String, String]
+  pub def call self method:String path:String body:Option[json.Json] -> Result[String, String]
     mut token = self.token.get
     if token.is_empty
       token = (self.sign_in_saved token)?
@@ -452,7 +452,7 @@ impl ScreentimeClient
   ## Signs in with the saved password unless another call already did
   ## since `stale` stopped working. A password the server refuses is
   ## forgotten (ScreentimeError::SignIn: the app asks for it again).
-  def sign_in_saved self stale:String -> Result[String, String]
+  pub def sign_in_saved self stale:String -> Result[String, String]
     _one = self.signing_in.get
     current = self.token.get
     if (not current.is_empty) and (current != stale)
@@ -471,7 +471,7 @@ impl ScreentimeClient
       Err(e) -> Err e
 
   ## POST /api/login: the new session's token.
-  def sign_in self password:String -> Result[String, String]
+  pub def sign_in self password:String -> Result[String, String]
     if password.is_empty
       return Err ScreentimeError.WrongPassword
     url = "${self.server}/api/login"
@@ -490,7 +490,7 @@ impl ScreentimeClient
         _ -> Err (failed (plain_error status text))
     ((runtime.spawn fut).map_err (fn (e) = failed e))?
 
-  def send self method:String path:String body:Option[json.Json] -> Result[(u16, String), String]
+  pub def send self method:String path:String body:Option[json.Json] -> Result[(u16, String), String]
     url = "${self.server}$path"
     method_val = ((reqwest.Method.from_bytes method.bytes).map_err (fn (e) = failed e))?
     token = self.token.get
@@ -507,16 +507,16 @@ impl ScreentimeClient
     ((runtime.spawn fut).map_err (fn (e) = failed e))?
 
 
-def session_cookie headers:HeaderMap -> Option[String]
+pub def session_cookie headers:HeaderMap -> Option[String]
   call_res = ((headers.get_all reqwest.r_header.SET_COOKIE).filter_map (fn (v) = v.to_str.ok)).find_map fn (c)
     text = ((c.split ";").next?).trim
     prefix_str = "$COOKIE="
     (if (text.starts_with prefix_str) == true then Some text[prefix_str.length:] else None).map (fn (_s) = "$_s")
   call_res.filter (fn (t) = not t.is_empty)
 
-const SAMPLE: String = "{\n        \"today\": \"2026-12-02\",\n        \"users\": [\n            {\"username\": \"ryan\", \"wifi\": false, \"name\": \"Ryan\", \"allowances\": [0,0,0,0,0,0,0], \"downtime\": [],\n             \"bonus_today\": 30, \"locks\": [\"Ryan-PC\"], \"usage_today\": [], \"used_today\": 25, \"time_left\": 5,\n             \"decision\": {\"decision\": \"allowed\", \"remaining_minutes\": 5}},\n            {\"username\": \"chloe\", \"wifi\": false, \"name\": \"Chloe\", \"allowances\": [null,null,null,null,null,null,null], \"downtime\": [],\n             \"bonus_today\": 0, \"locks\": [], \"usage_today\": [], \"used_today\": 0, \"time_left\": null,\n             \"decision\": {\"decision\": \"denied\", \"reason\": {\"kind\": \"downtime\", \"until\": \"2026-12-02T07:00:00\"}}},\n            {\"username\": \"wifi\", \"wifi\": true, \"name\": \"Wi-Fi\", \"allowances\": [60,60,60,60,60,60,60], \"downtime\": [],\n             \"bonus_today\": 0, \"locks\": [\"*\"], \"usage_today\": [], \"used_today\": 61, \"time_left\": 0,\n             \"decision\": {\"decision\": \"denied\", \"reason\": {\"kind\": \"locked\"}}}\n        ],\n        \"pending_requests\": [\n            {\"id\": 7, \"username\": \"ryan\", \"host\": \"Ryan-PC\", \"requested_minutes\": 30, \"reason\": \"homework\",\n             \"status\": \"pending\", \"granted_minutes\": null, \"created_at\": \"2026-12-02T18:00:00+00:00\", \"resolved_at\": null}\n        ],\n        \"clients\": [{\"hostname\": \"Ryan-PC\", \"last_seen\": null, \"accounts\": []}, {\"hostname\": \"Chloe-PC\", \"last_seen\": null}],\n        \"wifi\": {\"username\": \"wifi\", \"enabled\": true, \"password_set\": true, \"router_url\": \"http://192.168.1.1\",\n                 \"router_user\": \"admin\", \"wanted_on\": false, \"router\": {\"on\": false, \"last_changed_at\": null,\n                 \"last_error\": null, \"last_error_at\": null}, \"custom_scripts\": []}\n    }"
+pub const SAMPLE: String = "{\n        \"today\": \"2026-12-02\",\n        \"users\": [\n            {\"username\": \"ryan\", \"wifi\": false, \"name\": \"Ryan\", \"allowances\": [0,0,0,0,0,0,0], \"downtime\": [],\n             \"bonus_today\": 30, \"locks\": [\"Ryan-PC\"], \"usage_today\": [], \"used_today\": 25, \"time_left\": 5,\n             \"decision\": {\"decision\": \"allowed\", \"remaining_minutes\": 5}},\n            {\"username\": \"chloe\", \"wifi\": false, \"name\": \"Chloe\", \"allowances\": [null,null,null,null,null,null,null], \"downtime\": [],\n             \"bonus_today\": 0, \"locks\": [], \"usage_today\": [], \"used_today\": 0, \"time_left\": null,\n             \"decision\": {\"decision\": \"denied\", \"reason\": {\"kind\": \"downtime\", \"until\": \"2026-12-02T07:00:00\"}}},\n            {\"username\": \"wifi\", \"wifi\": true, \"name\": \"Wi-Fi\", \"allowances\": [60,60,60,60,60,60,60], \"downtime\": [],\n             \"bonus_today\": 0, \"locks\": [\"*\"], \"usage_today\": [], \"used_today\": 61, \"time_left\": 0,\n             \"decision\": {\"decision\": \"denied\", \"reason\": {\"kind\": \"locked\"}}}\n        ],\n        \"pending_requests\": [\n            {\"id\": 7, \"username\": \"ryan\", \"host\": \"Ryan-PC\", \"requested_minutes\": 30, \"reason\": \"homework\",\n             \"status\": \"pending\", \"granted_minutes\": null, \"created_at\": \"2026-12-02T18:00:00+00:00\", \"resolved_at\": null}\n        ],\n        \"clients\": [{\"hostname\": \"Ryan-PC\", \"last_seen\": null, \"accounts\": []}, {\"hostname\": \"Chloe-PC\", \"last_seen\": null}],\n        \"wifi\": {\"username\": \"wifi\", \"enabled\": true, \"password_set\": true, \"router_url\": \"http://192.168.1.1\",\n                 \"router_user\": \"admin\", \"wanted_on\": false, \"router\": {\"on\": false, \"last_changed_at\": null,\n                 \"last_error\": null, \"last_error_at\": null}, \"custom_scripts\": []}\n    }"
 @test
-def test_overview_reads_like_the_web_ui -> ()
+pub def test_overview_reads_like_the_web_ui -> ()
   o = overview_from (ApiOverview.from_json (json.try_parse SAMPLE).unwrap).unwrap
   assert_eq o.computers ["Ryan-PC", "Chloe-PC"]
   ryan = o.kids[0]
@@ -539,7 +539,7 @@ test "overview_reads_like_the_web_ui"
   test_overview_reads_like_the_web_ui
 
 @test
-def test_minutes_and_amounts -> ()
+pub def test_minutes_and_amounts -> ()
   assert_eq (screentime_minutes 45) "45 min"
   assert_eq (screentime_minutes 60) "1 h"
   assert_eq (screentime_minutes 90) "1 h 30 min"
@@ -551,7 +551,7 @@ test "minutes_and_amounts"
   test_minutes_and_amounts
 
 @test
-def test_servers_and_errors -> ()
+pub def test_servers_and_errors -> ()
   assert_eq (screentime_server "") DEFAULT_SERVER
   assert_eq (screentime_server "st.example.org/") "https://st.example.org"
   assert_eq (plain_error 409 "already answered") "Already answered."

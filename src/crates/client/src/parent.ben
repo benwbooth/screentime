@@ -4,13 +4,13 @@ import fs
 import libc
 import string
 
-const PAM_SUCCESS: i64 = 0
-const PAM_BUF_ERR: i64 = 5
-const PAM_CONV_ERR: i64 = 19
-const PAM_PROMPT_ECHO_OFF: i64 = 1
-const PAM_PROMPT_ECHO_ON: i64 = 2
+pub const PAM_SUCCESS: i64 = 0
+pub const PAM_BUF_ERR: i64 = 5
+pub const PAM_CONV_ERR: i64 = 19
+pub const PAM_PROMPT_ECHO_OFF: i64 = 1
+pub const PAM_PROMPT_ECHO_ON: i64 = 2
 
-def _open_libpam -> i64
+pub def _open_libpam -> i64
   unsafe
     mut h = ffi.dlopen ""
     if h != 0 and (ffi.dlsym h "pam_start") != 0
@@ -20,7 +20,7 @@ def _open_libpam -> i64
       return h
     ffi.dlopen "libpam.so"
 
-def _open_libc -> i64
+pub def _open_libc -> i64
   unsafe
     mut h = ffi.dlopen ""
     if h != 0 and (ffi.dlsym h "getpwnam_r") != 0
@@ -28,7 +28,7 @@ def _open_libc -> i64
     ffi.dlopen "libc.so.6"
 
 ## C ABI callback for `struct pam_conv.conv`.
-def _pam_pw_conv num_msg_raw:i64 msg:i64 resp:i64 appdata_ptr:i64 -> i64
+pub def _pam_pw_conv num_msg_raw:i64 msg:i64 resp:i64 appdata_ptr:i64 -> i64
   num_msg = libc.c_i32 num_msg_raw
   if num_msg <= 0 or msg == 0 or resp == 0
     return PAM_CONV_ERR
@@ -255,7 +255,7 @@ pub def in_group user:String group:String -> bool
   found
 
 @test
-def test_group_lookup -> ()
+pub def test_group_lookup -> ()
   assert (in_group "root" "root")
   assert (not (in_group "root" "no-such-group-screentime"))
   assert (not (in_group "no-such-user-screentime" "root"))
@@ -264,7 +264,7 @@ test "group_lookup"
   test_group_lookup
 
 @test
-def test_group_members_and_human_accounts -> ()
+pub def test_group_members_and_human_accounts -> ()
   root_members = group_members "root"
   assert (root_members.any (fn (u) = u == "root"))
   assert (group_members "no-such-group-screentime").is_empty
@@ -275,7 +275,7 @@ test "group_members_and_human_accounts"
   test_group_members_and_human_accounts
 
 @test
-def test_pam_authenticate_bad_user -> ()
+pub def test_pam_authenticate_bad_user -> ()
   dir = fs.TempDir.new.unwrap
   res = authenticate "screentime-test-nonexistent" (Some dir.path.display) "no-such-user-screentime" "wrong-pass"
   assert res.is_err

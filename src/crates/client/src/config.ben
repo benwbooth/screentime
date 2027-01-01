@@ -5,7 +5,7 @@ import path
 import pinning
 import screentime_common
 
-def _ben_trim_end_matches s:String pat:String -> String
+pub def _ben_trim_end_matches s:String pat:String -> String
   if pat.is_empty
     return s
   mut cur = s
@@ -14,32 +14,32 @@ def _ben_trim_end_matches s:String pat:String -> String
   cur
 pub struct Config
   ## Base URL of the screentime server. Without one the daemon runs on its cached policy.
-  server: Option[String]
-  token: Option[String]
+  pub server: Option[String]
+  pub token: Option[String]
   ## Extra CA certificate (PEM) to trust for the server, e.g. for a self-signed one.
-  ca_file: Option[Path]
+  pub ca_file: Option[Path]
   ## SHA-256 of the server's certificate. When set, only that certificate is accepted,
   ## which lets a self-signed server work without installing a CA.
-  server_fingerprint: Option[Array[u8]]
+  pub server_fingerprint: Option[Array[u8]]
   ## Local account names to limit.
-  users: Array[String]
+  pub users: Array[String]
   ## Local account name -> the name the server knows them by, when they differ
   ## (`SCREENTIME_USERS=ryany=ryan`), so one kid has one schedule across computers.
-  server_names: Dict[String, String]
-  state_dir: Path
-  socket: Path
+  pub server_names: Dict[String, String]
+  pub state_dir: Path
+  pub socket: Path
   ## How long a session stays locked after time runs out before it is signed out, when
   ## `sign_out` is on.
-  grace: i64
+  pub grace: i64
   ## Sign kids out once the grace period is over. Off by default: their sessions stay locked,
   ## with everything still open, and are locked again whenever they're unlocked.
-  sign_out: bool
-  host: String
+  pub sign_out: bool
+  pub host: String
   ## Members of this group can approve time on the spot with "My parent is here".
-  admin_group: String
-  pam_service: String
+  pub admin_group: String
+  pub pam_service: String
   ## Replaces /etc/pam.d for the parent check; only for tests.
-  pam_confdir: Option[String]
+  pub pam_confdir: Option[String]
 
 impl Config
   pub def from_env -> Result[Config, String]
@@ -119,7 +119,7 @@ impl Config
 
 
 ## `a,b=c` -> local accounts `[a, b]`, with `b` known to the server as `c`.
-def parse_users list:String -> (Array[String], Dict[String, String])
+pub def parse_users list:String -> (Array[String], Dict[String, String])
   mut users: Array[String] = []
   mut server_names: Dict[String, String] = Dict {}
   for entry in (list.split ",").map (fn (_s) = _s.trim)
@@ -134,15 +134,15 @@ def parse_users list:String -> (Array[String], Dict[String, String])
       _ -> ()
   (users, server_names)
 
-const DEFAULT_STATE_DIR: String = "/var/lib/screentime"
-const DEFAULT_SOCKET: String = screentime_common.CLIENT_SOCKET
-const DEFAULT_ADMIN_GROUP: String = "wheel"
-def hostname -> String
+pub const DEFAULT_STATE_DIR: String = "/var/lib/screentime"
+pub const DEFAULT_SOCKET: String = screentime_common.CLIENT_SOCKET
+pub const DEFAULT_ADMIN_GROUP: String = "wheel"
+pub def hostname -> String
   name = (fs.read_text "/proc/sys/kernel/hostname").ok
   ((name.map (fn (h) = h.trim)).filter (fn (h) = not h.is_empty)) ?? "unknown"
 
 @test
-def test_users_with_server_names -> ()
+pub def test_users_with_server_names -> ()
   (users, names) = parse_users " sam , ryany = ryan ,, =x"
   assert_eq users ["sam", "ryany"]
   assert_eq ((names.get "ryany").map (fn (_s:String) = _s)) (Some "ryan")

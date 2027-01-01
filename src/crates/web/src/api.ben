@@ -3,127 +3,127 @@ import json
 import web_sys
 import datetime
 import gloo_net
-from screentime_common import Decision
-from screentime_common import DowntimeWindow
-from datetime import NaiveDate
-from gloo_net import Request
-from gloo_net import Response
+pub from screentime_common import Decision
+pub from screentime_common import DowntimeWindow
+pub from datetime import NaiveDate
+pub from gloo_net import Request
+pub from gloo_net import Response
 
 @derive(FromJson)
-struct Delivered
-  delivered: i64
+pub struct Delivered
+  pub delivered: i64
 
 
 pub type Allowances = Array[Option[u32]]
 @derive(Debug, Eq, FromJson)
 pub struct HostUsage
-  host: String
-  active_minutes: u32
-  local_bonus_minutes: u32
+  pub host: String
+  pub active_minutes: u32
+  pub local_bonus_minutes: u32
 
 @derive(Debug, Eq, FromJson)
 pub struct UserOverview
-  username: String
+  pub username: String
   ## The built-in Wi-Fi user rather than a kid.
   @serde(default)
-  wifi: bool
+  pub wifi: bool
   @serde(default)
-  time_left: Option[u32]
-  name: String
-  allowances: Allowances
-  downtime: Array[DowntimeWindow]
-  bonus_today: i64
+  pub time_left: Option[u32]
+  pub name: String
+  pub allowances: Allowances
+  pub downtime: Array[DowntimeWindow]
+  pub bonus_today: i64
   @serde(default)
-  locks: Array[String]
-  usage_today: Array[HostUsage]
-  used_today: u32
-  decision: Decision
+  pub locks: Array[String]
+  pub usage_today: Array[HostUsage]
+  pub used_today: u32
+  pub decision: Decision
 
 @derive(Debug, Eq, FromJson)
 pub struct RequestRow
-  id: i64
-  username: String
-  host: String
-  requested_minutes: Option[i64]
-  reason: Option[String]
-  status: String
-  granted_minutes: Option[i64]
-  created_at: String
+  pub id: i64
+  pub username: String
+  pub host: String
+  pub requested_minutes: Option[i64]
+  pub reason: Option[String]
+  pub status: String
+  pub granted_minutes: Option[i64]
+  pub created_at: String
 
 @derive(Debug, Eq, FromJson)
 pub struct AccountRow
-  name: String
-  admin: bool
-  kid: Option[String]
-  new: bool
+  pub name: String
+  pub admin: bool
+  pub kid: Option[String]
+  pub new: bool
 
 @derive(Debug, Eq, FromJson)
 pub struct ClientRow
-  hostname: String
-  last_seen: Option[String]
+  pub hostname: String
+  pub last_seen: Option[String]
   @serde(default)
-  accounts: Array[AccountRow]
+  pub accounts: Array[AccountRow]
 
 @derive(Debug, Eq, FromJson)
 pub struct Overview
-  today: NaiveDate
-  users: Array[UserOverview]
-  pending_requests: Array[RequestRow]
-  clients: Array[ClientRow]
+  pub today: NaiveDate
+  pub users: Array[UserOverview]
+  pub pending_requests: Array[RequestRow]
+  pub clients: Array[ClientRow]
   @serde(default)
-  wifi: Option[Wifi]
+  pub wifi: Option[Wifi]
 
 @derive(Debug, Eq, FromJson)
 pub struct RouterStatus
-  on: Option[bool]
-  last_changed_at: Option[String]
-  last_error: Option[String]
-  last_error_at: Option[String]
+  pub on: Option[bool]
+  pub last_changed_at: Option[String]
+  pub last_error: Option[String]
+  pub last_error_at: Option[String]
 
 ## The router side of Wi-Fi time; its schedule, time and history belong to the built-in Wi-Fi
 ## user. The router password itself never comes back, only whether it's set.
 @derive(Debug, Eq, FromJson)
 pub struct Wifi
-  username: String
-  enabled: bool
-  password_set: bool
-  router_url: String
-  router_user: String
-  wanted_on: Option[bool]
-  router: RouterStatus
+  pub username: String
+  pub enabled: bool
+  pub password_set: bool
+  pub router_url: String
+  pub router_user: String
+  pub wanted_on: Option[bool]
+  pub router: RouterStatus
   ## "on", "off" and/or "status": scripts changed from the built-in ones.
   @serde(default)
-  custom_scripts: Array[String]
+  pub custom_scripts: Array[String]
 
 ## The router scripts as saved, with the built-in ones for "Reset to default".
 @derive(Debug, Eq, FromJson)
 pub struct Scripts
-  on: String
-  off: String
-  status: String
-  default_on: String
-  default_off: String
-  default_status: String
+  pub on: String
+  pub off: String
+  pub status: String
+  pub default_on: String
+  pub default_off: String
+  pub default_status: String
 
 ## What a script run did.
 @derive(Debug, Eq, FromJson)
 pub struct ScriptOutcome
-  ok: bool
+  pub ok: bool
   @serde(default)
-  value: json.Json
-  message: Option[String]
+  pub value: json.Json
+  pub message: Option[String]
   @serde(default)
-  logs: Array[String]
+  pub logs: Array[String]
 
 @derive(Debug, FromJson)
 pub struct PushInfo
-  public_key: String
-  subscriptions: i64
+  pub public_key: String
+  pub subscriptions: i64
 
 @derive(Debug, FromJson)
 pub struct NewClientToken
-  hostname: String
-  token: String
+  pub hostname: String
+  pub token: String
 
 @derive(Debug, Eq)
 pub enum ApiError
@@ -139,12 +139,12 @@ impl Display for ApiError
       ApiError.Message(m) ->
         f += "$m"
 
-type ApiResult[T] = Result[T, ApiError]
+pub type ApiResult[T] = Result[T, ApiError]
 ## The UI version the server named in its first reply since this page loaded.
-static mut UI_VERSION: Option[String] = None
+pub static mut UI_VERSION: Option[String] = None
 ## The server was upgraded while this page was open: load the new UI rather than misread the
 ## new API with the old one. Returns true when a reload is under way.
-def reload_if_upgraded resp:Response -> bool
+pub def reload_if_upgraded resp:Response -> bool
   let Some(mut version) = resp.headers.get "x-screentime-ui" else
     return false
   callback = fn (v_in:Option[String])
@@ -162,7 +162,7 @@ def reload_if_upgraded resp:Response -> bool
       w.location.reload
   upgraded
 
-def check resp:Result[Response, Error] -> ApiResult[Response]
+pub def check resp:Result[Response, Error] -> ApiResult[Response]
   resp_val = (resp.map_err (fn (e) = ApiError.Message "Can't reach the server ($e)."))?
   if reload_if_upgraded resp_val
     return Err (ApiError.Message "Screen time was updated; reloading\u{2026}")
@@ -174,13 +174,13 @@ def check resp:Result[Response, Error] -> ApiResult[Response]
       text = resp_val.text ?? ""
       Err (ApiError.Message (if (text.is_empty) == true then "Error ${resp_val.status}" else text))
 
-def json[T] resp:Response -> ApiResult[T]
+pub def json[T] resp:Response -> ApiResult[T]
   resp.json.map_err (fn (e) = ApiError.Message "Unexpected reply ($e).")
 
-def get[T] url:String -> ApiResult[T]
+pub def get[T] url:String -> ApiResult[T]
   json ((check (Request.get url).send)?)
 
-def send[B] method:String url:String body:B -> ApiResult[Response]
+pub def send[B] method:String url:String body:B -> ApiResult[Response]
   builder = match method
     "PUT" -> Request.put url
     "DELETE" -> Request.delete url
@@ -200,27 +200,27 @@ pub def change_password current:String new:String -> ApiResult[()]
 ## One day of a kid's use: the total and minutes in each hour, midnight first.
 @derive(Debug, Eq, FromJson)
 pub struct DayHistory
-  day: NaiveDate
-  minutes: u32
-  hours: Array[u32]
+  pub day: NaiveDate
+  pub minutes: u32
+  pub hours: Array[u32]
   @serde(default)
-  sessions: Array[PlaySession]
+  pub sessions: Array[PlaySession]
 
 ## A stretch of continuous use on one computer; times are RFC 3339 in UTC.
 @derive(Debug, Eq, FromJson)
 pub struct PlaySession
-  host: String
-  started_at: String
-  ended_at: String
-  minutes: u32
+  pub host: String
+  pub started_at: String
+  pub ended_at: String
+  pub minutes: u32
 
 @derive(Debug, Eq, FromJson)
 pub struct KidHistory
-  username: String
+  pub username: String
   @serde(default)
-  wifi: bool
-  name: String
-  days: Array[DayHistory]
+  pub wifi: bool
+  pub name: String
+  pub days: Array[DayHistory]
 
 pub def history days:u32 -> ApiResult[Array[KidHistory]]
   get "/api/history?days=$days"

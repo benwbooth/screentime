@@ -9,26 +9,26 @@ import script
 import sync
 import reqwest
 import url
-from datetime import Local
-from datetime import Utc
-from screentime_common import Decision
-from screentime_common import UsageReport
-from screentime_common import evaluate
-from sqlx import SqlitePool
-from sync import Notify
-from app_state import AppState
-from wifi_types import RouterStatus
-from wifi_types import Wifi
-from url import ParsedUrl
+pub from datetime import Local
+pub from datetime import Utc
+pub from screentime_common import Decision
+pub from screentime_common import UsageReport
+pub from screentime_common import evaluate
+pub from sqlx import SqlitePool
+pub from sync import Notify
+pub from app_state import AppState
+pub from wifi_types import RouterStatus
+pub from wifi_types import Wifi
+pub from url import ParsedUrl
 
-def _ben_trim_end_matches s:String pat:String -> String
+pub def _ben_trim_end_matches s:String pat:String -> String
   if pat.is_empty
     return s
   mut cur = s
   while cur.ends_with pat
     cur = cur[0:(cur.length - pat.length)]
   cur
-def _ben_utf8_chars s:String -> Array[String]
+pub def _ben_utf8_chars s:String -> Array[String]
   mut out: Array[String] = []
   n = s.length
   mut i: i64 = 0
@@ -52,22 +52,22 @@ pub const USER: String = "wifi"
 ## The "computer" its minutes are recorded under.
 pub const HOST: String = "router"
 ## How often the controller looks at the schedule even when nothing woke it.
-const TICK: i64 = 15 * 1000
+pub const TICK: i64 = 15 * 1000
 ## Wait before trying the router again after it failed.
-const RETRY_AFTER: i64 = 60 * 1000
+pub const RETRY_AFTER: i64 = 60 * 1000
 ## After a refused login, wait longer: the router locks the admin out after repeated tries.
-const RETRY_AFTER_BAD_PASSWORD: i64 = (15 * 60) * 1000
+pub const RETRY_AFTER_BAD_PASSWORD: i64 = (15 * 60) * 1000
 
 
 @derive(Debug, Eq)
 pub struct Row
-  enabled: bool
-  router_url: String
-  router_user: String
-  router_password: Option[String]
-  script_on: Option[String]
-  script_off: Option[String]
-  script_status: Option[String]
+  pub enabled: bool
+  pub router_url: String
+  pub router_user: String
+  pub router_password: Option[String]
+  pub script_on: Option[String]
+  pub script_off: Option[String]
+  pub script_status: Option[String]
 
 impl Row
   pub def from_row r:sqlite.Row -> Result[Row, String]
@@ -126,7 +126,7 @@ pub def decision db:SqlitePool -> Result[Decision, String]
   Ok (evaluate (Some policy) datetime.Local.now.naive_local 0)
 
 ## Count `minutes` more of Wi-Fi use today.
-def record_use db:SqlitePool minutes:u32 -> Result[(), String]
+pub def record_use db:SqlitePool minutes:u32 -> Result[(), String]
   id = (user_id db)?
   day = datetime.Local.now.date_naive
   so_far = (((db.usage db id day)?).find (fn (u) = u.host == HOST)).map_or 0 (fn (u) = u.active_minutes)
@@ -135,15 +135,15 @@ def record_use db:SqlitePool minutes:u32 -> Result[(), String]
 
 @derive(Debug, Default, FromJson)
 pub struct SettingsChange
-  enabled: Option[bool]
-  router_url: Option[String]
-  router_user: Option[String]
+  pub enabled: Option[bool]
+  pub router_url: Option[String]
+  pub router_user: Option[String]
   ## A new password; an empty string clears it. Left out keeps the saved one.
-  router_password: Option[String]
+  pub router_password: Option[String]
   ## New scripts; an empty string goes back to the built-in one.
-  script_on: Option[String]
-  script_off: Option[String]
-  script_status: Option[String]
+  pub script_on: Option[String]
+  pub script_off: Option[String]
+  pub script_status: Option[String]
 
 impl SettingsChange
   pub def default -> SettingsChange
@@ -174,7 +174,7 @@ impl[E] From[E] for SettingsError
   def r_from e:E -> SettingsError
     SettingsError.Other e
 
-def _change_settings_locked state:AppState change:SettingsChange -> Result[Row, SettingsError]
+pub def _change_settings_locked state:AppState change:SettingsChange -> Result[Row, SettingsError]
   mut row = (load state.db)?
   if let Some(url) = change.router_url
     opt_val = normalize_router_url url
@@ -245,12 +245,12 @@ pub def test_script state:AppState which:Script code:Option[String] -> Result[sc
 ## The scripts as saved, and the built-in ones for "Reset to default".
 @derive(Debug, Json)
 pub struct Scripts
-  on: String
-  off: String
-  status: String
-  default_on: String
-  default_off: String
-  default_status: String
+  pub on: String
+  pub off: String
+  pub status: String
+  pub default_on: String
+  pub default_off: String
+  pub default_status: String
 
 pub def scripts db:SqlitePool -> Result[Scripts, String]
   row = (load db)?
@@ -260,17 +260,17 @@ pub def scripts db:SqlitePool -> Result[Scripts, String]
 @derive(Debug, Json)
 pub struct Overview
   ## The built-in user's username, for its schedule, time and history.
-  username: String
+  pub username: String
   ## Wi-Fi time switches the router.
-  enabled: bool
-  password_set: bool
-  router_url: String
-  router_user: String
+  pub enabled: bool
+  pub password_set: bool
+  pub router_url: String
+  pub router_user: String
   ## What the router should be set to; `None` when the server leaves it alone.
-  wanted_on: Option[bool]
-  router: RouterStatus
+  pub wanted_on: Option[bool]
+  pub router: RouterStatus
   ## Which scripts were changed from the built-in ones.
-  custom_scripts: Array[Script]
+  pub custom_scripts: Array[Script]
 
 pub def overview state:AppState -> Result[Overview, String]
   row = (load state.db)?
@@ -280,7 +280,7 @@ pub def overview state:AppState -> Result[Overview, String]
 
 ## What the router should be: on while the Wi-Fi user is allowed, off otherwise. When Wi-Fi
 ## time is turned off, the server's own "off" gets undone; otherwise it leaves the router alone.
-def wanted row:Row allowed:bool router_on:Option[bool] -> Option[bool]
+pub def wanted row:Row allowed:bool router_on:Option[bool] -> Option[bool]
   if not row.password_set
     return None
   if row.enabled
@@ -293,7 +293,7 @@ def wanted row:Row allowed:bool router_on:Option[bool] -> Option[bool]
 ## Get the router to `on`. When the server doesn't know what the router is doing yet (it just
 ## started), ask the status script first, so a restart doesn't re-apply a setting that's already
 ## there (applying restarts the radios).
-def switch state:AppState row:Row on:bool known:Option[bool] -> Result[(), script.Outcome]
+pub def switch state:AppState row:Row on:bool known:Option[bool] -> Result[(), script.Outcome]
   if known.is_none
     status = run_script state row Script.Status None
     if status.ok and (status.value.as_bool == (Some on))
@@ -385,7 +385,7 @@ pub def run state:AppState -> ()
     _ = state.wifi.wake.notified_timeout wait_ms
 
 @test
-def test_router_addresses -> ()
+pub def test_router_addresses -> ()
   assert_eq (normalize_router_url "192.168.1.1") (Some "http://192.168.1.1")
   assert_eq (normalize_router_url " http://192.168.1.1/ ") (Some "http://192.168.1.1")
   assert_eq (normalize_router_url "https://routerlogin.net:8443") (Some "https://routerlogin.net:8443")
@@ -398,7 +398,7 @@ test "router_addresses"
   test_router_addresses
 
 @test
-def test_wanted_follows_the_schedule_only_when_turned_on -> ()
+pub def test_wanted_follows_the_schedule_only_when_turned_on -> ()
   mut row = Row { enabled: true, router_url: "http://192.168.1.1", router_user: "admin", router_password: Some "x", script_on: None, script_off: None, script_status: None }
   assert_eq (row.script Script.On) script.DEFAULT_ON
   assert_eq (wanted row false (Some true)) (Some false)

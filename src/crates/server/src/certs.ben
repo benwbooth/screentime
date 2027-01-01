@@ -4,17 +4,17 @@ import fs
 import libc
 import path
 import string
-from path import Path
+pub from path import Path
 
-const EVP_PKEY_RSA: i64 = 6
-const MBSTRING_ASC: i64 = 4097
-const NID_BASIC_CONSTRAINTS: i64 = 87
-const NID_KEY_USAGE: i64 = 83
-const NID_EXT_KEY_USAGE: i64 = 126
-const NID_SUBJECT_ALT_NAME: i64 = 85
-const BIO_C_GET_BUF_MEM_PTR: i64 = 115
+pub const EVP_PKEY_RSA: i64 = 6
+pub const MBSTRING_ASC: i64 = 4097
+pub const NID_BASIC_CONSTRAINTS: i64 = 87
+pub const NID_KEY_USAGE: i64 = 83
+pub const NID_EXT_KEY_USAGE: i64 = 126
+pub const NID_SUBJECT_ALT_NAME: i64 = 85
+pub const BIO_C_GET_BUF_MEM_PTR: i64 = 115
 
-def _open_libcrypto -> i64
+pub def _open_libcrypto -> i64
   unsafe
     mut h = ffi.dlopen ""
     if h != 0 and (ffi.dlsym h "X509_new") != 0
@@ -27,18 +27,18 @@ def _open_libcrypto -> i64
       return h
     ffi.dlopen "libcrypto.so"
 
-def _open_libc -> i64
+pub def _open_libc -> i64
   unsafe
     mut h = ffi.dlopen ""
     if h != 0 and (ffi.dlsym h "fopen") != 0
       return h
     ffi.dlopen "libc.so.6"
 
-def _hex_upper_nibble n:i64 -> String
+pub def _hex_upper_nibble n:i64 -> String
   digits = "0123456789ABCDEF"
   str_from_byte (str_byte_at digits (n & 15))
 
-def _format_fingerprint_bytes md_ptr:i64 -> String
+pub def _format_fingerprint_bytes md_ptr:i64 -> String
   mut out = ""
   unsafe
     mut i: i64 = 0
@@ -51,7 +51,7 @@ def _format_fingerprint_bytes md_ptr:i64 -> String
       i += 1
   out
 
-def _write_file_mode path_s:String data:String mode:i64 -> bool
+pub def _write_file_mode path_s:String data:String mode:i64 -> bool
   flags = libc.O_WRONLY | libc.O_CREAT | libc.O_TRUNC
   fd = libc.open path_s flags mode
   if fd < 0
@@ -76,7 +76,7 @@ def _write_file_mode path_s:String data:String mode:i64 -> bool
     _ = libc.chmod path_s mode
   ok
 
-def _is_ip_literal lc:i64 s:String -> bool
+pub def _is_ip_literal lc:i64 s:String -> bool
   mut ok = false
   unsafe
     fn_pton = ffi.dlsym lc "inet_pton"
@@ -97,7 +97,7 @@ def _is_ip_literal lc:i64 s:String -> bool
         ffi.free cs
   ok
 
-def _gen_rsa_2048 hc:i64 -> i64
+pub def _gen_rsa_2048 hc:i64 -> i64
   mut pkey: i64 = 0
   unsafe
     fn_ctx_new = ffi.dlsym hc "EVP_PKEY_CTX_new_id"
@@ -123,7 +123,7 @@ def _gen_rsa_2048 hc:i64 -> i64
     _ = ffi.call1 fn_ctx_free ctx
   pkey
 
-def _add_ext hc:i64 cert:i64 issuer:i64 nid:i64 val:String -> bool
+pub def _add_ext hc:i64 cert:i64 issuer:i64 nid:i64 val:String -> bool
   mut ok = false
   unsafe
     fn_set_ctx = ffi.dlsym hc "X509V3_set_ctx"
@@ -148,7 +148,7 @@ def _add_ext hc:i64 cert:i64 issuer:i64 nid:i64 val:String -> bool
       ffi.free v3ctx
   ok
 
-def _set_serial_rand hc:i64 lc:i64 cert:i64 -> bool
+pub def _set_serial_rand hc:i64 lc:i64 cert:i64 -> bool
   mut ok = false
   unsafe
     fn_ai_new = ffi.dlsym hc "ASN1_INTEGER_new"
@@ -178,7 +178,7 @@ def _set_serial_rand hc:i64 lc:i64 cert:i64 -> bool
       _ = ffi.call1 fn_ai_free sno
   ok
 
-def _bio_to_string hc:i64 bio:i64 -> String
+pub def _bio_to_string hc:i64 bio:i64 -> String
   mut out = ""
   unsafe
     fn_bio_ctrl = ffi.dlsym hc "BIO_ctrl"
@@ -196,7 +196,7 @@ def _bio_to_string hc:i64 bio:i64 -> String
         ffi.free box
   out
 
-def _x509_to_pem hc:i64 cert:i64 -> String
+pub def _x509_to_pem hc:i64 cert:i64 -> String
   mut out = ""
   unsafe
     fn_bio_new = ffi.dlsym hc "BIO_new"
@@ -212,7 +212,7 @@ def _x509_to_pem hc:i64 cert:i64 -> String
       _ = ffi.call1 fn_bio_free bio
   out
 
-def _pkey_to_pem hc:i64 pkey:i64 -> String
+pub def _pkey_to_pem hc:i64 pkey:i64 -> String
   mut out = ""
   unsafe
     fn_bio_new = ffi.dlsym hc "BIO_new"
@@ -228,7 +228,7 @@ def _pkey_to_pem hc:i64 pkey:i64 -> String
       _ = ffi.call1 fn_bio_free bio
   out
 
-def _read_x509_file hc:i64 lc:i64 path_s:String -> i64
+pub def _read_x509_file hc:i64 lc:i64 path_s:String -> i64
   mut cert: i64 = 0
   unsafe
     fn_fopen = ffi.dlsym lc "fopen"
@@ -249,7 +249,7 @@ def _read_x509_file hc:i64 lc:i64 path_s:String -> i64
       ffi.free cp
   cert
 
-def _read_pkey_file hc:i64 lc:i64 path_s:String -> i64
+pub def _read_pkey_file hc:i64 lc:i64 path_s:String -> i64
   mut pkey: i64 = 0
   unsafe
     fn_fopen = ffi.dlsym lc "fopen"
@@ -270,7 +270,7 @@ def _read_pkey_file hc:i64 lc:i64 path_s:String -> i64
       ffi.free cp
   pkey
 
-def _set_cn_subject hc:i64 cert:i64 cn:String set_issuer_same:bool -> ()
+pub def _set_cn_subject hc:i64 cert:i64 cn:String set_issuer_same:bool -> ()
   unsafe
     fn_name_new = ffi.dlsym hc "X509_NAME_new"
     fn_name_free = ffi.dlsym hc "X509_NAME_free"
@@ -501,7 +501,7 @@ pub def generate dir:Path names:Array[String] -> Result[(), String]
   Ok ()
 
 @test
-def test_certs_generate_and_fingerprint -> ()
+pub def test_certs_generate_and_fingerprint -> ()
   dir = fs.TempDir.new.unwrap
   d = dir.path
   res = generate d ["localhost", "127.0.0.1", "::1"]
