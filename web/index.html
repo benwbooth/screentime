@@ -11,8 +11,9 @@
   <link rel="icon" href="/icon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="/icon-192.png">
   <link rel="stylesheet" href="/styles.css">
-  <script src="/sidebar-init.js"></script>
-  <script type="module" src="/main.js"></script>
-</head>
-<body></body>
-</html>
+<link rel="stylesheet" href="/layout.css"></head>
+<body><div class="login" id="auth" hidden><form class="card login-card" id="login" method="post"><img src="/icon.svg" class="logo" alt=""><span class="ben-label" id="brand">Screen time</span><span class="ben-label" id="hint">Sign in to manage limits and requests.</span><input type="password" required id="password" autocomplete="current-password" aria-label="Password" value="" placeholder="Password"><button type="submit" class="primary" id="submit">Sign in</button></form></div>
+<div class="shell" id="app" hidden><div class="nav" id="nav"><button type="button" class="nav-item" id="today">Today</button><button type="button" class="nav-item" id="history">History</button><button type="button" class="nav-item" id="schedules">Schedules</button><button type="button" class="nav-item" id="machines">Machines</button><button type="button" class="nav-item" id="wifi">Wi-Fi</button><button type="button" class="nav-item" id="settings">Settings</button></div><template><button type="button" class="control"></button></template><div id="resize" class="sidebar-resizer"></div>
+<main class="content"><header><button type="button" class="sidebar-toggle" id="menu" aria-label="Toggle sidebar">☰</button><h1 id="title"></h1><button id="refresh">Refresh</button></header>
+<div id="content"></div></main></div><div class="toast" role="status" id="status">Opening Screen time…</div><dialog id="sheet"></dialog>
+<script type="module" src="/benui.js" data-wasm="/screentime.ben.wasm"></script>

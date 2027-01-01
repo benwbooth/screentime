@@ -1,0 +1,224 @@
+def message msg:i32 -> ()
+  text (el "status") msg
+  hide (el "status") (not yes msg)
+
+def ask path:String tag:String -> ()
+  fetch_json "GET" (lit path) 0 tag (load "view")
+
+def post path:i32 body:i32 tag:String -> ()
+  fetch_json "POST" path body tag (load "view")
+
+def put path:i32 body:i32 -> ()
+  fetch_json "PUT" path body "saved" (load "view")
+
+def idle_timer -> ()
+  later "idle" 300000 "idle" 0
+
+def login -> ()
+  save "view" obj
+  save "overview" 0
+  save "wifi" 0
+  save "token" 0
+  save "page" 0
+  save "ping" 0
+  later "idle" (-1) "idle" 0
+  later "ping" (-1) "ping" 0
+  modal (el "sheet") false
+  clear (el "sheet")
+  clear (el "content")
+  reset (el "login")
+  hide (el "app") true
+  hide (el "auth") false
+  message 0
+  set_field (el "submit") "disabled" (flag false)
+
+def sidebar hidden:bool -> ()
+  toggle (g document_ref "documentElement") "sidebar-hidden" hidden
+  attr (el "menu") "aria-expanded" (if hidden then lit "false" else lit "true")
+  local_set (lit "screentime.sidebarHidden") (if hidden then lit "1" else lit "0")
+
+def resize n:f64 -> ()
+  if n >= 180.0 and n <= 420.0
+    attr (g document_ref "documentElement") "style" (cat (cat (lit "--sidebar-w:") (fixed n 0)) (lit "px"))
+    local_set (lit "screentime.sidebarWidth") (fixed n 0)
+
+pub def start -> ()
+  sidebar (eq (local_get (lit "screentime.sidebarHidden")) "1")
+  resize (num (local_get (lit "screentime.sidebarWidth")))
+  bind (el "login") "submit" "login" 0
+  bind (el "menu") "click" "menu" 0
+  bind (el "refresh") "click" "refresh" 0
+  bind (el "resize") "pointerdown" "resize" 0
+  bind 0 "pointerup" "endResize" 0
+  bind 0 "pointermove" "drag" 0
+  bind 0 "pointerdown" "active" 0
+  bind 0 "keydown" "active" 0
+  bind 0 "hashchange" "route" 0
+  bind (el "sheet") "close" "clear" 0
+  tabs = all (el "nav") "button"
+  mut i:i32 = 0
+  while i < size_of tabs
+    tab = at tabs i
+    bind tab "click" "tab" (g tab "id")
+    i += 1
+  save "view" obj
+  save "days" (intref 7)
+  ask "/api/overview" "overview"
+
+def page id:String -> bool
+  eq (load "page") id
+
+def route -> ()
+  if not yes (load "overview")
+    return ()
+  save "view" obj
+  save "page" (lit "today")
+  tabs = all (el "nav") "button"
+  mut i:i32 = 0
+  while i < size_of tabs
+    if same hash (g (at tabs i) "id")
+      save "page" hash
+    i += 1
+  i = 0
+  while i < size_of tabs
+    tab = at tabs i
+    current = same (g tab "id") (load "page")
+    toggle tab "active" current
+    if current
+      text (el "title") (g tab "textContent")
+    i += 1
+  root = el "content"
+  clear root
+  message 0
+  data = load "overview"
+  if page "history"
+    fetch_json "GET" (cat (lit "/api/history?days=") (load "days")) 0 "history" (load "view")
+  elif page "settings"
+    settings root
+  elif page "wifi"
+    wifi root (g data "wifi")
+  elif page "machines"
+    machines root data
+  else
+    if page "today"
+      requests root (g data "pending_requests")
+    users = g data "users"
+    i = 0
+    while i < size_of users
+      u = at users i
+      if page "schedules"
+        schedule root u
+      else
+        today root u
+      i += 1
+    if page "today"
+      _ = single root (lit "Add a person") "Username" "text" "user" 0
+
+pub def dispatch tag:i32 x:i32 node:i32 e:i32 -> bool
+  if eq tag "login"
+    set_field (el "submit") "disabled" (flag true)
+    post (lit "/api/login") (pair "password" (value (el "password"))) "signed"
+    return true
+  if eq tag "clear"
+    clear (el "sheet")
+    save "token" 0
+    return false
+  if not yes (load "overview")
+    return false
+  if eq tag "logout" or eq tag "idle"
+    post (lit "/api/logout") obj "ignore"
+    login
+    if eq tag "idle"
+      message (lit "Signed out after five minutes without use.")
+  elif eq tag "active"
+    idle_timer
+    if not yes (load "ping")
+      save "ping" (flag true)
+      later "ping" 60000 "ping" 0
+  elif eq tag "ping"
+    save "ping" 0
+    post (lit "/api/keepalive") obj "keepalive"
+  elif eq tag "tab"
+    navigate x
+  elif eq tag "refresh"
+    ask "/api/overview" "overview"
+  elif eq tag "route"
+    route
+  elif eq tag "days"
+    save "days" x
+    route
+  elif eq tag "menu"
+    sidebar (not eq (local_get (lit "screentime.sidebarHidden")) "1")
+  elif eq tag "resize"
+    save "drag" obj
+    return true
+  elif eq tag "endResize"
+    save "drag" 0
+  elif eq tag "drag"
+    if yes (load "drag")
+      resize (num (g e "clientX"))
+  elif eq tag "close"
+    modal (el "sheet") false
+  elif eq tag "copy"
+    clipboard_write (load "token")
+  else
+    action tag x node
+  eq (g e "type") "submit"
+
+pub def receive tag:i32 code:i32 data:i32 ctx:i32 -> ()
+  if eq tag "ignore"
+    return ()
+  if eq tag "subscription"
+    if not page "settings"
+      return ()
+  elif not same ctx (load "view")
+    return ()
+  n = (num code) as i32
+  if n == 401
+    login
+    if eq tag "signed"
+      message (lit "Check the password and try again.")
+    return ()
+  if n < 200 or n >= 300
+    set_field (el "submit") "disabled" (flag false)
+    if not yes (load "overview")
+      login
+    message (fallback (g data "error") (if n == 0 or n >= 500 then lit "Screen time is temporarily unavailable." else fallback data (lit "Request failed.")))
+    return ()
+  if eq tag "signed" or eq tag "saved"
+    ask "/api/overview" "overview"
+  elif eq tag "overview"
+    if not yes (load "overview")
+      idle_timer
+    save "overview" data
+    reset (el "login")
+    hide (el "auth") true
+    hide (el "app") false
+    route
+  elif eq tag "history"
+    history data
+  elif eq tag "token"
+    sheet = el "sheet"
+    clear sheet
+    save "token" (g data "token")
+    _ = label sheet "h2" "" (g data "hostname")
+    _ = label sheet "p" "" (lit "Save this token now. It is only shown once.")
+    _ = label sheet "code" "" (load "token")
+    _ = button sheet (lit "Copy token") "copy" 0
+    _ = button sheet (lit "Close") "close" 0
+    modal sheet true
+    ask "/api/overview" "overview"
+  elif eq tag "push"
+    save "publicKey" (g data "public_key")
+    if push_supported and yes (load "publicKey")
+      _ = button (el "content") (lit "Enable notifications") "subscribe" 0
+      _ = button (el "content") (lit "Send test notification") "testPush" 0
+  elif eq tag "subscription"
+    set_field data "label" (lit "Screen time web")
+    post (lit "/api/push/subscribe") data "saved"
+  elif eq tag "delivered"
+    message (cat (lit "Notifications delivered: ") (g data "delivered"))
+  elif eq tag "scripts"
+    scripts data
+  elif eq tag "outcome"
+    text (el "outcome") (stringify data)

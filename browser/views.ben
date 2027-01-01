@@ -1,0 +1,343 @@
+def line a:i32 b:i32 -> i32
+  if not yes a
+    return b
+  if not yes b
+    return a
+  cat (cat a (lit " · ")) b
+
+def mins m:i32 -> i32
+  cat m (lit " min")
+
+def card parent:i32 title:i32 -> i32
+  box = create parent "section" "card"
+  _ = label box "h2" "" title
+  box
+
+def input box:i32 title:i32 kind:String v:i32 -> i32
+  ctl = create (label box "label" "" title) "input" ""
+  attr ctl "type" (lit kind)
+  if eq (g ctl "type") "checkbox"
+    set_field ctl "checked" (flag (yes v))
+  else
+    set_field ctl "value" v
+  ctl
+
+def single parent:i32 caption:i32 prompt:String kind:String tag:String data:i32 -> i32
+  form = create parent "form" "flow"
+  ctl = input form (lit prompt) kind 0
+  attr ctl "required" (lit "")
+  ctx = pair "input" ctl
+  set_field ctx "data" data
+  bind form "submit" tag ctx
+  _ = label form "button" "primary" caption
+  ctl
+
+def url user:i32 suffix:String -> i32
+  cat (cat (lit "/api/users/") (encode (g user "username"))) (lit suffix)
+
+def requests root:i32 items:i32 -> ()
+  mut i:i32 = 0
+  while i < size_of items
+    x = at items i
+    box = card root (line (g x "username") (g x "host"))
+    _ = label box "p" "" (line (g x "reason") (if yes (g x "requested_minutes") then mins (g x "requested_minutes") else 0))
+    path = cat (cat (lit "/api/requests/") (g x "id")) (lit "/resolve")
+    ctl = single box (lit "Grant") "Minutes" "number" "grant" path
+    attr ctl "min" (lit "1")
+    set_field ctl "value" (fallback (g x "requested_minutes") (intref 15))
+    _ = button box (lit "Deny") "deny" path
+    i += 1
+
+def has values:i32 v:i32 -> bool
+  mut i:i32 = 0
+  while i < size_of values
+    if same (at values i) v
+      return true
+    i += 1
+  false
+
+def lock_buttons box:i32 u:i32 computer:i32 -> ()
+  row = create box "div" "flow"
+  locked = has (g u "locks") (fallback computer (lit "*"))
+  x = pair "user" u
+  set_field x "computer" computer
+  set_field x "locked" (flag (not locked))
+  _ = button row (line (if locked then lit "Unlock" else lit "Lock") (fallback computer (lit "All devices"))) "lock" x
+  if not locked
+    _ = button row (lit "Quick lock") "quick" x
+
+def today root:i32 u:i32 -> ()
+  box = card root (g u "name")
+  left = g u "time_left"
+  time = if left == 0 then lit "No daily limit" else cat (mins left) (lit " left")
+  _ = label box "p" "" (line (cat (mins (g u "used_today")) (lit " used")) time)
+  if yes (g u "bonus_today")
+    _ = label box "p" "" (cat (lit "Time adjustment  ") (mins (g u "bonus_today")))
+  if size_of (g u "locks") > 0
+    _ = label box "strong" "" (cat (lit "Locked  ") (join (g u "locks") ", "))
+  _ = single box (lit "Apply") "Add or subtract minutes" "number" "bonus" u
+  lock_buttons box u 0
+  usage = g u "usage_today"
+  mut i:i32 = 0
+  while i < size_of usage
+    item = at usage i
+    host = g item "host"
+    _ = label box "p" "" (line host (mins (g item "active_minutes")))
+    lock_buttons box u host
+    i += 1
+  if not yes (g u "wifi")
+    set_field (single box (lit "Rename") "Display name" "text" "rename" u) "value" (g u "name")
+
+def weekdays -> i32
+  split (lit "Mon Tue Wed Thu Fri Sat Sun") " "
+
+def window_row box:i32 w:i32 -> ()
+  row = create box "fieldset" ""
+  days = weekdays
+  flow = create row "div" "flow"
+  mut i:i32 = 0
+  while i < 7
+    day_name = at days i
+    ctl = input flow day_name "checkbox" (flag (not yes w or has (g w "days") day_name))
+    set_field ctl "value" day_name
+    i += 1
+  _ = input row (lit "Start") "time" (fallback (g w "start") (lit "20:00"))
+  _ = input row (lit "End") "time" (fallback (g w "end") (fallback (g w "r_end") (lit "07:00")))
+  _ = button row (lit "Remove window") "remove" row
+
+def schedule root:i32 u:i32 -> ()
+  box = card root (g u "name")
+  _ = label box "p" "" (lit "Daily minutes. Leave blank for unlimited time.")
+  group = create box "div" "days"
+  days = weekdays
+  mut i:i32 = 0
+  while i < 7
+    ctl = input group (at days i) "number" (at (g u "allowances") i)
+    attr ctl "min" (lit "0")
+    attr ctl "max" (lit "1440")
+    i += 1
+  x = pair "user" u
+  set_field x "group" group
+  _ = button box (lit "Save daily limits") "limits" x
+  _ = label box "h3" "" (lit "Downtime")
+  windows = create box "div" ""
+  set_field x "windows" windows
+  intervals = g u "downtime"
+  i = 0
+  while i < size_of intervals
+    window_row windows (at intervals i)
+    i += 1
+  _ = button box (lit "Add window") "addWindow" windows
+  _ = button box (lit "Save downtime") "downtime" x
+
+def save_schedule x:i32 limits:bool -> ()
+  u = g x "user"
+  items = list
+  mut i:i32 = 0
+  if limits
+    fields = all (g x "group") "input"
+    while i < size_of fields
+      field = at fields i
+      if not yes (g (g field "validity") "valid")
+        message (lit "Daily limits must be between 0 and 1440 whole minutes.")
+        return ()
+      v = value field
+      append items (if yes v then intref ((num v) as i32) else 0)
+      i += 1
+    put (url u "/allowances") items
+  else
+    windows = all (g x "windows") "fieldset:not([hidden])"
+    while i < size_of windows
+      w = at windows i
+      checked = all w "input:checked"
+      times = all w "input[type=time]"
+      days = list
+      mut j:i32 = 0
+      while j < size_of checked
+        append days (value (at checked j))
+        j += 1
+      if j == 0 or not yes (value (at times 0)) or not yes (value (at times 1))
+        message (lit "Select days and both times for every window.")
+        return ()
+      body = pair "days" days
+      set_field body "start" (cat (slice (value (at times 0)) 0 5) (lit ":00"))
+      set_field body "end" (cat (slice (value (at times 1)) 0 5) (lit ":00"))
+      append items body
+      i += 1
+    put (url u "/downtime") items
+
+def history data:i32 -> ()
+  root = el "content"
+  bar = create root "div" "flow"
+  _ = button bar (lit "Week") "days" (intref 7)
+  _ = button bar (lit "Month") "days" (intref 30)
+  _ = button bar (lit "Year") "days" (intref 365)
+  mut i:i32 = 0
+  while i < size_of data
+    user = at data i
+    box = card root (g user "name")
+    days = g user "days"
+    mut j = size_of days
+    while j > 0
+      j -= 1
+      d = at days j
+      details = create box "details" ""
+      _ = label details "summary" "" (line (g d "day") (mins (g d "minutes")))
+      bar_item = create box "progress" ""
+      attr bar_item "max" (lit "1440")
+      attr bar_item "value" (g d "minutes")
+      sessions = g d "sessions"
+      mut n:i32 = 0
+      while n < size_of sessions
+        session = at sessions n
+        _ = label details "p" "" (line (g session "host") (line (g session "started_at") (mins (g session "minutes"))))
+        n += 1
+
+    i += 1
+
+def machines root:i32 data:i32 -> ()
+  clients = g data "clients"
+  users = g data "users"
+  _ = single root (lit "Add machine") "Hostname" "text" "machine" 0
+  mut i:i32 = 0
+  while i < size_of clients
+    c = at clients i
+    host = g c "hostname"
+    path = cat (lit "/api/clients/") (encode host)
+    box = card root host
+    _ = label box "p" "" (g c "last_seen")
+    accounts = g c "accounts"
+    mut j:i32 = 0
+    while j < size_of accounts
+      a = at accounts j
+      l = label box "label" "" (g a "name")
+      if yes (g a "admin")
+        _ = label l "small" "" (lit "Administrator")
+      else
+        ctl = create l "select" ""
+        option ctl (lit "") (lit "Unmanaged")
+        mut k:i32 = 0
+        while k < size_of users
+          u = at users k
+          if not yes (g u "wifi")
+            option ctl (g u "username") (g u "name")
+          k += 1
+        set_field ctl "value" (fallback (g a "kid") (lit ""))
+        bind ctl "change" "account" (cat (cat path (lit "/accounts/")) (encode (g a "name")))
+      j += 1
+    _ = button box (lit "Remove machine") "delete" path
+    i += 1
+
+def settings root:i32 -> ()
+  box = card root (lit "Account")
+  x = obj
+  set_field x "old" (input box (lit "Current password") "password" 0)
+  set_field x "new" (input box (lit "New password") "password" 0)
+  _ = button box (lit "Change password") "password" x
+  _ = button box (lit "Sign out") "logout" 0
+  ask "/api/push" "push"
+
+def wifi root:i32 w:i32 -> ()
+  box = card root (lit "Router")
+  if not yes w
+    _ = label box "p" "" (lit "Wi-Fi management is unavailable.")
+    return ()
+  router = g w "router"
+  if yes (g router "last_error")
+    _ = label box "p" "" (g router "last_error")
+  if g router "on" != 0
+    _ = label box "p" "" (if yes (g router "on") then lit "Wi-Fi is on" else lit "Wi-Fi is off")
+  x = obj
+  set_field x "enabled" (input box (lit "Manage Wi-Fi") "checkbox" (g w "enabled"))
+  set_field x "url" (input box (lit "Router URL") "url" (g w "router_url"))
+  set_field x "user" (input box (lit "Router username") "text" (g w "router_user"))
+  set_field x "pass" (input box (lit "New password (blank keeps existing)") "password" 0)
+  _ = button box (lit "Save router settings") "wifi" x
+  _ = button root (lit "Edit router scripts") "scripts" 0
+
+def scripts data:i32 -> ()
+  if yes (el "outcome")
+    return ()
+  root = el "content"
+  names = split (lit "on off status") " "
+  mut i:i32 = 0
+  while i < size_of names
+    k = at names i
+    box = card root (cat (lit "Wi-Fi ") k)
+    area = create box "textarea" ""
+    set_field area "value" (lookup data k)
+    x = pair "key" k
+    set_field x "area" area
+    set_field x "default" (lookup data (cat (lit "default_") k))
+    _ = button box (lit "Load default") "default" x
+    _ = button box (lit "Test script") "test" x
+    _ = button box (lit "Save script") "script" x
+    i += 1
+  attr (create root "pre" "") "id" (lit "outcome")
+
+def action tag:i32 x:i32 node:i32 -> ()
+  v = value (g x "input")
+  data = g x "data"
+  if eq tag "user"
+    post (lit "/api/users") (pair "username" (clean v)) "saved"
+  elif eq tag "machine"
+    post (lit "/api/clients") (pair "hostname" (clean v)) "token"
+  elif eq tag "delete"
+    if confirm_text (lit "Remove this machine and its account assignments?")
+      fetch_json "DELETE" x obj "saved" (load "view")
+  elif eq tag "account"
+    put x (pair "kid" (fallback (value node) 0))
+  elif eq tag "bonus"
+    post (url data "/bonus") (pair "minutes" (realref (num v))) "saved"
+  elif eq tag "rename"
+    put (url data "/name") (pair "name" v)
+  elif eq tag "grant"
+    post data (pair "minutes" (realref (num v))) "saved"
+  elif eq tag "deny"
+    post x (pair "minutes" (intref 0)) "saved"
+  elif eq tag "lock" or eq tag "quick"
+    u = g x "user"
+    if yes (g u "wifi") and not confirm_text (lit "Change Wi-Fi access now? This may disconnect devices.")
+      return ()
+    body = pair "computer" (g x "computer")
+    if eq tag "quick"
+      post (url u "/quick-lock") body "saved"
+    else
+      set_field body "locked" (g x "locked")
+      put (url u "/lock") body
+  elif eq tag "addWindow"
+    window_row x 0
+  elif eq tag "remove"
+    hide x true
+  elif eq tag "limits" or eq tag "downtime"
+    save_schedule x (eq tag "limits")
+  elif eq tag "password"
+    body = pair "current" (value (g x "old"))
+    set_field body "new" (value (g x "new"))
+    post (lit "/api/password") body "saved"
+  elif eq tag "subscribe"
+    subscribe (load "publicKey") (lit "/benui.js") "subscription"
+  elif eq tag "testPush"
+    post (lit "/api/push/test") obj "delivered"
+  elif eq tag "scripts"
+    ask "/api/wifi/scripts" "scripts"
+  elif eq tag "wifi"
+    if confirm_text (lit "Apply router settings? Wi-Fi may turn off immediately if the schedule blocks access.")
+      body = pair "enabled" (g (g x "enabled") "checked")
+      set_field body "router_url" (value (g x "url"))
+      set_field body "router_user" (value (g x "user"))
+      if yes (value (g x "pass"))
+        set_field body "router_password" (value (g x "pass"))
+      put (lit "/api/wifi/settings") body
+  elif eq tag "default"
+    set_field (g x "area") "value" (g x "default")
+  elif eq tag "test"
+    if confirm_text (lit "Run this script on the router now? This may change Wi-Fi access.")
+      body = pair "script" (g x "key")
+      set_field body "code" (value (g x "area"))
+      post (lit "/api/wifi/test") body "outcome"
+  elif eq tag "script"
+    if confirm_text (lit "Replace the router script with these edits?")
+      body = obj
+      assign body (cat (lit "script_") (g x "key")) (value (g x "area"))
+      put (lit "/api/wifi/settings") body

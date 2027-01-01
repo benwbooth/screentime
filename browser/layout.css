@@ -1,0 +1,92 @@
+[hidden] {
+  display: none !important;
+}
+#brand {
+  font-weight: 800;
+  font-size: 1.55rem;
+}
+#content {
+  display: grid;
+  gap: 1rem;
+}
+#content .card {
+  display: grid;
+  gap: 0.8rem;
+  min-width: 0;
+}
+#content header,
+.content header,
+.flow {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  flex-wrap: wrap;
+}
+.content h1 {
+  flex: 1;
+}
+#content label {
+  display: flex;
+  gap: 0.5rem;
+  align-items: center;
+  flex-wrap: wrap;
+}
+#content input:not([type="checkbox"]),
+#content select {
+  min-width: 5rem;
+  max-width: 100%;
+  flex: 1;
+}
+#content textarea {
+  min-height: 11rem;
+  width: 100%;
+  font-family: monospace;
+}
+#content pre,
+dialog {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+#content fieldset {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  min-width: 0;
+  display: grid;
+  gap: 0.6rem;
+}
+#content .days {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(6rem, 1fr));
+  gap: 0.6rem;
+}
+#content .days label {
+  display: grid;
+}
+#content progress {
+  width: 100%;
+  accent-color: var(--accent);
+}
+#content h2,
+#content h3,
+#content p {
+  margin: 0;
+}
+#resize {
+  touch-action: none;
+}
+dialog {
+  border: none;
+  background: var(--surface);
+  color: var(--text);
+  max-width: min(90vw, 34rem);
+  border-radius: 12px;
+}
+dialog::backdrop {
+  background: #0008;
+}
+@media (max-width: 859px) {
+  .nav-item {
+    min-width: 0;
+    font-size: clamp(0.58rem, 2.6vw, 0.8rem);
+  }
+}

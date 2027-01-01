@@ -1,0 +1,13 @@
+import ui
+def main -> ()
+  login = ui.Column id="login" children=[
+    ui.Label "Screen time" id="brand", ui.Label "Sign in to manage limits and requests." id="hint",
+    ui.TextField id="password" placeholder="Password",ui.Button "Sign in" id="submit"
+  ]
+  nav = ui.Row id="nav" children=[
+    ui.Button "Today" id="today", ui.Button "History" id="history",
+    ui.Button "Schedules" id="schedules", ui.Button "Machines" id="machines",
+    ui.Button "Wi-Fi" id="wifi", ui.Button "Settings" id="settings"
+  ]
+  win = ui.Window title="Screen time" children=[login,nav,ui.Button "" id="control"]
+  print (ui.render_html (ui.build win 1024 768) "Screen time")
