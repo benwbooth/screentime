@@ -30,6 +30,7 @@ public final class ScreenTimeModel {
     /// The sign-in screen asks for Face ID by itself (not right after Sign Out).
     var autoUnlock = true
     private(set) var overview: ScreentimeOverview?
+    private var refreshID = 0
     /// Loaded at least once (or failed): the first spinner goes.
     private(set) var loaded = false
     var busy = false
@@ -129,11 +130,15 @@ public final class ScreenTimeModel {
 
     func refresh() async {
         guard signedIn else { return }
+        refreshID += 1
+        let id = refreshID
         do {
             let o = try await client.overview()
+            guard signedIn, id == refreshID else { return }
             overview = o
             ScreenTimeAlerts.update(requests: o.requests)
         } catch {
+            guard signedIn, id == refreshID else { return }
             handle(error)
         }
         loaded = true
@@ -151,6 +156,28 @@ public final class ScreenTimeModel {
             } catch {
                 handle(error)
             }
+        }
+    }
+
+    /// Keep the editor open with its draft when the write fails.
+    func saveDowntime(username: String, windows: [ScreentimeDowntime]) async -> String? {
+        busy = true
+        defer { busy = false }
+        do {
+            let result = try await client.setDowntime(username: username, windows: windows)
+            guard signedIn else { return nil }
+            // Keep the accepted schedule even if the follow-up read fails.
+            if let index = overview?.kids.firstIndex(where: { $0.username == username }) {
+                overview?.kids[index].downtime = windows
+            } else if overview?.wifi?.username == username {
+                overview?.wifi?.downtime = windows
+            }
+            say(result, error: false)
+            await refresh()
+            return nil
+        } catch {
+            if case ScreentimeError.SignIn = error { handle(error) }
+            return Self.text(error)
         }
     }
 

@@ -1,8 +1,8 @@
 //! The parent's side of Screen time for native apps (the iOS app in acorn):
 //! signing in with the admin password, today's overview of each kid and the
 //! Wi-Fi, answering time requests, adding or taking away time, locks and
-//! Wi-Fi time. The same calls and wording as the web UI (crates/web), so the
-//! phone app only draws what this hands it.
+//! Wi-Fi time, and editing downtime. The same calls and wording as the web UI
+//! (crates/web), so the phone app only draws what this hands it.
 //!
 //! The server ends a session after a few idle minutes (auth::SESSION_IDLE),
 //! so the client keeps the admin password (the app stores it in the
@@ -11,7 +11,7 @@
 //! elsewhere can't run into the server's wrong-password lockout.
 
 use chrono::NaiveDate;
-use screentime_common::{Decision, DenyReason};
+use screentime_common::{Decision, DenyReason, DowntimeWindow};
 use serde::Deserialize;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
@@ -89,6 +89,7 @@ struct ApiUser {
     bonus_today: i64,
     #[serde(default)]
     locks: Vec<String>,
+    downtime: Vec<DowntimeWindow>,
     used_today: u32,
     decision: Decision,
 }
@@ -149,6 +150,43 @@ pub struct ScreentimeWifi {
     pub error_at: Option<String>,
 }
 
+/// Days are the weekday names ("Mon", "Tue", ...) on which downtime
+/// starts. Both times are local wall-clock values, without a time zone.
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+pub struct ScreentimeDowntime {
+    pub days: Vec<String>,
+    pub start: String,
+    pub end: String,
+}
+
+impl From<&DowntimeWindow> for ScreentimeDowntime {
+    fn from(window: &DowntimeWindow) -> Self {
+        Self {
+            days: window.days.iter().map(ToString::to_string).collect(),
+            start: window.start.to_string(),
+            end: window.end.to_string(),
+        }
+    }
+}
+
+impl TryFrom<ScreentimeDowntime> for DowntimeWindow {
+    type Error = ScreentimeError;
+
+    fn try_from(window: ScreentimeDowntime) -> Result<Self> {
+        if window.days.is_empty() {
+            return Err(failed("Each downtime needs at least one day."));
+        }
+        let days = window.days.iter().map(|d| d.parse()).collect::<std::result::Result<_, _>>()
+            .map_err(|_| failed("Invalid day of the week."))?;
+        Ok(Self {
+            days,
+            start: window.start.parse().map_err(|_| failed("Invalid start time."))?,
+            end: window.end.parse().map_err(|_| failed("Invalid end time."))?,
+        })
+    }
+}
+
 /// One kid (or the built-in Wi-Fi user) today.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
@@ -169,6 +207,7 @@ pub struct ScreentimeKid {
     pub locked_all: bool,
     /// The computers it's kept locked on (when not all).
     pub locked_on: Vec<String>,
+    pub downtime: Vec<ScreentimeDowntime>,
     pub used_today: u32,
     /// Time added (positive) or taken away (negative) today.
     pub bonus_today: i64,
@@ -316,6 +355,7 @@ fn kid(u: &ApiUser, today: NaiveDate, wifi: Option<&ApiWifi>) -> ScreentimeKid {
         details: details.into_iter().flatten().collect(),
         locked_all,
         locked_on: if locked_all { Vec::new() } else { u.locks.clone() },
+        downtime: u.downtime.iter().map(ScreentimeDowntime::from).collect(),
         used_today: u.used_today,
         bonus_today: u.bonus_today,
         wifi: wifi_state,
@@ -494,6 +534,16 @@ impl ScreentimeClient {
         } else {
             format!("Took {} away from {name}", screentime_minutes(minutes.unsigned_abs().min(u32::MAX as u64) as u32))
         })
+    }
+
+    /// Replaces only this user's downtime. An empty list clears it.
+    pub async fn set_downtime(&self, username: String, windows: Vec<ScreentimeDowntime>) -> Result<String> {
+        if windows.len() > 50 {
+            return Err(failed("You can set up to 50 downtime windows."));
+        }
+        let windows = windows.into_iter().map(DowntimeWindow::try_from).collect::<Result<Vec<_>>>()?;
+        self.call("PUT", &format!("/api/users/{}/downtime", path_part(&username)), Some(serde_json::json!(windows))).await?;
+        Ok("Downtime saved".into())
     }
 
     /// Keeps a kid locked (or unlocks them) on one computer, or on all of
@@ -685,6 +735,40 @@ mod tests {
         let r = &o.requests[0];
         assert_eq!(r.title, "Ryan wants 30 min more");
         assert_eq!(r.body, "\u{201C}homework\u{201D} on Ryan-PC");
+    }
+
+    #[test]
+    fn downtime_round_trips_for_kids_and_wifi() {
+        let mut sample: serde_json::Value = serde_json::from_str(SAMPLE).unwrap();
+        let windows = serde_json::json!([
+            {"days": ["Mon", "Sun"], "start": "21:15:00", "end": "07:00:00"},
+            {"days": ["Wed"], "start": "12:00:00", "end": "12:00:00"}
+        ]);
+        sample["users"][0]["downtime"] = windows.clone();
+        sample["users"][2]["downtime"] = windows.clone();
+        let o = overview_from(serde_json::from_value(sample).unwrap());
+        assert!(o.kids[1].downtime.is_empty());
+        assert_eq!(o.kids[0].downtime[0].days, ["Mon", "Sun"]);
+        assert_eq!(o.kids[0].downtime[0].start, "21:15:00");
+        assert_eq!(o.kids[0].downtime, o.wifi.unwrap().downtime);
+        let saved = o.kids[0].downtime.clone().into_iter().map(DowntimeWindow::try_from).collect::<Result<Vec<_>>>().unwrap();
+        assert_eq!(serde_json::json!(saved), windows);
+    }
+
+    #[tokio::test]
+    async fn invalid_downtime_fails_before_login() {
+        let client = ScreentimeClient::new("http://127.0.0.1".into(), String::new());
+        let window = ScreentimeDowntime { days: vec!["Sun".into()], start: "21:00:00".into(), end: "07:00:00".into() };
+        for windows in [
+            vec![ScreentimeDowntime { days: vec![], ..window.clone() }],
+            vec![ScreentimeDowntime { days: vec!["bad".into()], ..window.clone() }],
+            vec![ScreentimeDowntime { start: "25:00:00".into(), ..window.clone() }],
+            vec![ScreentimeDowntime { end: "07:61:00".into(), ..window.clone() }],
+            vec![window; 51],
+        ] {
+            assert!(matches!(client.set_downtime("kid".into(), windows).await, Err(ScreentimeError::Failed { .. })));
+        }
+        assert!(matches!(client.set_downtime("kid".into(), vec![]).await, Err(ScreentimeError::SignIn)));
     }
 
     #[test]

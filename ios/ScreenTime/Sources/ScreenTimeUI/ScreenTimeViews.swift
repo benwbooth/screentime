@@ -213,6 +213,7 @@ struct ScreenTimeKidPage: View {
     @Environment(ScreenTimeModel.self) private var model
     let username: String
     @State private var confirmWifi = false
+    @State private var editingDowntime = false
 
     private var kid: ScreentimeKid? {
         guard let o = model.overview else { return nil }
@@ -224,6 +225,9 @@ struct ScreenTimeKidPage: View {
             if let kid { form(kid) } else { ProgressView() }
         }
         .navigationTitle(kid?.name ?? "")
+        .sheet(isPresented: $editingDowntime) {
+            if let kid { ScreenTimeDowntimeEditor(kid: kid) }
+        }
         .navigationBarTitleDisplayMode(.inline)
         .refreshable { await model.refresh() }
     }
@@ -247,6 +251,14 @@ struct ScreenTimeKidPage: View {
                 if let err = kid.wifi?.error {
                     Text(err + (kid.wifi?.errorAt.map { " (\(ScreenTimeFormat.time($0)))" } ?? ""))
                         .font(.footnote).foregroundStyle(.red)
+                }
+            }
+
+            Section {
+                Button {
+                    editingDowntime = true
+                } label: {
+                    LabeledContent("Downtime", value: kid.downtime.isEmpty ? "None" : "\(kid.downtime.count) scheduled")
                 }
             }
 
@@ -330,6 +342,167 @@ struct ScreenTimeKidPage: View {
 
     private func setWifi(_ on: Bool) {
         model.act { try await $0.setWifiTime(enabled: on) }
+    }
+}
+
+// MARK: downtime
+
+private struct ScreenTimeDowntimeEditor: View {
+    @Environment(ScreenTimeModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    let kid: ScreentimeKid
+
+    // The overview refreshes every 15 seconds. Keep a separate draft and
+    // compare the original schedule before replacing the whole list.
+    private struct Draft: Identifiable {
+        let id = UUID()
+        var window: ScreentimeDowntime
+    }
+
+    @State private var original: [ScreentimeDowntime]
+    @State private var drafts: [Draft]
+    @State private var failure: String?
+    @State private var confirmWifi = false
+
+    private var windows: [ScreentimeDowntime] { drafts.map(\.window) }
+
+    init(kid: ScreentimeKid) {
+        self.kid = kid
+        _original = State(initialValue: kid.downtime)
+        _drafts = State(initialValue: kid.downtime.map(Draft.init(window:)))
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    Text("Choose the days each window starts. An end time at or before the start runs into the next day.")
+                    if kid.wifi?.enabled == true {
+                        Label("Saving may turn Wi-Fi off immediately.", systemImage: "wifi.exclamationmark")
+                            .foregroundStyle(.orange)
+                    }
+                } header: {
+                    Text(kid.name)
+                }
+                ForEach($drafts) { $draft in
+                    Section {
+                        ScreenTimeDowntimeFields(window: $draft.window)
+                        Button("Remove Downtime", role: .destructive) {
+                            let id = draft.id
+                            drafts.removeAll { $0.id == id }
+                        }
+                    }
+                }
+                Section {
+                    Button("Add Downtime") {
+                        drafts.append(Draft(window: ScreentimeDowntime(
+                            days: ["Sun", "Mon", "Tue", "Wed", "Thu"], start: "21:00:00", end: "07:00:00"
+                        )))
+                    }
+                    .disabled(windows.count >= 50)
+                }
+                if kid.downtime != original {
+                    Section {
+                        Text("Downtime changed elsewhere. Reload to discard your edits and use the latest schedule.")
+                        Button("Reload Downtime") {
+                            original = kid.downtime
+                            drafts = original.map(Draft.init(window:))
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Downtime")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    if model.busy {
+                        ProgressView()
+                    } else {
+                        Button("Save") {
+                            if kid.wifi?.enabled == true { confirmWifi = true } else { save() }
+                        }
+                        .disabled(windows == original || kid.downtime != original || windows.contains { !ScreenTimeDowntimeFields.valid($0) })
+                    }
+                }
+            }
+            .disabled(model.busy)
+            .interactiveDismissDisabled(model.busy || windows != original)
+            .confirmationDialog("Saving downtime may turn Wi-Fi off now.", isPresented: $confirmWifi, titleVisibility: .visible) {
+                Button("Save Downtime", role: .destructive) { save() }
+            }
+            .alert("Couldn't Save Downtime", isPresented: Binding(
+                get: { failure != nil }, set: { if !$0 { failure = nil } }
+            )) { Button("OK") {} } message: { Text(failure ?? "") }
+        }
+    }
+
+    private func save() {
+        guard kid.downtime == original, !model.busy else { return }
+        Task {
+            failure = await model.saveDowntime(username: kid.username, windows: windows)
+            if failure == nil { dismiss() }
+        }
+    }
+}
+
+private struct ScreenTimeDowntimeFields: View {
+    @Binding var window: ScreentimeDowntime
+    private static let days = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+
+    // Server times are wall-clock readings. Use a fixed zone so travel
+    // and daylight-saving transitions never shift a scheduled hour.
+    private static let clock: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = .gmt
+        formatter.dateFormat = "HH:mm:ss"
+        return formatter
+    }()
+
+    var body: some View {
+        Menu {
+            ForEach(Self.days, id: \.self) { day in
+                Toggle(day, isOn: Binding(
+                    get: { window.days.contains(day) },
+                    set: { selected in
+                        if selected { window.days.append(day) } else { window.days.removeAll { $0 == day } }
+                    }
+                ))
+            }
+        } label: {
+            let selected = Self.days.filter { window.days.contains($0) }
+            LabeledContent("Starts on", value: selected.isEmpty ? "Select days" : selected.joined(separator: ", "))
+        }
+        .menuActionDismissBehavior(.disabled)
+        if window.days.isEmpty {
+            Text("Select at least one day.").foregroundStyle(.red)
+        }
+        picker("Start", $window.start)
+        picker("End", $window.end)
+    }
+
+    private static func reading(_ time: String) -> Date? {
+        let value = time.count == 5 ? time + ":00" : String(time.prefix(8))
+        return clock.date(from: value)
+    }
+
+    static func valid(_ window: ScreentimeDowntime) -> Bool {
+        !window.days.isEmpty && reading(window.start) != nil && reading(window.end) != nil
+    }
+
+    @ViewBuilder
+    private func picker(_ title: String, _ time: Binding<String>) -> some View {
+        if let date = Self.reading(time.wrappedValue) {
+            DatePicker(title, selection: Binding(
+                get: { Self.reading(time.wrappedValue) ?? date },
+                set: { time.wrappedValue = Self.clock.string(from: $0) }
+            ), displayedComponents: .hourAndMinute)
+            .environment(\.timeZone, .gmt)
+        } else {
+            Text("Invalid \(title.lowercased()) time: \(time.wrappedValue). Remove this window and add it again.")
+                .foregroundStyle(.red)
+        }
     }
 }
 
