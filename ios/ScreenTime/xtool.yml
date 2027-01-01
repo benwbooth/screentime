@@ -1,0 +1,5 @@
+version: 1
+product: ScreenTime
+bundleID: com.benwbooth.screentime
+iconPath: Resources/AppIcon.png
+infoPath: Info.plist
